@@ -2449,3 +2449,31 @@ Phase 5 passed original-byte reads, search snippets, ripgrep, buffered
 rights revocation, stale cursors, and database session cleanup. The Phase 8
 destructive restore rehearsal verified 17 original blobs and 814 stored
 ranges. Its clients passed the wire checks against the restored stack.
+
+On the 10,000-member capacity fixture, first-page exact TLS returned
+three hits for legacy fallback and both raised profiles. Legacy fallback
+evaluated 370 RFCs in 80 ms, conservative evaluated 731 in 136 ms, and
+expanded evaluated 1,452 in 233 ms. Both raised profiles recorded
+zero `search_unavailable` responses at 1, 4, 16, and 32 clients. Many
+fixture members share the same original digest. Production index size
+and latency remain unqualified.
+
+Both raised profiles exceeded the 10% native-query p95 allowance at low
+concurrency. At one client, token p95 rose from 64.73 ms with legacy
+fallback to 84.19 ms with conservative. Relationship p95 rose from
+39.16 ms to 67.11 ms with expanded. Both raised profiles reduced those
+native p95 values at 16 and 32 clients. Keep the legacy budget default
+and make the raised profiles explicit server settings.
+
+The completed five-profile matrix recorded zero `search_unavailable`
+responses. Conservative returned 1,815 resource-limit responses across
+its four load tiers and expanded returned 1,851. Expanded fallback
+returned 1,817 and reached the same TLS hit count and logical coverage
+as indexed expanded. The fixture's two index tables and their indexes
+occupied 598,016 bytes.
+
+A focused replay used the final two-request admission safeguard with the
+indexed legacy profile. It recorded zero `search_unavailable` responses
+and returned 0, 55, 550, and 1,210 resource-limit responses at 1, 4, 16,
+and 32 clients respectively. Both native workloads completed successfully
+at each tier and stayed within 10% of legacy fallback p95 in this replay.
