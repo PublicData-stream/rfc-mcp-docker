@@ -206,6 +206,23 @@ python3 scripts/phase3/integration.py --image-prefix rfc-phase3-final
 
 The evidence covers synthetic fixtures, process interruption, and PostgreSQL connection loss on the local profile. Full live corpus publication, physical power loss, hosted CI, public deployment, and authenticated notification delivery remain separate verification work.
 
+### Interrupted discard CI regression
+
+The amd64 Phase 3 job at `a047e369` failed at the interrupted-discard
+assertion after recovery started holding the live-backup fence on a second
+`rfc_sync` connection. The rootful Docker baseline reproduced the assertion.
+The probe now terminates the backend holding the candidate's exclusive
+generation lock and checks that the separate backup fence survives the
+termination. [Failed Phase 3 job](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46167171101/job/141053019853)
+
+On 2026-11-28, `scripts/ci/docker-e2e.py` built a native amd64 bundle on
+rootful Docker and verified it on both engines using Docker `29.10.1` and
+Compose `v5.8.1`. Phase 0 passed on rootful Docker. Full Phase 3 passed on
+both engines. Competing reconciliation was denied after the retirement backend
+exited, the interrupted candidate remained ready, and a fresh discard
+retired it. Unlink recovery, restore, and checkpoint recovery also passed.
+The offline Rust gate and Markdown link check passed.
+
 ## Phase 4
 
 The search gate passed locally on 2026-11-22 with rootless Docker Engine 29.10.0, Compose v5.8.0, Linux 7.0.0-44-generic amd64, Rust 1.99.1, and the Phase 0 PostgreSQL 19.0 Alpine image. Cargo used `/tmp/rust/target`. Test inputs, bind mounts, credentials, and cursor keys were under `/tmp`. The search library is available for Phase 5 MCP integration. [DSL reference](search.md)

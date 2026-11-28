@@ -353,13 +353,34 @@ parser_workers = 1
     print("Checkpoint commits, retries, expiry, eviction, corruption and GC passed", flush=True)
 
 
+def sync_exclusive_lock_pid(project, key):
+    pids = project.sql(f"""
+        SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+        WHERE a.usename = 'rfc_sync' AND a.backend_type = 'client backend'
+          AND a.datname = current_database() AND l.database = a.datid
+          AND l.locktype = 'advisory' AND l.mode = 'ExclusiveLock' AND l.granted
+          AND l.classid = (({key}::bigint >> 32) & 4294967295)::oid
+          AND l.objid = ({key}::bigint & 4294967295)::oid AND l.objsubid = 1
+    """).splitlines()
+    assert len(pids) == 1, f"expected one Sync backend for advisory key {key}, found {pids}"
+    return int(pids[0])
+
+
 def check_discard_and_unlink(project):
-    uncommitted = project.reconcile()["generation_id"]
+    uncommitted = int(project.reconcile()["generation_id"])
     with paused(project, "sync", "retirement_locked", "discard", uncommitted) as collector:
-        assert project.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='rfc_sync'") == "t"
+        # Recovery holds the live-backup fence on a separate connection.
+        retirement_pid = sync_exclusive_lock_pid(project, uncommitted)
+        backup_fence_pid = sync_exclusive_lock_pid(project, -5)
+        assert retirement_pid != backup_fence_pid, f"Sync backend {retirement_pid} holds both locks"
+        terminated = project.sql(f"SELECT pg_terminate_backend({retirement_pid}, 5000)")
+        assert terminated == "t", f"generation {uncommitted} backend {retirement_pid}: {terminated!r}"
+        assert sync_exclusive_lock_pid(project, -5) == backup_fence_pid, (
+            f"Sync backend {backup_fence_pid} lost the live-backup fence"
+        )
         project.invoke("sync", "full", error="another synchronization holds the corpus lock")
-        release(collector)
-        assert collector.returncode != 0
+        stdout, stderr = release(collector)
+        assert collector.returncode != 0, (uncommitted, stdout, stderr)
     assert project.state(uncommitted) == "ready"
     assert project.maintain("discard", uncommitted)["retired_generations"] == 1
     for boundary, state in (("before_retirement_commit", "ready"), ("after_retirement_commit", "deleting")):
