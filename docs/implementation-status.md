@@ -2437,3 +2437,15 @@ It exercised pre-commit image recovery, a streamed live backup restore,
 backfill, index disable, and automatic repair of a deliberately damaged
 derived seal. The cursor continued across the schema change and index
 disable.
+
+The full Phase 4 replay passed on the final fixture image. It compared 124
+generated and known expressions with the independent graph evaluator. On
+the 10,000-member fixture, a 64-literal absent-byte query evaluated 60
+RFCs before the fallback comparison budget stopped it and 188 RFCs with
+sealed postings. Both first pages had zero hits and a continuation. Live
+verification still read each authorized original that was evaluated.
+
+Phase 5 passed original-byte reads, search snippets, ripgrep, buffered
+rights revocation, stale cursors, and database session cleanup. The Phase 8
+destructive restore rehearsal verified 17 original blobs and 814 stored
+ranges. Its clients passed the wire checks against the restored stack.

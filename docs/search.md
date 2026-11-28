@@ -69,7 +69,7 @@ Serve selects an exact-search profile through `[search].exact_profile` in the [S
 | `conservative` | 4,096 | 1,024 | 64 MiB | 1 GiB | 64 |
 | `expanded` | 16,384 | 4,096 | 128 MiB | 2 GiB | 128 |
 
-The raised profiles admit at most two concurrent exact searches. Smaller pools may admit one. Saturation returns `resource_limit_exceeded`. Set `[search].disable_byte_index = true` to use bounded fallback with the selected limits.
+Indexed configurations and raised profiles admit at most two concurrent exact searches. Smaller pools may admit one. Saturation returns `resource_limit_exceeded`. Set `[search].disable_byte_index = true` to use bounded fallback with the selected limits. With the legacy profile this setting also restores ordinary pool admission.
 
 The engine accepts up to 8 KiB of query text, 4 KiB per decoded literal, 128 syntax nodes, 16 levels of nesting, and 64 normalized token terms. The SQL statement timeout is 5 seconds and the search deadline is 15 seconds. A deadline returns `deadline_exceeded`. Exceeding the PostgreSQL temporary-file limit returns `resource_limit_exceeded`. Failed native requests return a typed error without a continuation.
 

@@ -54,7 +54,7 @@ class Connection(http.client.HTTPSConnection):
             raise
 
 
-def exchange(address, port, context, name, arguments):
+def exchange(address, port, context, name, arguments, *, report_unavailable=False):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": name, "arguments": arguments, "_meta": {
             PREFIX + "protocolVersion": VERSION,
@@ -86,7 +86,10 @@ def exchange(address, port, context, name, arguments):
     result = result["result"]
     output = result["structuredContent"]
     outcome = output["code"] if result["isError"] else "ok"
-    assert outcome in {"ok", "resource_limit_exceeded", "deadline_exceeded"}, outcome
+    expected = {"ok", "resource_limit_exceeded", "deadline_exceeded"}
+    if report_unavailable:
+        expected.add("search_unavailable")
+    assert outcome in expected, (name, outcome)
     return [name, outcome, elapsed, output.get("source_bytes_charged", 0)]
 
 
@@ -95,7 +98,7 @@ def main():
     context = ssl.create_default_context(cafile="/capacity-ca.crt")
     gate = Path("/capacity-gate/go")
     print("ready", flush=True)
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 240
     while not gate.exists():
         assert time.monotonic() < deadline, "load client start deadline"
         time.sleep(0.025)
@@ -112,7 +115,8 @@ def main():
             if mode in {"search", "byte-search"}:
                 workload = BYTE_SEARCH if mode == "byte-search" else SEARCH
                 label, arguments = workload[index % len(workload)]
-                record = exchange("test-proxy", 8443, context, "search", {"limit": 20, **arguments})
+                record = exchange("test-proxy", 8443, context, "search", {"limit": 20, **arguments},
+                                  report_unavailable=mode == "byte-search")
                 record[0] = label
             else:
                 record = exchange("test-proxy", 8443, context, *MIX[index % len(MIX)])

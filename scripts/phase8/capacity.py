@@ -78,9 +78,10 @@ def clients(stack, work, count, mode):
         clients = {}
         measurements = []
         try:
+            starting = []
             for index in range(count):
                 name = f"{stack.name}-load-{index}"
-                command = [*stack.docker, "run", "--rm", "--name", name,
+                command = [*stack.docker, "run", *phase7.phase0.local_image_args(), "--rm", "--name", name,
                            "--network", f"{stack.name}_test_edge", "--read-only",
                            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                            "--pids-limit", "16", "--entrypoint", "python3",
@@ -89,9 +90,15 @@ def clients(stack, work, count, mode):
                            f"{stack.prefix}-fixtures", "-B", "/client.py", str(index), str(SECONDS)]
                 clients[name] = subprocess.Popen(command, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, text=True)
-            for client in clients.values():
-                assert select.select([client.stdout], [], [], 30)[0], "load worker startup timeout"
-                assert client.stdout.readline().strip() == "ready", "load worker startup failed"
+                starting.append(name)
+                if len(starting) == 4 or index + 1 == count:
+                    for pending in starting:
+                        client = clients[pending]
+                        assert select.select([client.stdout], [], [], 45)[0], (
+                            "load worker startup timeout", pending, count)
+                        assert client.stdout.readline().strip() == "ready", (
+                            "load worker startup failed", pending, client.stderr.read() if client.poll() is not None else "")
+                    starting.clear()
             temporary = gate / "start"
             temporary.write_text(mode)
             temporary.replace(gate / "go")
@@ -109,9 +116,17 @@ def clients(stack, work, count, mode):
         finally:
             active = [name for name, client in clients.items() if client.poll() is None]
             if active:
-                subprocess.run([*stack.docker, "rm", "-f", *active], capture_output=True, timeout=30)
+                try:
+                    subprocess.run([*stack.docker, "rm", "-f", *active], capture_output=True, timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
                 for name in active:
-                    clients[name].communicate(timeout=8)
+                    client = clients[name]
+                    try:
+                        client.communicate(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        client.kill()
+                        client.communicate()
 
 
 def shared_source(stack):
@@ -314,7 +329,7 @@ def search_capacity(stack, work, args):
     return profiles
 
 
-def byte_capacity(stack, work):
+def byte_capacity(stack, work, selected):
     config = work / "byte-capacity.toml"
     overlay = work / "byte-capacity.json"
     overlay.write_text(json.dumps({"services": {SERVE: {
@@ -325,10 +340,12 @@ def byte_capacity(stack, work):
     stack.run("stop", phase7.SYNC, timeout=50)
     profiles = {}
     for label, profile, off in (
+        ("expanded", "expanded", False), ("conservative", "conservative", False),
         ("legacy_fallback", "legacy", True), ("legacy_index", "legacy", False),
-        ("conservative", "conservative", False), ("expanded", "expanded", False),
         ("expanded_fallback", "expanded", True),
     ):
+        if selected and label not in selected:
+            continue
         stack.run("stop", SERVE, timeout=35)
         config.write_text(f'[search]\nexact_profile="{profile}"\ndisable_byte_index={str(off).lower()}\n')
         config.chmod(0o444)
@@ -346,6 +363,7 @@ def byte_capacity(stack, work):
                            "evaluated": page["coverage"]["evaluated"], "more": bool(page["next_cursor"])}
         profiles[label] = {"first_pages": first, "clients": {}}
         for count in CONCURRENCY:
+            print(f"Byte capacity {label} with {count} clients", flush=True)
             old_cpu, old_pool = cpu_sample(stack), pool_metrics(stack)
             records, samples = clients(stack, work, count, "byte-search")
             new_cpu, new_pool = cpu_sample(stack), pool_metrics(stack)
@@ -358,12 +376,21 @@ def byte_capacity(stack, work):
                 "peak_sample": {key: max(item[key] for item in samples) for key in samples[0]},
                 "after": recovery(stack, include_companions=False),
             }
+            unavailable = [name for name, result in stats.items()
+                           if result["outcomes"].get("search_unavailable")]
+            if unavailable:
+                print(f"Byte capacity {label} with {count} clients reported search_unavailable for "
+                      f"{', '.join(unavailable)}", flush=True)
+                profiles[label]["clients"][count]["disconnect_diagnostics"] = connection_counts(postgres_logs(stack))
         print(json.dumps({label: profiles[label]}), flush=True)
         config.chmod(0o644)
-    baseline = profiles["legacy_fallback"]["clients"]
-    gates = {"expanded_tls_first_page": profiles["expanded"]["first_pages"]["selective_tls"]["hits"] > 0,
-             "native_p95_ratios": {}}
+    expanded = profiles.get("expanded")
+    gates = {"expanded_tls_first_page": (expanded["first_pages"]["selective_tls"]["hits"] > 0
+                                         if expanded else None), "native_p95_ratios": {}}
     for label in ("conservative", "expanded"):
+        if label not in profiles or "legacy_fallback" not in profiles:
+            continue
+        baseline = profiles["legacy_fallback"]["clients"]
         ratios = gates["native_p95_ratios"][label] = {}
         for count, trial in profiles[label]["clients"].items():
             for name in ("native_token", "native_relationship"):
@@ -373,6 +400,11 @@ def byte_capacity(stack, work):
     gates["native_within_ten_percent"] = {
         label: all(ratio is not None and ratio <= 1.10 for ratio in ratios.values())
         for label, ratios in gates["native_p95_ratios"].items()
+    }
+    gates["search_unavailable"] = {
+        name: sum(query["outcomes"].get("search_unavailable", 0)
+                  for trial in report["clients"].values() for query in trial["queries"].values())
+        for name, report in profiles.items()
     }
     return {"profiles": profiles, "gates": gates}
 
@@ -411,7 +443,7 @@ def run_profile(root, args, publication_driver, search_driver, size):
             stack.start()
             stack.sql("-c", "ANALYZE")
             if args.byte_index:
-                return {"rfc_count": size, "byte_search": byte_capacity(stack, work),
+                return {"rfc_count": size, "byte_search": byte_capacity(stack, work, args.byte_profile),
                         "query_plans": plans,
                         "index_bytes": int(stack.sql("-c", "SELECT rfc.byte_index_bytes()"))}
             if args.native_search_only:
@@ -445,11 +477,16 @@ def main():
     parser.add_argument("--baseline-serve-image", help="compare an existing dedicated-session Serve image")
     parser.add_argument("--pool-trials", type=int, default=3)
     parser.add_argument("--byte-index", action="store_true", help="compare the byte-index search profiles")
+    parser.add_argument("--byte-profile", action="append",
+                        choices=("legacy_fallback", "legacy_index", "conservative", "expanded", "expanded_fallback"),
+                        help="limit the byte-index probe to selected profiles")
     parser.add_argument("--native-search-only", action="store_true", help="measure native and hybrid search")
     parser.add_argument("--search-baseline-image", help="pinned pre-change Serve image for the search comparison")
     args = arguments(parser)
     if args.byte_index and (args.native_search_only or args.baseline_serve_image):
         parser.error("--byte-index selects a separate benchmark")
+    if args.byte_profile and not args.byte_index:
+        parser.error("--byte-profile requires --byte-index")
     if args.search_baseline_image and not args.native_search_only:
         parser.error("--search-baseline-image requires --native-search-only")
     if args.native_search_only and args.baseline_serve_image:
@@ -464,7 +501,8 @@ def main():
         phase4.search_driver(docker, args.image_prefix, search, False)
         sizes = (10000,) if args.byte_index else (1000,) if args.baseline_serve_image else (1000, 10000)
         reports = [run_profile(root, args, publication, search, size) for size in sizes]
-    filename = ("byte-index-capacity.json" if args.byte_index else "search-capacity.json" if args.native_search_only
+    filename = ("byte-index-selected-capacity.json" if args.byte_profile else
+                "byte-index-capacity.json" if args.byte_index else "search-capacity.json" if args.native_search_only
                 else "pool-comparison.json" if args.baseline_serve_image else "capacity.json")
     (args.evidence / filename).write_text(json.dumps({
         "warmup_seconds": 0 if args.baseline_serve_image else 3, "sample_seconds": SECONDS, "reports": reports,

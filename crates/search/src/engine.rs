@@ -494,7 +494,7 @@ impl Search {
         }
         let plan = Plan::new(query::parse(&request.query)?);
         let _exact = if matches!(plan.strategy(), Strategy::Hybrid)
-            && !matches!(self.exact_profile, ExactProfile::Legacy)
+            && (self.use_byte_index || !matches!(self.exact_profile, ExactProfile::Legacy))
         {
             Some(
                 self.exact_requests
