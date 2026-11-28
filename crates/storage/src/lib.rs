@@ -1,6 +1,7 @@
 //! Immutable original-byte storage and PostgreSQL read access.
 
 pub mod blob;
+pub mod byte_index;
 pub mod manifest;
 pub mod policy;
 pub mod postgres;

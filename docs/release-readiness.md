@@ -78,13 +78,26 @@ host filesystem cache remains warm.
 Use the Phase 4 differential probe with `--baseline-search-image IMAGE` to
 compare complete cursor chains and measure time to the first nonempty result.
 Use the automatic upgrade probe with `--case online` and
-`--baseline-serve-image IMAGE` to check the live schema 13 cutover, failed
-replacement recovery, and continuation across a rollback. [Search verification](implementation-status.md#postgresql-native-search)
+`--baseline-serve-image IMAGE --baseline-sync-image IMAGE` to check the
+schema 13 to 14 cutover, failed replacement recovery, backfill and cursor
+continuation with the index enabled and disabled. [Earlier search verification](implementation-status.md#postgresql-native-search)
 
 The 10,000-RFC local fixture met the single-client 100 ms p95 goal for
 the warm query mix. Five native query shapes exceeded 500 ms p95 at
 16 clients. The separate sparse-title cursor-chain case also exceeded
 100 ms for its first result. These measurements cover local fixture runs.
+
+### Exact byte search
+
+Run `scripts/phase8/capacity.py --byte-index` with the candidate image
+prefix and an evidence directory under `/tmp`. The probe compares
+legacy fallback, indexed legacy, conservative, expanded, and expanded
+fallback on the same 10,000-RFC fixture at 1, 4, 16, and 32 clients. Check
+the expanded first-page TLS result and compare native p95 against the
+legacy fallback run. Use Phase 4 to verify byte results, coverage, and
+strict live-read behavior independently. Index size from the synthetic
+fixture reflects its shared originals. Size production storage with
+distinct authorized digests and WAL measurements from the intended corpus.
 
 ## Bounded official-source verification
 

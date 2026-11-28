@@ -95,3 +95,18 @@ fixture provenance. The original serializers and evidence for manifest
 formats 1–4 remain available for historical verification. The rights ledger
 survives generation deletion and applies to all readable generations.
 [Source policy](source-policy.md)
+
+## Byte-trigram index
+
+Schema 14 stores derived version 1 postings by verified original TXT digest.
+Each posting is a big-endian three-byte value. Byte-identical originals share
+postings across versions and generations. Sync seals sorted, distinct
+postings and their digest-bound checksum in one transaction. Serve can read
+the seal and postings through a pinned, authorized generation search.
+Publication and generation manifests are independent of the index.
+
+Backfill tolerates pending and deferred digests. The index stores at most
+131,072 distinct grams for one digest. Larger originals use exact fallback.
+GC retires postings in bounded batches after the corresponding corpus
+references disappear. A deployment seal audit can retire an inconsistent
+derived record for rebuilding from the original. [Online deployment](deployment.md#upgrade-existing-volumes)

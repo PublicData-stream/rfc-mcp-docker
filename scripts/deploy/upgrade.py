@@ -141,7 +141,7 @@ class Deployment:
 
 
 @contextmanager
-def peer_session(stack):
+def peer_session(stack, locks=((-2, "migration"), (-3, "Sync leader"), (-1, "corpus coordinator"))):
     # EOF closes the connection and releases session locks, including after a SQL error.
     with subprocess.Popen(stack.exec(*PSQL), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as process:
@@ -158,7 +158,7 @@ def peer_session(stack):
 
         try:
             query("SET lock_timeout = '5s';")
-            for lock, purpose in ((-2, "migration"), (-3, "Sync leader"), (-1, "corpus coordinator")):
+            for lock, purpose in locks:
                 if query(f"SELECT pg_catalog.pg_try_advisory_lock({lock}::bigint);") != "t\n":
                     raise ValueError(f"the {purpose} lock is already held")
             yield query
@@ -421,10 +421,10 @@ ORDER BY b.byte_length, d.rfc_id LIMIT 1
 
 
 @contextmanager
-def serve_override(stack, image):
+def serve_override(stack, image, service=SERVE):
     with tempfile.TemporaryDirectory(prefix="rfc-serve-image-", dir="/tmp") as directory:
         override = Path(directory, "compose.json")
-        override.write_text(json.dumps({"services": {SERVE: {"image": image}}}))
+        override.write_text(json.dumps({"services": {service: {"image": image}}}))
         yield [*stack.compose, "-f", str(override)]
 
 
@@ -612,14 +612,362 @@ def online_deploy(stack, journal, state, native):
     return True
 
 
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+INDEX_PAUSE = """UPDATE rfc.byte_index_control
+SET read_enabled=false, write_until='-infinity', max_bytes=0 WHERE singleton"""
+INDEX_STATUS = """
+WITH eligible AS MATERIALIZED (
+    SELECT DISTINCT txt_digest, byte_length FROM rfc.byte_index_eligible
+), observed AS (
+    SELECT e.byte_length, s.gram_count, s.retry_after,
+           width_bucket(e.byte_length, ARRAY[0, 8192, 32768, 131072, 524288, 2097152]::bigint[]) AS band
+    FROM eligible e LEFT JOIN rfc.byte_index_state s
+      ON s.txt_digest=e.txt_digest AND s.format_version=1
+), bands AS (
+    SELECT band, count(*) FILTER (WHERE gram_count IS NULL AND retry_after IS DISTINCT FROM 'infinity') AS pending,
+           avg(gram_count) AS sampled_grams, avg(byte_length) AS average_length
+    FROM observed GROUP BY band
+)
+SELECT rfc.byte_index_bytes(),
+       (SELECT count(*) FROM observed WHERE gram_count IS NOT NULL),
+       (SELECT coalesce(sum(gram_count),0) FROM observed),
+       (SELECT coalesce(sum(pending),0) FROM bands),
+       (SELECT count(*) FROM observed WHERE gram_count IS NULL AND retry_after IS NULL
+             OR gram_count IS NULL AND retry_after <= clock_timestamp()),
+       (SELECT coalesce(sum(pending * least(131072, coalesce(sampled_grams, average_length))),0)::bigint FROM bands),
+       pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::bigint
+"""
+
+
+def save_online_journal(journal, state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=journal.parent, delete=False) as pending:
+        try:
+            json.dump(state, pending)
+            pending.flush()
+            os.fsync(pending.fileno())
+            os.replace(pending.name, journal)
+            directory = os.open(journal.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(pending.name).unlink(missing_ok=True)
+
+
+def installed_cursor_key(stack, prior):
+    secret = next(item for item in stack.services[SERVE]["secrets"] if item.get("target") == "cursor_key")
+    path = Path(stack.secrets[secret["source"]]["file"])
+    installed = capture([*stack.docker, "exec", prior["id"], "sha256sum", "/run/secrets/cursor_key"])
+    candidate = capture([*stack.docker, "run", "--rm", "--pull=never", "--network=none",
+                         "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                         "--user", stack.services[SERVE]["user"], "--entrypoint", "/bin/sh",
+                         "--mount", f"type=bind,src={path},dst=/run/cursor-key,readonly",
+                         stack.ids[SERVE], "-ec", 'test "$(wc -c </run/cursor-key)" -eq 48; '
+                         'sha256sum /run/cursor-key'])
+    if candidate.split()[0] != installed.split()[0]:
+        raise ValueError("online deployment requires the installed cursor key")
+
+
+def byte_index_state(stack):
+    deployed = {service: stack.service_container(service) for service in (SERVE, SYNC, FEED, "postgres")}
+    if not all(item and item["running"] for item in deployed.values()):
+        raise ValueError("online byte index migration requires a running Serve, Sync, Feed and PostgreSQL")
+    for service, item in deployed.items():
+        if service in (FEED, "postgres") and item["image"] != stack.ids[service]:
+            raise ValueError(f"the online migration requires the installed {service} image")
+        with serve_override(stack, item["reference"], service) as compose:
+            if item["hash"] != config_hashes(compose).get(service):
+                raise ValueError(f"{service} configuration differs from the running deployment")
+    for name in ("pgdata", "mirror", "db_backups"):
+        volume = stack.volumes[name]
+        actual, = json.loads(capture([*stack.docker, "volume", "inspect", volume["name"]]))
+        if actual["Driver"] != volume.get("driver", "local") or actual["Options"] != volume.get("driver_opts"):
+            raise ValueError(f"{name} does not match the running deployment")
+    installed_cursor_key(stack, deployed[SERVE])
+    location = capture(stack.exec(*PSQL, "-c", """
+        SELECT current_setting('data_directory') = '/var/lib/postgresql/19/docker'
+           AND NOT EXISTS (SELECT FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global'))
+    """)).strip()
+    if location != "t":
+        raise ValueError("online indexing requires the standard PostgreSQL data directory without external tablespaces")
+    for filename in ("migrate.sql", "0014-byte-trigrams.sql"):
+        checksum = capture(stack.exec("sha256sum", f"/migrations/{filename}")).split()[0]
+        if checksum != hashlib.sha256((MIGRATIONS / filename).read_bytes()).hexdigest():
+            raise ValueError("the live PostgreSQL migration mount differs from this checkout")
+    return {"kind": "byte-index", "prior": {role: deployed[role] for role in (SERVE, SYNC)},
+            "companions": {role: deployed[role] for role in (FEED, "postgres")}}
+
+
+def verify_online_sync(stack):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        try:
+            output = capture([*stack.compose, "exec", "-T", SYNC, "rfc-mcp-docker-sync", "status", "--json"], timeout=8)
+            if json.loads(output)["live"]["state"] == "available":
+                return
+        except (KeyError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.5)
+    raise ValueError("Sync daemon did not report readiness after replacement")
+
+
+def run_replacement(stack, role, image=None):
+    def replace(compose):
+        subprocess.run([*compose, "up", "-d", "--no-deps", "--force-recreate", "--pull", "never",
+                        role], check=True, timeout=105)
+    if image is None:
+        replace(stack.compose)
+    else:
+        with serve_override(stack, image, role) as compose:
+            replace(compose)
+
+
+def recover_byte_index(stack, journal, state, schema):
+    verify_companions(stack, state["companions"])
+    if schema == 14:
+        capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
+        if state["source_schema"] == 13:
+            return
+    for role in (SYNC, SERVE):
+        prior = state["prior"][role]
+        current = stack.service_container(role)
+        if current and current["running"] and current["image"] == prior["image"]:
+            continue
+        if stack.image_id(prior["image"]) != prior["image"]:
+            raise ValueError(f"previous {role} image is unavailable")
+        reference = prior["reference"]
+        try:
+            if stack.image_id(reference) != prior["image"]:
+                reference = prior["image"]
+        except subprocess.CalledProcessError:
+            reference = prior["image"]
+        run_replacement(stack, role, reference)
+        (verify_online_serve if role == SERVE else verify_online_sync)(stack)
+    verify_companions(stack, state["companions"])
+    journal.unlink(missing_ok=True)
+
+
+def snapshot_backup(stack):
+    system_id = capture(stack.exec(*PSQL, "-c", "SELECT system_identifier FROM pg_control_system()")).strip()
+    device = int(capture(stack.exec("stat", "-c", "%d", "/var/lib/postgresql")).strip())
+    # Permit normal Sync writes while excluding the physical delete phase.
+    with peer_session(stack, ((-5, "backup GC fence"),)) as query:
+        query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;")
+        snapshot = query("SELECT pg_export_snapshot();").strip()
+        if not re.fullmatch(r"[A-Fa-f0-9-]+", snapshot):
+            raise ValueError("invalid exported PostgreSQL snapshot")
+        inventory = {name: query(statement + ";") for name, statement in INVENTORY.items()}
+        header = json.dumps({"system_identifier": system_id, "database_device": device,
+                             "inventory": inventory}).encode() + b"\n"
+        mirror = stack.volumes["mirror"]["name"]
+        backups = stack.volumes["db_backups"]["name"]
+        command = [*stack.docker, "run", "--rm", "-i", "--pull=never", "--network=none",
+                   "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", "70:70",
+                   "--tmpfs", "/tmp:size=16m,mode=1777,nosuid,nodev,noexec", "--shm-size", "128m",
+                   "--memory", "2g", "--pids-limit", "128",
+                   "--mount", f"type=volume,source={mirror},target=/mirror,readonly",
+                   "--mount", f"type=volume,source={backups},target=/backups",
+                   stack.ids["db-maintenance"], "--live-backup"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE) as verifier:
+            try:
+                verifier.stdin.write(header)
+                verifier.stdin.flush()
+                subprocess.run(stack.exec("pg_dump", "-Fc", "--schema=rfc", "--lock-wait-timeout=5000",
+                                          "--snapshot", snapshot, "-U", "postgres", "-d", "rfc"),
+                               stdout=verifier.stdin, check=True, timeout=1200)
+                verifier.stdin.close()
+                status = verifier.wait(timeout=1800)
+                if status != 0:
+                    raise ValueError(f"live backup verification exited with status {status}")
+            finally:
+                if verifier.poll() is None:
+                    verifier.terminate()
+                    try:
+                        verifier.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        verifier.kill()
+                        verifier.wait()
+        query("COMMIT;")
+
+
+def apply_byte_index_ddl(stack):
+    command = stack.exec(*PSQL, "-v", "online_byte_index=1",
+                         "-c", "SET lock_timeout='250ms'; SET statement_timeout='5s'",
+                         "-f", "/migrations/migrate.sql")
+    deadline = time.monotonic() + 60
+    while True:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            return
+        if "canceling statement due to lock timeout" not in result.stderr or time.monotonic() >= deadline:
+            raise ValueError(f"online schema migration failed: {result.stderr.strip()}")
+        time.sleep(1)
+
+
+def disk_space(stack):
+    paths = ("/var/lib/postgresql", "/var/lib/postgresql/19/docker/pg_wal")
+    if len(set(capture(stack.exec("stat", "-c", "%d", *paths)).splitlines())) != 1:
+        raise ValueError("online indexing requires PGDATA and WAL on the same filesystem")
+    result = capture(stack.exec("df", "-kP", *paths))
+    space = [tuple(int(fields[i]) * 1024 for i in (1, 3))
+             for line in result.splitlines()[1:] if (fields := line.split())]
+    if len(space) != 2 or space[0][0] != space[1][0]:
+        raise ValueError("online indexing requires PGDATA and WAL on the same filesystem")
+    return space[0][0], min(space[0][1], space[1][1])
+
+
+def set_index_credit(stack, allowance, duration, *, enabled=None):
+    read = "" if enabled is None else f", read_enabled={'true' if enabled else 'false'}"
+    expiry = "clock_timestamp() + interval '30 seconds'" if duration == "lease" else (
+        "'infinity'" if duration == "persistent" else "'-infinity'")
+    capture(stack.exec(*PSQL, "-c", f"UPDATE rfc.byte_index_control SET max_bytes={allowance}, "
+                       f"write_until={expiry}{read} WHERE singleton"))
+
+
+def audit_index_seals(stack):
+    after = 0
+    while True:
+        rows = capture(stack.exec(*PSQL, "-c", f"SELECT * FROM rfc.byte_index_check({after},32)")).splitlines()
+        if not rows:
+            return
+        for row in rows:
+            identifier, valid = row.split("|")
+            after = int(identifier)
+            if valid != "t":
+                capture(stack.exec(*PSQL, "-c", f"DELETE FROM rfc.byte_index_state WHERE posting_id={after}"))
+                print(f"Retired inconsistent byte index seal {after}", flush=True)
+
+
+def supervise_index(stack, args):
+    starter, started_lsn = None, None
+    last, progressed = None, time.monotonic()
+    while True:
+        total, free = disk_space(stack)
+        floor = max(total // 5, 4 * GIB, args.index_min_free_bytes)
+        data, sealed, grams, pending, ready, remaining, lsn = map(
+            int, capture(stack.exec(*PSQL, "-c", INDEX_STATUS), timeout=20).split("|"))
+        if starter is None:
+            starter, started_lsn = data, lsn
+        # Credit against observed write amplification, including WAL from
+        # concurrent writers. The first writes use a small pilot allocation.
+        growth = max(1, data - starter)
+        factor = min(8, max(2, 1 + (lsn - started_lsn) // growth))
+        allowance = max(0, (free - floor - 128 * MIB) // factor)
+        if last != (sealed, pending):
+            last, progressed = (sealed, pending), time.monotonic()
+            bytes_per_gram = max(100, data // max(1, grams))
+            print(f"Byte index sealed={sealed} pending={pending} next={ready} index_bytes={data} "
+                  f"projected_remaining_bytes={remaining * bytes_per_gram} free_bytes={free} "
+                  f"free_floor={floor} wal_since_start={lsn - started_lsn}", flush=True)
+        if pending == 0:
+            set_index_credit(stack, data + min(allowance, 64 * MIB), "persistent", enabled=True)
+            return True
+        if time.monotonic() - progressed > 90:
+            set_index_credit(stack, data, "paused")
+            print("Byte index backfill paused; rerun deploy after disk or originals recover", flush=True)
+            return False
+        if ready == 0 or allowance <= MIB:
+            set_index_credit(stack, data, "paused")
+        else:
+            set_index_credit(stack, data + min(allowance, 128 * MIB), "lease")
+        time.sleep(5)
+
+
+def online_byte_index(stack, journal, state, schema, args):
+    verify_companions(stack, state["companions"])
+    try:
+        for role in (SERVE, SYNC):
+            current = stack.service_container(role)
+            if current and current["image"] not in (state["prior"][role]["image"], stack.ids[role]):
+                raise ValueError(f"{role} changed independently during the online migration")
+        for role in (SERVE, SYNC):
+            stack.verify_images()
+            current = stack.service_container(role)
+            if current is None or not current["running"] or current["image"] != stack.ids[role]:
+                stack.probe("serve-db-preflight" if role == SERVE else "sync-db-preflight",
+                            "--phase1-check-storage")
+                run_replacement(stack, role)
+            if stack.service_container(role)["image"] != stack.ids[role]:
+                raise ValueError(f"unexpected {role} image after online replacement")
+            (verify_online_serve if role == SERVE else verify_online_sync)(stack)
+            verify_companions(stack, state["companions"])
+        if schema == 13:
+            snapshot_backup(stack)
+            verify_companions(stack, state["companions"])
+            apply_byte_index_ddl(stack)
+        for role, preflight in ((SERVE, "serve-db-preflight"), (SYNC, "sync-db-preflight")):
+            if stack.service_container(role)["image"] != stack.ids[role]:
+                raise ValueError(f"schema 14 online backfill requires the installed compatible {role} image")
+            stack.probe(preflight, "--phase1-check-storage")
+        verify_online_serve(stack, native=True)
+        verify_online_sync(stack)
+        capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
+        audit_index_seals(stack)
+        set_index_credit(stack, 0, "paused", enabled=True)
+        if not supervise_index(stack, args):
+            verify_companions(stack, state["companions"])
+            return
+        if capture(stack.exec(*PSQL, "-c", INVENTORY["pointer"])).split("|")[0]:
+            serve_rpc(stack, "tools/call", "search", {"query": 'in::fulltext:"TLS"', "limit": 1})
+        verify_companions(stack, state["companions"])
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+        actual = live_database(stack)
+        if actual and actual[1] in (list(range(1, 14)), list(range(1, 15))):
+            recover_byte_index(stack, journal, state, actual[1][-1])
+        raise
+    journal.unlink(missing_ok=True)
+    print("PostgreSQL and Feed remained online during byte index deployment", flush=True)
+
+
 def automatic(args):
     stack = Deployment(args, manual=False)
     if args.command == "preflight" and not args.apply:
         validate_target(stack)
         return
     with deployment_lock(stack) as journal:
-        if journal.exists():
-            recover_online_serve(stack, journal, json.loads(journal.read_text()))
+        if args.disable_byte_index:
+            if not stack.postgres or live_database(stack) != (19, list(range(1, 15))):
+                raise ValueError("disabling the byte index requires live schema 14 PostgreSQL")
+            capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
+            print("Byte index reads and backfill disabled", flush=True)
+            return
+        state = json.loads(journal.read_text()) if journal.exists() else None
+        if state and state.get("kind") != "byte-index":
+            recover_online_serve(stack, journal, state)
+            state = None
+        target = stack.services["db-maintenance"]["environment"]["RFC_STORAGE_SCHEMA_TARGET"]
+        deployed_apps = stack.running_applications()
+        if args.command == "deploy" and target == "14" and stack.postgres and deployed_apps:
+            actual = live_database(stack)
+            if actual is None:
+                raise ValueError("could not identify the live database for the deployment")
+            if actual in ((19, list(range(1, 14))), (19, list(range(1, 15)))):
+                for role in (SERVE, SYNC):
+                    if (stack.schema_required(role) != "14" or capture(stack.image_command(
+                            stack.ids[role], "--online-byte-index-rollout")).strip() != "1"):
+                        raise ValueError(f"{role} lacks schema 14 online compatibility")
+                requested = {role: stack.ids[role] for role in (SERVE, SYNC)}
+                configuration = config_hashes(stack.compose)
+                if state is None:
+                    state = byte_index_state(stack)
+                    state["source_schema"] = actual[1][-1]
+                    for role in (SERVE, SYNC):
+                        prior = state["prior"][role]
+                        if int(stack.schema_required(role, prior["image"])) not in (actual[1][-1], 14):
+                            raise ValueError(f"installed {role} image is incompatible with online recovery")
+                    state["target"] = requested
+                    state["configuration"] = configuration
+                    state["volumes"] = stack.volumes
+                    save_online_journal(journal, state)
+                elif (state["target"] != requested or state["configuration"] != configuration
+                      or state["volumes"] != stack.volumes):
+                    raise ValueError("resume the recorded online deployment with the same images and configuration")
+                online_byte_index(stack, journal, state, actual[1][-1], args)
+                return
+        if state:
+            raise ValueError("could not safely resume the online byte index deployment")
         native = stack.native_search(stack.ids[SERVE])
         if args.command == "deploy":
             state = online_state(stack)
@@ -652,7 +1000,9 @@ def automatic(args):
             run_compose(stack, "stop", "-t", "30", SERVE, timeout=55)
             raise
         run_compose(stack, "up", "-d", "--pull", "never", SYNC, FEED)
-
+        if target == "14":
+            verify_online_sync(stack)
+            supervise_index(stack, args)
 
 
 def main():
@@ -663,9 +1013,15 @@ def main():
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--backup-dir", type=Path, help="verified independent backup required for migration")
     parser.add_argument("--context")
+    parser.add_argument("--disable-byte-index", action="store_true", help="disable index reads and pause backfill")
+    parser.add_argument("--index-min-free-bytes", type=int, default=0, help="raise the online index disk floor")
     parser.add_argument("-f", "--file", action="append", type=Path, default=[],
                         help="add an overlay after the repository Compose file")
     args = parser.parse_args()
+    if args.index_min_free_bytes < 0:
+        parser.error("--index-min-free-bytes must be nonnegative")
+    if args.disable_byte_index and args.command != "deploy":
+        parser.error("--disable-byte-index requires deploy")
     if args.apply and args.command != "preflight":
         parser.error("--apply requires preflight")
     if args.backup_dir and args.command:

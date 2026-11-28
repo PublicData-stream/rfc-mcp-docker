@@ -92,6 +92,21 @@ async fn recover(
     tx.commit().await?;
     report.cleaned_stages = mirror.recover_staging()?;
 
+    // The live backup holds this same lock from snapshot export through
+    // mirror copy. A separate connection releases it on every exit.
+    let gc_fence = Writer::connect().await?;
+    let held: bool = gc_fence
+        .client
+        .query_one("SELECT pg_catalog.pg_try_advisory_lock(-5::bigint)", &[])
+        .await?
+        .try_get(0)?;
+    if !held {
+        if matches!(operation, Maintenance::Discard(_)) {
+            return Err("a live backup currently protects generation files".into());
+        }
+        return Ok(report);
+    }
+
     if let Maintenance::Discard(target) = operation {
         if !retire(writer, mirror, target, false, &retention, true).await? {
             return Err("generation is not ready for discard or is busy".into());
@@ -140,6 +155,22 @@ async fn recover(
     tx.query_one("SELECT rfc.mark_unreachable_blobs()", &[])
         .await?;
     tx.commit().await?;
+    if writer.byte_index_available().await? {
+        for _ in 0..32 {
+            let pruned: bool = writer
+                .client
+                .query_one("SELECT rfc.byte_index_prune()", &[])
+                .await?
+                .try_get(0)?;
+            if !pruned {
+                break;
+            }
+        }
+        writer
+            .client
+            .query_one("SELECT rfc.mark_unreachable_blobs()", &[])
+            .await?;
+    }
 
     for shard in 0..=u8::MAX {
         let digests = mirror.inventory_shard(shard)?;

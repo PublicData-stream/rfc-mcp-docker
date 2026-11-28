@@ -11,6 +11,7 @@ use tokio_postgres::{Client, GenericClient, Transaction};
 
 mod acquisition;
 mod audit;
+mod byte_index;
 mod candidate;
 mod checkpoint;
 mod config;
@@ -52,6 +53,17 @@ pub struct Writer {
 }
 
 impl Writer {
+    async fn byte_index_available(&self) -> Result<bool> {
+        Ok(self
+            .client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version=14)",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     pub async fn connect() -> Result<Self> {
         Ok(Self {
             client: connect(RuntimeRole::Sync).await?,

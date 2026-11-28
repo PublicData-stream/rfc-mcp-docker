@@ -304,7 +304,7 @@
   },
   {
     "name": "search",
-    "description": "Search RFCs in RFC ID order, with optional original excerpts. Exact full-text predicates use bounded scanning and can yield an empty page with a next_cursor. Other queries page by matching RFCs. Follow any next_cursor with the same arguments.",
+    "description": "Search RFCs in RFC ID order, with optional original excerpts. Search advances toward the requested number of hits until a page or work limit is reached. Exact full-text matches verify original bytes. A partial page can contain zero hits. Follow any next_cursor with the same arguments.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",

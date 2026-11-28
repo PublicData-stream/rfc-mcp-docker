@@ -2397,3 +2397,43 @@ and restart counts. It also verified rights restrictions across two
 Serve replicas and retained authenticated Feed publications. The replay
 used separate capped ext4 fixtures and waited for the Service endpoint
 to accept connections after each replacement.
+
+## Byte-trigram exact search
+
+Schema 14 adds sealed postings keyed by verified original TXT digest. The
+hybrid executor uses the postings to avoid comparisons and still verifies
+the original bytes before deciding an exact predicate. SQL-native searches
+retain their existing execution path. Search exposes bounded legacy,
+conservative, and expanded profiles through Serve configuration.
+
+The online deployment path rolls Serve and Sync against schema 13, verifies
+an independent live backup, and applies additive SQL while PostgreSQL and
+Feed remain running. Sync then builds from the local mirror under the
+deployment's disk allowance. Search can serve any generation with mixed
+index coverage and retains v2 cursors. [Deployment](deployment.md#upgrade-existing-volumes)
+
+The frozen Rust gate, all-feature Clippy and tests, 258-case HTTP mutation
+probe, Phase 0 Compose isolation, and documentation link checks passed.
+Phase 4 verified index seals, scoped writer privileges, strict result and
+coverage parity on byte and mixed expressions, and corrupt-original UNKNOWN
+behavior on the private fixtures.
+
+A populated Compose rehearsal with the earlier Serve and Sync binaries
+verified the exported backup and preserved the PostgreSQL and Feed
+container identities. The fixture sealed 11 authorized digests in about
+624 KiB of PostgreSQL tables and indexes. Restart-free index disable and
+resumption preserved the pinned cursor and existing backup.
+
+Minikube v1.39.0 with Kubernetes v1.37.0 verified the stopped schema 12
+to 14 upgrade, backup restore, and repeated startup. A separate live
+schema 13 to 14 probe held an existing Serve-role database reader across
+DDL, observed schema 14 on that connection, and verified PostgreSQL's
+start time was unchanged. The disposable profile and namespace were
+removed.
+
+The final-image Compose replay sent 75 pinned exact-search probes during
+migration and observed one interruption sample during Serve replacement.
+It exercised pre-commit image recovery, a streamed live backup restore,
+backfill, index disable, and automatic repair of a deliberately damaged
+derived seal. The cursor continued across the schema change and index
+disable.

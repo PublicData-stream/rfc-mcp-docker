@@ -456,14 +456,70 @@ def prepare(source, major, target):
         print(f"Database prepared: PostgreSQL {major} to 19, application schema {len(history)} to {target}")
 
 
+def live_backup():
+    raw = sys.stdin.buffer.readline(128 * 1024 * 1024)
+    require(raw.endswith(b"\n"), "missing live backup inventory")
+    specification = json.loads(raw)
+    source_id = specification["system_identifier"]
+    files = specification["inventory"]
+    require(re.fullmatch(r"[0-9]+", source_id) and files.keys() == INVENTORY.keys(),
+            "invalid live backup inventory")
+    require(BACKUPS.is_dir() and BACKUPS.stat().st_uid == os.getuid()
+            and BACKUPS.stat().st_mode & 0o077 == 0
+            and BACKUPS.stat().st_dev not in (specification["database_device"], MIRROR.stat().st_dev),
+            "live backup requires separate, private backup storage")
+    token = f"pg19-schema13-live-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(6)}"
+    partial = Path(tempfile.mkdtemp(prefix=".incomplete-", dir=BACKUPS))
+    try:
+        archive = partial / "corpus.dump"
+        with archive.open("xb") as stream:
+            shutil.copyfileobj(sys.stdin.buffer, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for name, value in files.items():
+            (partial / name).write_text(value)
+        copy_blobs(partial, files["blobs"])
+        with tempfile.TemporaryDirectory(prefix="restore-", dir=partial) as restoring, \
+             tempfile.TemporaryDirectory(prefix="rfc-live-backup-", dir="/tmp") as sockets:
+            staged = Path(restoring, "data")
+            init(staged)
+            with cluster(staged, 19, Path(sockets, "restore")) as restored:
+                bootstrap(restored, verifiers=dict.fromkeys(ROLES))
+                run([tool("pg_restore"), "-h", str(restored), "-U", "postgres", "-d", "rfc",
+                     "--exit-on-error", "--single-transaction", str(archive)])
+                require(get_history(restored) == list(range(1, 14)) and inventory(restored) == files,
+                        "live backup restore differs from the exported snapshot")
+        with archive.open("rb") as stream:
+            archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        publish_json(partial / "receipt.json", {
+            "postgres_major": 19, "system_identifier": source_id, "history": list(range(1, 14)),
+            "archive_sha256": archive_sha, "method": "live-snapshot",
+        })
+        for root, _, names in os.walk(partial, topdown=False):
+            for name in names:
+                with (Path(root) / name).open("rb") as stream:
+                    os.fsync(stream.fileno())
+            fsync_directory(Path(root))
+        partial.rename(BACKUPS / token)
+        fsync_directory(BACKUPS)
+    finally:
+        if partial.exists():
+            shutil.rmtree(partial)
+    print(f"Verified live backup: {token}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version",
                         version="rfc-mcp-docker-maintenance " + os.getenv("RFC_MAINTENANCE_VERSION", "0.0.0"))
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--online-current", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--live-backup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.live_backup:
+        live_backup()
+        return
     target = migration_target()
     if args.check:
         source, major = locate()

@@ -125,12 +125,12 @@ Use the [operating checks](#operate-and-recover) to match the active PostgreSQL 
 
 ### Upgrade existing volumes
 
-Use the matching schema 13 release. Prepare the current ingestion TOML,
+Use the matching schema 14 release. Prepare the current ingestion TOML,
 private spool and audit filesystems, and the independent backup storage.
 Preserve the leases and cooldown recorded in the old spool. Remove legacy
 bulk and HTTPS shadow overrides from the target command.
 
-- For an online search rollout on an existing PostgreSQL 19, schema 13 deployment, change only the qualified `RFC_SERVE_IMAGE` pin and run the host deploy command. Keep the installed Sync, Feed, Maintenance, and PostgreSQL pins and the existing cursor key. The command automatically chooses the online path after checking the running deployment. It keeps PostgreSQL, Sync, and Feed online and briefly interrupts MCP while replacing the single Serve container.
+- For the online byte-index upgrade from PostgreSQL 19 and schema 13, update the Serve, Sync, and Maintenance image pins and run the host deploy command. Keep the PostgreSQL and Feed pins, deployment topology, volumes, and cursor key. The command replaces Serve and Sync one at a time while PostgreSQL and Feed remain running. MCP and Sync each have a brief interruption.
 - For a full-stack upgrade, close the external ingress route and run the same host deploy command. It stops Feed, gracefully stops Sync and Serve, stops PostgreSQL when required, runs maintenance, and verifies Serve before it starts Sync and Feed.
 - For a stopped deployment, use `compose up -d --wait` with the same project and backing volumes. To apply maintenance and check storage while keeping applications stopped, use the second command below.
 
@@ -155,18 +155,30 @@ publication sequence. If it finds an eligible whole-file read, it also
 reassembles the returned bytes and verifies their length and BLAKE3 digest.
 Verify the external HTTPS proxy path separately before reopening ingress.
 
-The online path sets a PostgreSQL temporary-file cap of at most 32 MiB per
-Serve backend. It uses the existing PostgreSQL peer connection and applies
-the setting to fresh Serve connections. It then checks readiness, MCP
-discovery, and a native search. The application schema, corpus, and generation
-history require no migration or re-ingestion. Maintenance provisions the cap
-for stopped and fresh deployments. If replacement or verification fails,
-the deploy command restores the previous image and role setting. Rerun
-`deploy` to recover an interrupted attempt. Keep the previous Serve image
-available locally during rollout. To roll back after a successful rollout,
-restore the previous Serve pin and run `deploy` again.
+The online path takes a database snapshot and verifies its archive and
+matching mirror copy before applying schema 14. Sync holds off destructive
+garbage collection during the copy while reconciliation and publication
+can proceed. Provision space on the private backup filesystem for the
+archive, mirror copy, and restore verification.
 
-The runner supports complete application schema histories 9 through 13. It
+The deploy command stays attached while Sync backfills authorized originals
+from the active and retained generations. It reports sealed and pending
+digests, index size, estimated growth, and WAL. It reserves the larger of
+20% of the PostgreSQL filesystem or 4 GiB, plus a margin for writes and
+WAL. Use `--index-min-free-bytes` to raise this floor. A pause leaves
+the applications serving through bounded fallback. Free space or repair
+unavailable originals, then rerun the same command. Once deployment
+finishes, Sync indexes newly published originals from the allocated
+incremental allowance. Rerun deploy to remeasure it.
+
+Pass `--disable-byte-index` to deploy to switch exact search to bounded
+fallback and pause further indexing. Deploy without that flag to check
+seals, repair inconsistencies, and resume. If pre-commit verification
+fails, deploy restores the previous application images. Once SQL commits,
+keep the compatible applications and use the fallback switch. Returning
+to the prior schema requires a matched backup and an explicit restore.
+
+The runner supports complete application schema histories 9 through 14. It
 also imports a dedicated RFC PostgreSQL 18 cluster from `18/docker` or
 `RFC_POSTGRES18_DATA_DIR`, a relative path beneath the PostgreSQL backing
 volume. Use a cleanly stopped source and keep its directory for recovery.
@@ -219,7 +231,7 @@ schema 11 and release `2.6.0` expects schema 12.
      -c 'SELECT generation_id, publication_sequence FROM rfc.active_generation'
    ~~~
 
-2. For a complete schema 9–12 history and a schema 13 target, use the
+2. For a complete schema 9–13 history and a schema 14 target, use the
    [upgrade procedure](#upgrade-existing-volumes). For a recovery that
    stays on `2.6.0`, use its pinned checkout and matching image set. Verify
    the independent backup and apply its manual peer-socket migration below
@@ -245,7 +257,7 @@ schema 11 and release `2.6.0` expects schema 12.
 
 ### Rollback
 
-For rollback within schema 13, stop Feed and Sync, read the active sequence,
+For a generation rollback, stop Feed and Sync, read the active sequence,
 and select a retained generation. Serve can continue handling reads.
 
 ~~~sh

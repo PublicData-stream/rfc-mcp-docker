@@ -22,7 +22,7 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const SCHEMA_VERSIONS: [i32; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
 const READ_DEADLINE: Duration = Duration::from_secs(15);
@@ -67,7 +67,7 @@ impl RuntimeRole {
         }
     }
 
-    fn privileges(self) -> Vec<String> {
+    fn privileges(self, byte_index: bool) -> Vec<String> {
         let mut grants: Vec<_> = PUBLIC_READS
             .iter()
             .map(|name| format!("{name}:SELECT"))
@@ -182,6 +182,24 @@ impl RuntimeRole {
                 );
             }
         }
+        if byte_index {
+            let additional: &[&str] = match self {
+                Self::Serve => &[
+                    "byte_index_control:SELECT",
+                    "byte_index_state:SELECT",
+                    "byte_index_postings:SELECT",
+                ],
+                Self::Sync => &[
+                    "byte_index_next():EXECUTE",
+                    "byte_index_begin(bytea,bigint,integer):EXECUTE",
+                    "byte_index_append(bigint,integer[]):EXECUTE",
+                    "byte_index_seal(bigint,integer[]):EXECUTE",
+                    "byte_index_defer(bytea,bigint,boolean):EXECUTE",
+                    "byte_index_prune():EXECUTE",
+                ],
+            };
+            grants.extend(additional.iter().map(|grant| (*grant).to_owned()));
+        }
         grants
     }
 }
@@ -239,10 +257,7 @@ pub async fn check_storage_schema(role: RuntimeRole) -> Result<()> {
             return Err("database preflight connection did not close".into());
         }
     }
-    println!(
-        "{} storage schema {STORAGE_SCHEMA_VERSION} verified",
-        role.name()
-    );
+    println!("{} storage schema verified", role.name());
     Ok(())
 }
 
@@ -375,7 +390,8 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    if versions != SCHEMA_VERSIONS {
+    let byte_index = versions == SCHEMA_VERSIONS;
+    if !byte_index && versions != SCHEMA_VERSIONS[..13] {
         return Err(format!(
             "unsupported storage schema version for {}: expected {:?}, observed {:?}",
             role.name(),
@@ -396,7 +412,24 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
     {
         return Err("Serve requires a PostgreSQL temporary file limit of at most 32 MiB".into());
     }
-    let differences = client.query(PRIVILEGE_CHECK, &[&role.privileges()]).await?;
+    let mut differences = client
+        .query(PRIVILEGE_CHECK, &[&role.privileges(byte_index)])
+        .await?;
+    // The live DDL may have committed between the history and ACL queries.
+    if !byte_index && !differences.is_empty() {
+        let migrated: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version=14)",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if migrated {
+            differences = client
+                .query(PRIVILEGE_CHECK, &[&role.privileges(true)])
+                .await?;
+        }
+    }
     if !differences.is_empty() {
         let differences: Vec<&str> = differences.iter().map(|row| row.get(0)).collect();
         return Err(format!(
@@ -589,6 +622,12 @@ impl GenerationReadGuard<'_> {
 
     pub async fn open_original(&self, rfc: RfcNumber) -> Result<GuardedOriginal> {
         let digest = self.document_digest(rfc).await?;
+        Ok(self.open_selected_original(digest)?)
+    }
+
+    /// Uses a digest already selected through authorized generation membership
+    /// in this guard's transaction. Never pass a caller-supplied digest.
+    pub fn open_selected_original(&self, digest: BlobDigest) -> io::Result<GuardedOriginal> {
         Ok(GuardedOriginal {
             file: self.mirror.open_blob(digest)?,
             digest,

@@ -6,7 +6,7 @@ The PostgreSQL `rfc.active_generation` row identifies the active generation and 
 
 Run these commands with Sync's database credentials, writable mirror, and private staging mounts. Stop Feed and Sync before independently preparing and promoting a candidate. A manual request that attaches to a daemon run receives that run's result.
 
-Sync on schema 13 seals each full candidate with a
+Sync seals each full candidate with a
 sealed selection, audited HTTPS TXT, and a classified RFCXML outcome for
 every RFC. Reconciliation and promotion share the existing corpus lock.
 [Acquisition and rollout](ingestion.md#run-acquisition)

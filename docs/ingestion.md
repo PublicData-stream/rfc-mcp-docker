@@ -2,7 +2,7 @@
 
 Sync runs the same HTTPS-first discovery and durable processing for
 manual requests and daemon jobs. It installs original HTTPS TXT and RFCXML
-in BLAKE3 CAS, seals TXT indexes in PostgreSQL schema 13, and joins both
+in BLAKE3 CAS, seals TXT indexes in PostgreSQL, and joins both
 outcomes in the Sync coordinator. Each required TXT receives a current rsync
 audit or a fresh dual-source byte comparison. Manual reconciliation prepares
 a ready candidate. The daemon promotes its own full candidates.
@@ -256,3 +256,10 @@ metadata during candidate assembly. The evidence is bound to the TXT digest,
 generation metadata identity, and the policy revision. Reclassification
 reuses local verified bytes. Source verification and the HTTPS-first audit
 govern publication. [Source policy](source-policy.md)
+
+Schema 14 also derives byte-trigram postings from verified local TXT
+originals in a bounded background worker. The worker prioritizes the
+active generation and then retained generations. It uses the local
+mirror and rechecks search authorization at seal time. Generation
+publication can proceed while this work is pending.
+[Byte-trigram storage](storage.md#byte-trigram-index)

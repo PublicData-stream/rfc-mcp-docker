@@ -372,6 +372,10 @@ impl Drop for Gauge {
 }
 
 impl ServePool {
+    pub fn public_capacity(&self) -> usize {
+        self.0.lanes[PoolClass::Public as usize].capacity
+    }
+
     pub fn new(config: PoolConfig, notifications: bool) -> Result<Self> {
         let config = config.validate()?;
         let mut material_key = [0; 32];

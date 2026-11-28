@@ -59,7 +59,17 @@ PostgreSQL evaluates title, relationship, and full-text token predicates as sets
 
 The optional `limit` defaults to 20 and accepts 1–100. PostgreSQL-native pages contain the next matching RFCs after the cursor. These pages count all evaluated RFCs through the last returned hit, including nonmatches. The final page also counts the remaining tail. `catalog_only` describes the pinned generation on every page. When a hit does not fit, the cursor leaves that hit for the next page. A successful native search with no remaining matches finishes with no cursor.
 
-Any exact full-text predicate selects the hybrid executor. It can stop at 512 evaluated RFCs, 32 MiB of original reads, or 512 MiB of comparisons, calculated as original bytes times distinct exact full-text literals. A hybrid page can report `scan_truncated: true` and contain zero hits. Follow any `next_cursor` with the original search arguments. Expired cursors and unavailable generations require a fresh search. Signed schema 13 search cursors work across new and previous Serve images when the cursor key is retained.
+Any exact full-text predicate selects the hybrid executor. Case-sensitive contiguous matches use the original TXT bytes. A sealed byte-trigram index can rule out literal comparisons, and Serve still opens and verifies the original before using a negative. Candidate positives use the exact byte matcher. Short literals and missing index rows use the same bounded matcher. A partial page with `scan_truncated: true` can contain zero hits. Follow any `next_cursor` with the original arguments. Signed v2 cursors retain their pinned generation, publication sequence, and rights epoch across the schema 13 to 14 rollout when the key is retained.
+
+Serve selects an exact-search profile through `[search].exact_profile` in the [Serve configuration](deployment.md#size-and-operate-the-serve-database-pool). Original open attempts, expected read bytes, and comparison work are charged before dispatch. Comparisons are charged as original length multiplied by the number of literals still needing verification. Snippet work uses the same byte budgets.
+
+| Profile | RFCs evaluated | Original opens | Original reads | Comparison work | Internal batch |
+|---|---:|---:|---:|---:|---:|
+| `legacy` (default) | 512 | 612 | 32 MiB | 512 MiB | 32 |
+| `conservative` | 4,096 | 1,024 | 64 MiB | 1 GiB | 64 |
+| `expanded` | 16,384 | 4,096 | 128 MiB | 2 GiB | 128 |
+
+The raised profiles admit at most two concurrent exact searches. Smaller pools may admit one. Saturation returns `resource_limit_exceeded`. Set `[search].disable_byte_index = true` to use bounded fallback with the selected limits.
 
 The engine accepts up to 8 KiB of query text, 4 KiB per decoded literal, 128 syntax nodes, 16 levels of nesting, and 64 normalized token terms. The SQL statement timeout is 5 seconds and the search deadline is 15 seconds. A deadline returns `deadline_exceeded`. Exceeding the PostgreSQL temporary-file limit returns `resource_limit_exceeded`. Failed native requests return a typed error without a continuation.
 

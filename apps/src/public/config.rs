@@ -18,7 +18,18 @@ const CONFIG_BYTES: u64 = 16 * 1024;
 pub(super) struct FileSettings {
     pub(super) client_ip_header: Option<String>,
     pub(super) client_ip_header_mode: Option<String>,
+    #[serde(default)]
+    pub(super) search: SearchSettings,
     database: Option<DatabaseSettings>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SearchSettings {
+    #[serde(default)]
+    pub(super) exact_profile: rfc_search::ExactProfile,
+    #[serde(default)]
+    pub(super) disable_byte_index: bool,
 }
 
 #[derive(Default, Deserialize)]

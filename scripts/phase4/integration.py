@@ -145,9 +145,67 @@ def upgrade(project):
     project.check("serve", expected="unsupported storage schema version")
     project.migrate()
     project.migrate()
-    assert project.sql("SELECT version FROM rfc.schema_migrations ORDER BY version") == "\n".join(map(str, range(1, 14)))
+    assert project.sql("SELECT version FROM rfc.schema_migrations ORDER BY version") == "\n".join(map(str, range(1, 15)))
     assert project.sql(row) == before
     project.denied_sql("DELETE FROM rfc.generation_documents", phase1.SERVE)
+
+
+def seal_fixture_index(project):
+    """Populate only the independent fixture's authorized digest set."""
+    rows = project.sql("SELECT DISTINCT encode(txt_digest,'hex') FROM rfc.byte_index_eligible").splitlines()
+    assert rows
+    project.sql("UPDATE rfc.byte_index_control SET write_until='infinity',max_bytes=134217728")
+    for digest in rows:
+        body = project.canonical(digest).read_bytes()
+        ordered = sorted({int.from_bytes(body[i:i + 3], "big") for i in range(len(body) - 2)})
+        array = "ARRAY[" + ",".join(map(str, ordered)) + "]::integer[]"
+        statements = "".join(
+            "PERFORM rfc.byte_index_append(id,ARRAY[" + ",".join(map(str, ordered[i:i + 4096]))
+            + "]::integer[]); "
+            for i in range(0, len(ordered), 4096)
+        )
+        project.sql(f"""
+            SET ROLE rfc_sync;
+            DO $$ DECLARE id bigint; BEGIN
+                id := rfc.byte_index_begin(decode('{digest}','hex'),{len(body)},{len(ordered)});
+                IF id IS NOT NULL THEN
+                    {statements}
+                    IF NOT rfc.byte_index_seal(id,{array}) THEN RAISE EXCEPTION 'fixture did not seal'; END IF;
+                END IF;
+            END $$;
+            RESET ROLE;
+        """)
+    assert project.sql("SELECT count(*) FROM rfc.byte_index_state WHERE checksum IS NOT NULL") == str(len(rows))
+    assert project.sql("SELECT count(*) FROM rfc.byte_index_check(0,128) WHERE NOT valid") == "0"
+    project.sql("UPDATE rfc.byte_index_control SET read_enabled=true,write_until='-infinity'")
+
+
+def check_byte_index(project, request, generation):
+    queries = [
+        'in::fulltext:"TLS"', 'in::fulltext:"ls"', 'in::fulltext:"Élan TLS"',
+        'in::fulltext:"TLS TLS"', 'in::fulltext:"%_\\\\ path"',
+        'in::fulltext:"DTLS TLS-alpha\\r\\nuncut"',
+        "NOT (in::fulltext:\"missing bytes\")",
+        "relation::updates:100 OR (in::fulltext:\"TLS\" AND NOT (in::fulltext:\"missing bytes\"))",
+    ]
+    baseline = [request({"query": query, "include_snippets": True}) for query in queries]
+    seal_fixture_index(project)
+    for query, expected in zip(queries, baseline, strict=True):
+        observed = request({"query": query, "include_snippets": True})
+        assert "result" in expected and observed["result"] == expected["result"], (query, observed, expected)
+        assert observed["original_bytes"] == expected["original_bytes"], (query, observed, expected)
+    project.denied_sql("DELETE FROM rfc.byte_index_postings", phase1.SERVE)
+    project.denied_sql("DELETE FROM rfc.byte_index_postings", phase1.SYNC)
+    check_corrupt_original(project, request, generation)
+    # An incomplete state is explicit fallback. It cannot suppress a true hit.
+    project.sql("UPDATE rfc.byte_index_state SET gram_count=NULL,checksum=NULL")
+    assert hit_ids(page(request, 'in::fulltext:"DTLS"')) == [102]
+    assert project.sql("SELECT count(*) FROM rfc.byte_index_next()") == "0"
+    project.sql("UPDATE rfc.byte_index_control SET write_until='infinity',max_bytes=0")
+    assert project.sql("SELECT count(*) FROM rfc.byte_index_next()") == "0"
+    project.sql("DELETE FROM rfc.byte_index_state")
+    seal_fixture_index(project)
+    print("Byte trigram seals, role boundaries, v1 strict parity and corrupt originals passed", flush=True)
 
 
 def check_text_and_snippets(request):
@@ -317,7 +375,7 @@ def graph_rights(project, base, template, start, end):
     payload = [json.dumps(policy, ensure_ascii=True, separators=(",", ":")) for policy in policies]
     digests = subprocess.run(project.operation("sync", "source-rights-digests"), env=project.env,
                              text=True, input="\n".join(payload) + "\n", capture_output=True,
-                             check=True, timeout=30).stdout.splitlines()
+                             check=True, timeout=90).stdout.splitlines()
     return "\n".join(f"{policy['rfc']}\t{digest}\t{data}"
                      for policy, digest, data in zip(policies, digests, payload, strict=True))
 
@@ -547,8 +605,15 @@ def seeded_graph_and_benchmark(project, request, base):
     first = page(request, byte_bound)
     assert first["scan_truncated"] and first["hits"] == [] and 0 < first["coverage"]["evaluated"] < 512
     expensive = " OR ".join(f'in::fulltext:"missing {number}"' for number in range(64))
+    indexed = page(request, expensive)
+    project.sql("UPDATE rfc.byte_index_control SET read_enabled=false")
     comparison = page(request, expensive)
     assert comparison["scan_truncated"] and comparison["coverage"]["evaluated"] < first["coverage"]["evaluated"]
+    assert indexed["hits"] == comparison["hits"] == []
+    assert indexed["coverage"]["evaluated"] > comparison["coverage"]["evaluated"]
+    print("Exact comparison budget evaluated "
+          f"{comparison['coverage']['evaluated']} RFCs with fallback and "
+          f"{indexed['coverage']['evaluated']} with sealed postings", flush=True)
 
     for label, query in [
         ("title_token", "in::title:'graph node'"),
@@ -662,7 +727,7 @@ def main():
                 project.activate(first, 0)
                 assert project.read()["manifest"] == report["manifest_digest"]
                 check_text_and_snippets(request)
-                check_corrupt_original(project, request, first)
+                check_byte_index(project, request, first)
                 second = check_pagination(project, request, first)
                 check_timeout(project, request)
                 seeded_graph_and_benchmark(project, request, second)

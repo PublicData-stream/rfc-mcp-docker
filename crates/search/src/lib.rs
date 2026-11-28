@@ -12,8 +12,8 @@ mod sql;
 mod worker;
 
 pub use engine::{
-    Coverage, Excerpt, Hit, NoticeGroup, OriginalRange, Search, SearchError, SearchPage,
-    SearchRequest,
+    Coverage, ExactProfile, Excerpt, Hit, NoticeGroup, OriginalRange, Search, SearchError,
+    SearchPage, SearchRequest,
 };
 pub use reads::{GetRequest, ListRequest, TableRequest};
 pub use rg::{Rg, RgRequest};

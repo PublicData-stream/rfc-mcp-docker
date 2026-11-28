@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from integration import arguments, dump, phase3, phase5, phase7, project, SERVE
-from load_client import exchange, MIX, SEARCH
+from load_client import BYTE_SEARCH, MIX, SEARCH, exchange
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("phase4", HERE.parent / "phase4/integration.py")
@@ -98,7 +98,7 @@ def clients(stack, work, count, mode):
             deadline = time.monotonic() + SECONDS + 23
             while any(client.poll() is None for client in clients.values()):
                 assert time.monotonic() < deadline, "load worker completion timeout"
-                measurements.append(sample(stack, include_companions=mode not in {"comparison", "search"}))
+                measurements.append(sample(stack, include_companions=mode not in {"comparison", "search", "byte-search"}))
                 time.sleep(0.35)
             records = []
             for client in clients.values():
@@ -314,6 +314,69 @@ def search_capacity(stack, work, args):
     return profiles
 
 
+def byte_capacity(stack, work):
+    config = work / "byte-capacity.toml"
+    overlay = work / "byte-capacity.json"
+    overlay.write_text(json.dumps({"services": {SERVE: {
+        "environment": {"RFC_SERVE_CONFIG_FILE": "/etc/rfc-mcp/test-search.toml"},
+        "volumes": [{"type": "bind", "source": str(config),
+                     "target": "/etc/rfc-mcp/test-search.toml", "read_only": True}],
+    }}}))
+    stack.run("stop", phase7.SYNC, timeout=50)
+    profiles = {}
+    for label, profile, off in (
+        ("legacy_fallback", "legacy", True), ("legacy_index", "legacy", False),
+        ("conservative", "conservative", False), ("expanded", "expanded", False),
+        ("expanded_fallback", "expanded", True),
+    ):
+        stack.run("stop", SERVE, timeout=35)
+        config.write_text(f'[search]\nexact_profile="{profile}"\ndisable_byte_index={str(off).lower()}\n')
+        config.chmod(0o444)
+        stack.run("restart", "postgres", timeout=70)
+        stack.run("up", "-d", "--no-deps", "--wait", "postgres", timeout=70)
+        subprocess.run(stack.command("up", "-d", "--no-deps", "--force-recreate", "--wait", SERVE, extra=overlay),
+                       env=stack.env, check=True, timeout=90)
+        first = {}
+        for name, arguments in BYTE_SEARCH:
+            start = time.monotonic()
+            result, _ = stack.client.rpc("tools/call", name="search", arguments=arguments)
+            assert not result["isError"], result
+            page = result["structuredContent"]
+            first[name] = {"ms": (time.monotonic() - start) * 1000, "hits": len(page["hits"]),
+                           "evaluated": page["coverage"]["evaluated"], "more": bool(page["next_cursor"])}
+        profiles[label] = {"first_pages": first, "clients": {}}
+        for count in CONCURRENCY:
+            old_cpu, old_pool = cpu_sample(stack), pool_metrics(stack)
+            records, samples = clients(stack, work, count, "byte-search")
+            new_cpu, new_pool = cpu_sample(stack), pool_metrics(stack)
+            stats = statistics(records, SECONDS, BYTE_SEARCH)
+            assert any(row[1] == "ok" for row in records), stats
+            profiles[label]["clients"][count] = {
+                "queries": stats, "cpu_us": {name: new_cpu[name] - old_cpu[name] for name in old_cpu},
+                "pool_wait": {name: value - old_pool.get(name, 0)
+                              for name, value in new_pool.items() if "wait_seconds_" in name},
+                "peak_sample": {key: max(item[key] for item in samples) for key in samples[0]},
+                "after": recovery(stack, include_companions=False),
+            }
+        print(json.dumps({label: profiles[label]}), flush=True)
+        config.chmod(0o644)
+    baseline = profiles["legacy_fallback"]["clients"]
+    gates = {"expanded_tls_first_page": profiles["expanded"]["first_pages"]["selective_tls"]["hits"] > 0,
+             "native_p95_ratios": {}}
+    for label in ("conservative", "expanded"):
+        ratios = gates["native_p95_ratios"][label] = {}
+        for count, trial in profiles[label]["clients"].items():
+            for name in ("native_token", "native_relationship"):
+                previous = baseline[count]["queries"][name]["ok_latency_ms"].get("p95")
+                current = trial["queries"][name]["ok_latency_ms"].get("p95")
+                ratios[f"{count}:{name}"] = round(current / previous, 3) if current and previous else None
+    gates["native_within_ten_percent"] = {
+        label: all(ratio is not None and ratio <= 1.10 for ratio in ratios.values())
+        for label, ratios in gates["native_p95_ratios"].items()
+    }
+    return {"profiles": profiles, "gates": gates}
+
+
 def run_profile(root, args, publication_driver, search_driver, size):
     work = root / f"{root.name}-{size}"
     with project(work, args, publication_driver, fixture_type=Corpus) as seed:
@@ -340,11 +403,17 @@ def run_profile(root, args, publication_driver, search_driver, size):
                 result = explain({"explain": query})
                 assert "result" in result, result
                 plans[label] = result["result"]
+        if args.byte_index:
+            phase4.seal_fixture_index(seed)
         dump(seed.command(), seed.env, work / "fixture.dump")
         seed.run("stop", "fixtures", "postgres", timeout=50)
         with phase7.deployment(work, seed, args.image_prefix) as stack:
             stack.start()
             stack.sql("-c", "ANALYZE")
+            if args.byte_index:
+                return {"rfc_count": size, "byte_search": byte_capacity(stack, work),
+                        "query_plans": plans,
+                        "index_bytes": int(stack.sql("-c", "SELECT rfc.byte_index_bytes()"))}
             if args.native_search_only:
                 return {"rfc_count": size, "search": search_capacity(stack, work, args), "query_plans": plans}
             if args.baseline_serve_image:
@@ -375,9 +444,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-serve-image", help="compare an existing dedicated-session Serve image")
     parser.add_argument("--pool-trials", type=int, default=3)
+    parser.add_argument("--byte-index", action="store_true", help="compare the byte-index search profiles")
     parser.add_argument("--native-search-only", action="store_true", help="measure native and hybrid search")
     parser.add_argument("--search-baseline-image", help="pinned pre-change Serve image for the search comparison")
     args = arguments(parser)
+    if args.byte_index and (args.native_search_only or args.baseline_serve_image):
+        parser.error("--byte-index selects a separate benchmark")
     if args.search_baseline_image and not args.native_search_only:
         parser.error("--search-baseline-image requires --native-search-only")
     if args.native_search_only and args.baseline_serve_image:
@@ -390,9 +462,9 @@ def main():
         docker = ["docker", "--context", args.context]
         phase3.fixture_driver(docker, args.image_prefix, publication)
         phase4.search_driver(docker, args.image_prefix, search, False)
-        sizes = (1000,) if args.baseline_serve_image else (1000, 10000)
+        sizes = (10000,) if args.byte_index else (1000,) if args.baseline_serve_image else (1000, 10000)
         reports = [run_profile(root, args, publication, search, size) for size in sizes]
-    filename = ("search-capacity.json" if args.native_search_only
+    filename = ("byte-index-capacity.json" if args.byte_index else "search-capacity.json" if args.native_search_only
                 else "pool-comparison.json" if args.baseline_serve_image else "capacity.json")
     (args.evidence / filename).write_text(json.dumps({
         "warmup_seconds": 0 if args.baseline_serve_image else 3, "sample_seconds": SECONDS, "reports": reports,

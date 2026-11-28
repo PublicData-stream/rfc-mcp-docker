@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 
 from compose_upgrade import (HISTORY, INVENTORY, SERVE, SYNC, FEED, PSQL, ROOT, dump,
@@ -28,7 +29,7 @@ def tables(stack):
 
 def source_sql(target):
     sql = (ROOT / "migrations/migrate.sql").read_text()
-    if target < 13:
+    if target < 14:
         sql = sql.split(f"SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = {target + 1})", 1)[0]
         sql += "COMMIT;\n"
     return sql.replace("\\ir ", "\\i /migrations/")
@@ -51,7 +52,7 @@ def fresh(stack):
     try:
         stack.run(*admin)
         stack.run("up", "-d", "--wait", SERVE, timeout=180)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 14)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
         assert stack.sql("-c", INVENTORY["pointer"]) == "|0"
         stack.run("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "db-maintenance", "-ec",
                   'for receipt in /backups/pg*/receipt.json; do if [ -f "$receipt" ]; then exit 1; fi; done')
@@ -133,8 +134,8 @@ else:
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
     else:
         stack.run("up", "-d", "--wait", SERVE, timeout=240)
-    assert f"application schema {version} to 13" in maintenance_logs(stack)
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 14)))
+    assert f"application schema {version} to 14" in maintenance_logs(stack)
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
     assert stack.sql("-c", "SELECT parser_version FROM rfc.generations") == "fixture"
     assert tables(stack) == expected
     backups = completed_backup(stack)
@@ -210,7 +211,7 @@ pg_restore --exit-on-error --single-transaction -d rfc /tmp/source.dump
         assert control() == source
     source = control()
     assert stack.sql("-c", "SHOW server_version").startswith("19.")
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 14)))
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
     assert stack.sql("-c", INVENTORY["readable"]).splitlines() == ["1", "2"]
     assert stack.sql("-c", INVENTORY["pointer"]) == "2|2"
     assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "1"
@@ -261,67 +262,91 @@ def derived_serve(stack, image, *, broken=False):
         subprocess.run([*stack.docker, "image", "rm", name], check=False, stdout=subprocess.DEVNULL, timeout=20)
 
 
-def automatic_online(stack, archive, baseline):
+def automatic_online(stack, archive, baseline, baseline_sync):
     candidate = stack.env["RFC_SERVE_IMAGE"]
+    sync = stack.env["RFC_SYNC_IMAGE"]
     with derived_serve(stack, candidate) as previous, derived_serve(stack, candidate, broken=True) as broken:
-        previous = baseline or previous
-        stack.env["RFC_SERVE_IMAGE"] = previous
-        stack.provision()
+        stack.env["RFC_SERVE_IMAGE"] = baseline or previous
+        stack.env["RFC_SYNC_IMAGE"] = baseline_sync or sync
+        stack.provision(migrate=False)
         stack.restore(archive)
-        if baseline:
-            stack.sql("-c", "ALTER ROLE rfc_serve IN DATABASE rfc RESET temp_file_limit")
-        stack.run("up", "-d", "--wait", SERVE, SYNC, FEED, "test-proxy", timeout=180)
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 14)))
+        stack.run("up", "-d", "--no-deps", "--wait", SERVE, SYNC, FEED, "test-proxy", timeout=180)
         port = int(stack.capture("port", "test-proxy", "8443").rsplit(":", 1)[1])
         stack.client = phase7.phase5.Client(port, stack.ca)
 
-        def current():
-            return {service: (row["Id"], row["State"]["StartedAt"])
-                    for service in ("postgres", SYNC, FEED) if (row := stack.inspect(service))}
+        def identity(service):
+            row = stack.inspect(service)
+            return row["Id"], row["State"]["StartedAt"]
 
         def search(cursor=None):
-            arguments = {"query": "is::obsoleted:true OR is::obsoleted:false", "limit": 1}
+            arguments = {"query": 'NOT (in::fulltext:"absent online rehearsal bytes")', "limit": 1}
             if cursor is not None:
                 arguments["cursor"] = cursor
             result, _ = stack.client.rpc("tools/call", name="search", arguments=arguments)
             assert not result["isError"], result
             return result["structuredContent"]
 
-        stamp, database = current(), tables(stack)
+        stamps = {role: identity(role) for role in ("postgres", FEED)}
         old = stack.inspect(SERVE)
         first = search()
         assert first["next_cursor"] and first["hits"]
-
-        # The candidate passes schema and storage checks and fails only at runtime.
+        stack.env["RFC_SYNC_IMAGE"] = sync
         stack.env["RFC_SERVE_IMAGE"] = broken
-        rejected([*host_command(stack), "deploy"], stack.env, "Restored the previous Serve image")
-        assert stack.inspect(SERVE)["Image"] == old["Image"] and current() == stamp
-        if baseline:
-            assert stack.sql("-c", "SELECT count(*) FROM pg_db_role_setting, unnest(setconfig) s "
-                             "WHERE s LIKE 'temp_file_limit=%'") == "0"
-        assert search(first["next_cursor"])["hits"]
+        rejected([*host_command(stack), "deploy"], stack.env, "Serve readiness")
+        assert stack.inspect(SERVE)["Image"] == old["Image"]
+        assert stack.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "13"
+        assert all(identity(role) == stamp for role, stamp in stamps.items())
 
         stack.env["RFC_SERVE_IMAGE"] = candidate
         command = [*host_command(stack), "deploy"]
-        report = subprocess.check_output(command, env=stack.env, text=True, timeout=150)
-        assert "Replaced Serve with PostgreSQL, Sync, and Feed online" in report, report
+        samples = []
+        with tempfile.TemporaryFile(mode="w+", dir=stack.work) as output:
+            with subprocess.Popen(command, env=stack.env, text=True, stdout=output) as deployment:
+                started = time.monotonic()
+                while deployment.poll() is None:
+                    if time.monotonic() - started > 300:
+                        deployment.terminate()
+                        raise TimeoutError("online deployment rehearsal exceeded 300 seconds")
+                    try:
+                        result = search(first["next_cursor"])
+                        assert result["generation_id"] == first["generation_id"]
+                        outcome = True
+                    except (AssertionError, OSError, ValueError):
+                        outcome = False
+                    samples.append((time.monotonic() - started, outcome))
+                    time.sleep(0.5)
+                output.seek(0)
+                report = output.read()
+                assert deployment.returncode == 0, report
+        assert "Verified live backup:" in report, report
+        assert "PostgreSQL and Feed remained online" in report, report
         second = search(first["next_cursor"])
-        assert not second["scan_truncated"] and second["hits"][0]["id"] > first["hits"][0]["id"]
-        assert current() == stamp and tables(stack) == database
-        assert stack.sql("-c", "SELECT has_parameter_privilege('rfc_serve','temp_file_limit','SET')") == "f"
-        active = stack.inspect(SERVE)["Id"]
-        report = subprocess.check_output(command, env=stack.env, text=True, timeout=100)
-        assert "already running the requested image" in report
-        assert stack.inspect(SERVE)["Id"] == active
-
-        stack.env["RFC_SERVE_IMAGE"] = previous
-        report = subprocess.check_output(command, env=stack.env, text=True, timeout=150)
-        assert "Replaced Serve with PostgreSQL, Sync, and Feed online" in report
-        third = search(second["next_cursor"])
-        assert third["hits"][0]["id"] > second["hits"][0]["id"] and current() == stamp
-        if not baseline:
-            stack.run("rm", "--force", "--stop", SERVE)
-            stack.env["RFC_SERVE_IMAGE"] = candidate
-    print("Automatic online Serve replacement, failure recovery, repeated deploy and cursor rollback passed", flush=True)
+        assert second["hits"][0]["id"] > first["hits"][0]["id"]
+        assert all(identity(role) == stamp for role, stamp in stamps.items())
+        assert stack.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "14"
+        assert stack.sql("-c", "SELECT count(*) FROM rfc.byte_index_state WHERE checksum IS NOT NULL") != "0"
+        assert stack.sql("-c", "SELECT count(*) FROM rfc.byte_index_check(0,128) WHERE NOT valid") == "0"
+        assert stack.sql("-c", "SELECT read_enabled FROM rfc.byte_index_control") == "t"
+        assert any(outcome for _, outcome in samples), samples
+        outage_samples = [round(moment, 1) for moment, outcome in samples if not outcome]
+        print(f"Online cursor traffic {len(samples)} probes, interruption samples at {outage_samples}", flush=True)
+        backups = completed_backup(stack)
+        assert len(backups) == 1
+        current = {role: identity(role) for role in (SERVE, SYNC, FEED, "postgres")}
+        subprocess.run([*command, "--disable-byte-index"], env=stack.env, check=True, timeout=100)
+        assert stack.sql("-c", "SELECT read_enabled FROM rfc.byte_index_control") == "f"
+        fallback = search(first["next_cursor"])
+        assert fallback["hits"] == second["hits"]
+        stack.sql("-c", "DELETE FROM rfc.byte_index_postings WHERE ctid = "
+                  "(SELECT ctid FROM rfc.byte_index_postings LIMIT 1)")
+        assert stack.sql("-c", "SELECT count(*) FROM rfc.byte_index_check(0,128) WHERE NOT valid") == "1"
+        subprocess.run(command, env=stack.env, check=True, timeout=100)
+        assert all(identity(role) == stamp for role, stamp in current.items())
+        assert completed_backup(stack) == backups
+        assert stack.sql("-c", "SELECT read_enabled FROM rfc.byte_index_control") == "t"
+        assert stack.sql("-c", "SELECT count(*) FROM rfc.byte_index_check(0,128) WHERE NOT valid") == "0"
+    print("Online schema 13 to 14, live backup, cursor continuity and repeated deploy passed", flush=True)
 
 
 def prepare_seed(work, prefix, docker):
@@ -343,17 +368,19 @@ def main():
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", required=True)
     parser.add_argument("--baseline-serve-image", help="pinned pre-search-change Serve image for online rehearsal")
+    parser.add_argument("--baseline-sync-image", help="pinned schema 13 Sync image for the online rehearsal")
     parser.add_argument("--case", action="append",
-                        choices=("fresh", "9", "10", "11", "12", "pg18-docker", "pg18-custom", "online"))
+                        choices=("fresh", "9", "10", "11", "12", "13", "pg18-docker", "pg18-custom", "online"))
     args = parser.parse_args()
-    selected = set(args.case or ("fresh", "9", "10", "11", "12", "pg18-docker", "pg18-custom", "online"))
+    selected = set(args.case or ("fresh", "9", "10", "11", "12", "13", "pg18-docker", "pg18-custom", "online"))
     docker = ["docker", "--context", args.context]
     with tempfile.TemporaryDirectory(prefix="rfc-auto-upgrade-", dir="/tmp") as directory:
         work = Path(directory)
         seed = prepare_seed(work, args.image_prefix, docker)
         try:
             seed.start()
-            seed.migrate()
+            # Populate an actual schema 13 archive for the running and PG18 upgrade cases.
+            phase7.phase1.capture(seed.psql(), env=seed.env, input=source_sql(13))
             seed.prepare_reviews()
             seed.run("up", "-d", "--wait", "fixtures", timeout=60)
             seed.activate(int(seed.reconcile()["generation_id"]), 0)
@@ -384,8 +411,8 @@ def main():
                 (case / "tls").mkdir()
                 phase7.phase0.make_leaf(seed.directory / "certs", "localhost", case / "tls")
                 with phase7.deployment(case, seed, args.image_prefix, label_prefix="on-") as stack:
-                    automatic_online(stack, archive, args.baseline_serve_image)
-            for version in (9, 10, 11, 12):
+                    automatic_online(stack, archive, args.baseline_serve_image, args.baseline_sync_image)
+            for version in (9, 10, 11, 12, 13):
                 if str(version) not in selected:
                     continue
                 case = work / f"{work.name}-schema{version}"

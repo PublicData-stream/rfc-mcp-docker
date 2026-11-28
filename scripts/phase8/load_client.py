@@ -32,6 +32,17 @@ SEARCH = (
     ("hybrid", MIX[1][1]),
 )
 
+BYTE_SEARCH = (
+    ("selective_tls", {"query": 'in::fulltext:"TLS"', "limit": 52}),
+    ("rare_bytes", {"query": 'in::fulltext:"absent capacity literal"'}),
+    ("short_bytes", {"query": 'in::fulltext:"TL"'}),
+    ("common_grams", {"query": 'in::fulltext:"Synthetic fixture text"'}),
+    ("mixed_bytes", {"query": 'in::fulltext:"TLS" OR (relation::updates:100 AND NOT (in::fulltext:"never"))'}),
+    ("byte_snippets", {"query": 'in::fulltext:"TLS"', "include_snippets": True}),
+    ("native_token", {"query": "in::fulltext:'synthetic'"}),
+    ("native_relationship", {"query": "relation::obsoletes:10000"}),
+)
+
 
 class Connection(http.client.HTTPSConnection):
     def connect(self):
@@ -89,7 +100,7 @@ def main():
         assert time.monotonic() < deadline, "load client start deadline"
         time.sleep(0.025)
     mode = gate.read_text().strip()
-    assert mode in {"mixed", "admission", "comparison", "search"}
+    assert mode in {"mixed", "admission", "comparison", "search", "byte-search"}
     if mode == "admission":
         records = [exchange("test-proxy", 8443, context, *MIX[1])]
     else:
@@ -98,9 +109,10 @@ def main():
         warmup = 0 if mode == "comparison" else 3
         while time.monotonic() < started + duration + warmup:
             tick = time.monotonic()
-            if mode == "search":
-                label, arguments = SEARCH[index % len(SEARCH)]
-                record = exchange("test-proxy", 8443, context, "search", {**arguments, "limit": 20})
+            if mode in {"search", "byte-search"}:
+                workload = BYTE_SEARCH if mode == "byte-search" else SEARCH
+                label, arguments = workload[index % len(workload)]
+                record = exchange("test-proxy", 8443, context, "search", {"limit": 20, **arguments})
                 record[0] = label
             else:
                 record = exchange("test-proxy", 8443, context, *MIX[index % len(MIX)])

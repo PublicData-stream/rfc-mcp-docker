@@ -1334,7 +1334,7 @@ def upgrade_publication(project, old_driver, sources, old_schema, compose_qualif
         compose_qualification(project, old_schema, sources)
     project.migrate()
     project.migrate()
-    assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "13"
+    assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "14"
     assert history(project) == before
     phase1.capture(project.app("sync", "-T", args=("policy", "refresh")), env=project.env, timeout=90)
     client = project.start_mcp()
@@ -1387,7 +1387,7 @@ def upgrade_policy(project, old_driver, sources, old_schema, compose_qualificati
         compose_qualification(project, old_schema, sources)
     project.migrate()
     project.migrate()
-    assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "13"
+    assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "14"
     assert history(project) == before
     refresh = project.app("sync", "-T", args=("policy", "refresh"))
     if old_schema == 12:
@@ -1691,9 +1691,9 @@ def main():
     modes.add_argument("--upgrade-from-schema10", metavar="SCHEMA10_IMAGE_PREFIX",
                        help="qualify a populated schema 10 upgrade")
     modes.add_argument("--upgrade-from-schema11", metavar="SCHEMA11_IMAGE_PREFIX",
-                       help="qualify a populated schema 11 to 13 upgrade")
+                       help="qualify a populated schema 11 to 14 upgrade")
     modes.add_argument("--upgrade-from-schema12", metavar="SCHEMA12_IMAGE_PREFIX",
-                       help="qualify a populated schema 12 to 13 upgrade")
+                       help="qualify a populated schema 12 to 14 upgrade")
     args = parser.parse_args()
     docker = ["docker", "--context", args.context]
     with tempfile.TemporaryDirectory(prefix="rfc-https-discovery-", dir="/tmp") as directory:

@@ -9,3 +9,7 @@ acquire_timeout_ms = 1000
 idle_timeout_seconds = 300
 max_lifetime_seconds = 1800
 shutdown_timeout_ms = 2000
+
+[search]
+exact_profile = "legacy"
+disable_byte_index = false

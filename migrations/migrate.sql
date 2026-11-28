@@ -10,6 +10,16 @@ CREATE TABLE IF NOT EXISTS rfc.schema_migrations (
     version integer PRIMARY KEY CHECK (version > 0),
     applied_at timestamptz NOT NULL DEFAULT now()
 );
+\if :{?online_byte_index}
+DO $$
+BEGIN
+    IF ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version)
+            <> ARRAY(SELECT generate_series(1, 13)) THEN
+        RAISE EXCEPTION 'online byte index migration requires schema 13';
+    END IF;
+END
+$$;
+\endif
 \if :{?upgrade_from}
 SELECT encode(sha256(convert_to(coalesce(
     string_agg(encode(digest, 'hex') || ':' || byte_length, ',' ORDER BY digest), ''), 'UTF8')), 'hex')
@@ -101,6 +111,12 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 13) AS appl
 \if :apply_v13
 \ir 0013-redistribution.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (13);
+\endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 14) AS apply_v14
+\gset
+\if :apply_v14
+\ir 0014-byte-trigrams.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (14);
 \endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =

@@ -207,7 +207,7 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
         self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
         if migrate:
             self.run("up", "-d", "--wait", "postgres", timeout=180)
-            assert self.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "13"
+            assert self.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "14"
         else:
             # Seed a pre-automation cluster for the manual recovery rehearsal.
             self.run("run", "--rm", "--no-deps", "--entrypoint", "initdb", "db-maintenance",

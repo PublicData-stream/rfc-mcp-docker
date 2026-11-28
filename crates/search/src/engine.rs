@@ -1,10 +1,11 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rfc_core::{GenerationId, RfcNumber};
+use rfc_core::{BlobDigest, GenerationId, RfcNumber};
 use rfc_storage::postgres::{
     GenerationReadGuard, GenerationSelection, GenerationUnavailable, PoolClass, PoolError,
     ReadOutcome, ServePool,
@@ -28,11 +29,72 @@ const MAX_LIMIT: u16 = 100;
 const MAX_DOCUMENTS: usize = 512;
 const BATCH: usize = 32;
 const HYDRATION_BATCH: usize = 8;
-const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
-const MAX_COMPARISON_BYTES: usize = 512 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const RESPONSE_HEADROOM: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
+const SNIPPET_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Server-selected exact full-text limits. Native searches use their existing limits.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExactProfile {
+    #[default]
+    Legacy,
+    Conservative,
+    Expanded,
+}
+
+impl ExactProfile {
+    fn limits(self) -> Limits {
+        let (documents, opens, read, comparison, batch) = match self {
+            Self::Legacy => (
+                MAX_DOCUMENTS,
+                MAX_DOCUMENTS + usize::from(MAX_LIMIT),
+                32,
+                512,
+                BATCH,
+            ),
+            Self::Conservative => (4096, 1024, 64, 1024, 64),
+            Self::Expanded => (16384, 4096, 128, 2048, 128),
+        };
+        Limits {
+            documents,
+            opens,
+            read: read * 1024 * 1024,
+            comparison: comparison * 1024 * 1024,
+            batch,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    documents: usize,
+    opens: usize,
+    read: usize,
+    comparison: usize,
+    batch: usize,
+}
+
+fn required_grams(patterns: &[memchr::memmem::Finder<'_>]) -> (Vec<i32>, Vec<i32>) {
+    let mut slots = Vec::new();
+    let mut grams = Vec::new();
+    for (slot, pattern) in patterns.iter().enumerate() {
+        let unique: Vec<_> = pattern
+            .needle()
+            .windows(3)
+            .map(|window| rfc_storage::byte_index::gram([window[0], window[1], window[2]]))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let count = unique.len().min(8);
+        for position in 0..count {
+            slots.push(i32::try_from(slot).expect("query limits bound slots"));
+            grams.push(unique[position * unique.len() / count]);
+        }
+    }
+    (slots, grams)
+}
 
 #[cfg(feature = "phase4-fixtures")]
 tokio::task_local! {
@@ -301,15 +363,31 @@ pub struct Search {
     pub(crate) key: CursorKey,
     pub(crate) pool: ServePool,
     blocking_reads: Arc<Semaphore>,
+    exact_requests: Semaphore,
+    exact_profile: ExactProfile,
+    use_byte_index: bool,
 }
 
 impl Search {
     /// Create a shared engine with its own dedicated cursor key.
     pub fn new(cursor_key: &[u8; 48], pool: ServePool) -> Self {
+        Self::with_exact_profile(cursor_key, pool, ExactProfile::Legacy, true)
+    }
+
+    pub fn with_exact_profile(
+        cursor_key: &[u8; 48],
+        pool: ServePool,
+        exact_profile: ExactProfile,
+        use_byte_index: bool,
+    ) -> Self {
+        let permits = pool.public_capacity().saturating_sub(1).clamp(1, 2);
         Self {
             key: CursorKey::new(cursor_key),
             pool,
             blocking_reads: Arc::new(Semaphore::new(2)),
+            exact_requests: Semaphore::new(permits),
+            exact_profile,
+            use_byte_index,
         }
     }
 
@@ -415,6 +493,17 @@ impl Search {
             return Err(SearchError::InvalidLimit);
         }
         let plan = Plan::new(query::parse(&request.query)?);
+        let _exact = if matches!(plan.strategy(), Strategy::Hybrid)
+            && !matches!(self.exact_profile, ExactProfile::Legacy)
+        {
+            Some(
+                self.exact_requests
+                    .try_acquire()
+                    .map_err(|_| SearchError::ResourceLimit)?,
+            )
+        } else {
+            None
+        };
         let fingerprint = plan.fingerprint(limit, request.include_snippets);
         let now = unix_time()?;
         let cursor = request
@@ -433,8 +522,12 @@ impl Search {
                 limit,
                 include_snippets: request.include_snippets,
             },
+            budget: Budget::new(match plan.strategy() {
+                Strategy::Native => ExactProfile::Legacy.limits(),
+                Strategy::Hybrid => self.exact_profile.limits(),
+            }),
             plan,
-            budget: Budget::default(),
+            deadline,
             fits,
         };
         self.read_generation(selection, deadline, async |guard| {
@@ -517,6 +610,34 @@ impl Search {
             Err(error) if error.is::<std::io::Error>() => return Ok(None),
             Err(error) => return Err(repository_error(error, true)),
         };
+        Self::verify_original(permit, original, length, process).await
+    }
+
+    async fn read_selected<T: Send + 'static>(
+        &self,
+        guard: &GenerationReadGuard<'_>,
+        digest: BlobDigest,
+        length: usize,
+        process: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+    ) -> Result<Option<T>, SearchError> {
+        let permit = self
+            .blocking_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SearchError::Unavailable)?;
+        let Ok(original) = guard.open_selected_original(digest) else {
+            return Ok(None);
+        };
+        Self::verify_original(permit, original, length, process).await
+    }
+
+    async fn verify_original<T: Send + 'static>(
+        permit: tokio::sync::OwnedSemaphorePermit,
+        original: rfc_storage::postgres::GuardedOriginal,
+        length: usize,
+        process: impl FnOnce(Vec<u8>) -> T + Send + 'static,
+    ) -> Result<Option<T>, SearchError> {
         #[cfg(feature = "phase4-fixtures")]
         let _ = FIXTURE_SEARCH.try_with(|fixture| {
             let bytes = &fixture.original_bytes;
@@ -538,23 +659,42 @@ pub(crate) fn unix_time() -> Result<u64, SearchError> {
         .map_err(|_| SearchError::Unavailable)
 }
 
-#[derive(Default)]
 struct Budget {
+    limits: Limits,
+    opens: usize,
     bytes_read: usize,
     bytes_compared: usize,
 }
 
 impl Budget {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            opens: 0,
+            bytes_read: 0,
+            bytes_compared: 0,
+        }
+    }
+
     fn charge(&mut self, bytes: usize, comparisons: usize) -> bool {
-        let bytes_read = self.bytes_read.saturating_add(bytes);
+        // Verification can consume one extra byte to detect a growing file.
+        self.reserve(bytes.saturating_add(1), bytes, comparisons, 1)
+    }
+
+    fn reserve(&mut self, reads: usize, bytes: usize, comparisons: usize, opens: usize) -> bool {
+        let bytes_read = self.bytes_read.saturating_add(reads);
         let bytes_compared = self
             .bytes_compared
             .saturating_add(bytes.saturating_mul(comparisons));
-        if bytes_read > MAX_READ_BYTES || bytes_compared > MAX_COMPARISON_BYTES {
+        if bytes_read > self.limits.read
+            || bytes_compared > self.limits.comparison
+            || self.opens + opens > self.limits.opens
+        {
             return false;
         }
         self.bytes_read = bytes_read;
         self.bytes_compared = bytes_compared;
+        self.opens += opens;
         true
     }
 }
@@ -568,6 +708,7 @@ struct Scan<'a> {
     options: PageOptions,
     plan: Plan,
     budget: Budget,
+    deadline: Instant,
     fits: &'a (dyn Fn(&SearchPage) -> bool + Sync),
 }
 
@@ -679,7 +820,7 @@ impl Scan<'_> {
                     }
                     if self.options.include_snippets {
                         let facts: Vec<Option<bool>> = candidate.try_get(1)?;
-                        self.add_snippets(search, guard, &source, &facts, page)
+                        self.add_snippets(search, guard, &source, &facts, page, None)
                             .await?;
                     }
                     page.coverage.add_interval(candidate)?;
@@ -718,11 +859,44 @@ impl Scan<'_> {
                 .collect::<Vec<_>>(),
         );
 
+        let (slots, grams) = required_grams(&patterns);
+        let indexed = if search.use_byte_index
+            && !grams.is_empty()
+            && tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version=14)",
+                    &[],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+            && tx
+                .query_one(
+                    "SELECT read_enabled FROM rfc.byte_index_control WHERE singleton",
+                    &[],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            Some(tx.prepare(&sql::indexed_window()).await?)
+        } else {
+            None
+        };
+
+        let limits = self.budget.limits;
         let more = 'scan: loop {
-            let count = (MAX_DOCUMENTS - page.coverage.evaluated).min(BATCH);
-            let rows = tx
-                .query(&window, &[&generation, &*after, &((count + 1) as i64)])
-                .await?;
+            if page.coverage.evaluated > 0 && self.near_deadline() {
+                page.scan_truncated = true;
+                break true;
+            }
+            let count = (limits.documents - page.coverage.evaluated).min(limits.batch);
+            let fetch = (count + 1) as i64;
+            let rows = match &indexed {
+                Some(indexed) => {
+                    tx.query(indexed, &[&generation, &*after, &fetch, &slots, &grams])
+                        .await?
+                }
+                None => tx.query(&window, &[&generation, &*after, &fetch]).await?,
+            };
             if rows.is_empty() {
                 break false;
             }
@@ -735,28 +909,59 @@ impl Scan<'_> {
             let mut raw = Vec::new();
             let mut cut = false;
             let mut through = *after;
+            let mut cached = BTreeMap::new();
+            let mut cache_bytes = 0;
             for row in rows.iter().take(count) {
+                if through != *after && self.near_deadline() {
+                    cut = true;
+                    break;
+                }
                 let id: i32 = row.get(0);
-                if !patterns.is_empty() && row.try_get::<_, bool>(2)? {
+                if row.try_get::<_, bool>(2)? {
                     let length = usize::try_from(row.get::<_, i64>(1))
                         .map_err(|_| SearchError::Unavailable)?;
-                    if !self.budget.charge(length, patterns.len()) {
+                    let digest = BlobDigest::from_bytes(
+                        row.try_get::<_, &[u8]>(3)?
+                            .try_into()
+                            .map_err(|_| SearchError::Unavailable)?,
+                    );
+                    let mut negatives = vec![false; patterns.len()];
+                    if indexed.is_some() {
+                        for slot in row.try_get::<_, Vec<i32>>(4)? {
+                            *negatives
+                                .get_mut(slot as usize)
+                                .ok_or(SearchError::Unavailable)? = true;
+                        }
+                    }
+                    let comparisons = negatives.iter().filter(|negative| !**negative).count();
+                    if !self.budget.charge(length, comparisons) {
                         cut = true;
                         break;
                     }
                     let patterns = Arc::clone(&patterns);
-                    let rfc = RfcNumber::new(id).ok_or(SearchError::Unavailable)?;
-                    let bytes = search
-                        .read_original(guard, rfc, length, move |bytes| {
-                            patterns
+                    let keep_bytes = self.options.include_snippets
+                        && length <= snippets::MAX_SOURCE_BYTES
+                        && cache_bytes + length <= SNIPPET_CACHE_BYTES;
+                    let result = search
+                        .read_selected(guard, digest, length, move |bytes| {
+                            let facts = patterns
                                 .iter()
-                                .map(|pattern| u8::from(pattern.find(&bytes).is_some()))
-                                .collect::<Vec<_>>()
+                                .zip(negatives)
+                                .map(|(pattern, negative)| {
+                                    u8::from(!negative && pattern.find(&bytes).is_some())
+                                })
+                                .collect::<Vec<_>>();
+                            (facts, keep_bytes.then_some(bytes))
                         })
-                        .await?
-                        .unwrap_or_else(|| vec![2; self.plan.exact.len()]);
+                        .await?;
+                    let (facts, bytes) =
+                        result.unwrap_or_else(|| (vec![2; self.plan.exact.len()], None));
+                    if let Some(bytes) = bytes {
+                        cache_bytes += bytes.len();
+                        cached.insert(id, bytes);
+                    }
                     ids.push(id);
-                    raw.push(bytes);
+                    raw.push(facts);
                 }
                 through = id;
             }
@@ -789,8 +994,15 @@ impl Scan<'_> {
                         break 'scan true;
                     }
                     if self.options.include_snippets {
-                        self.add_snippets(search, guard, &source, &facts, page)
-                            .await?;
+                        self.add_snippets(
+                            search,
+                            guard,
+                            &source,
+                            &facts,
+                            page,
+                            cached.remove(&row.get(0)),
+                        )
+                        .await?;
                     }
                 }
                 self.record_coverage(&mut page.coverage, truth, &facts);
@@ -808,6 +1020,10 @@ impl Scan<'_> {
             }
         };
         Ok(more)
+    }
+
+    fn near_deadline(&self) -> bool {
+        Instant::now() + Duration::from_millis(500) >= self.deadline
     }
 
     fn record_coverage(
@@ -839,6 +1055,7 @@ impl Scan<'_> {
         source: &Source,
         facts: &[Option<bool>],
         page: &mut SearchPage,
+        cached: Option<Vec<u8>>,
     ) -> Result<(), SearchError> {
         let mut witnesses = Vec::new();
         self.plan.logic.witnesses(facts, true, &mut witnesses);
@@ -850,24 +1067,34 @@ impl Scan<'_> {
             && source.permits_search()
             && source.permits_excerpt()
             && source.length <= snippets::MAX_SOURCE_BYTES
-            && self.budget.charge(source.length, literals.len())
-            && let Some(bytes) = search
-                .read_original(guard, source.rfc, source.length, |bytes| bytes)
-                .await?
-            && let Some((excerpts, notices)) =
-                snippets::collect(guard.transaction(), source, &bytes, &literals).await?
         {
-            page.hits.last_mut().expect("hit was appended").excerpts = excerpts;
-            page.notice_groups.push(notices);
-            if (self.fits)(page) {
-                return Ok(());
+            let bytes = if let Some(bytes) = cached {
+                self.budget
+                    .reserve(0, source.length, literals.len(), 0)
+                    .then_some(bytes)
+            } else if self.budget.charge(source.length, literals.len()) {
+                search
+                    .read_original(guard, source.rfc, source.length, |bytes| bytes)
+                    .await?
+            } else {
+                None
+            };
+            if let Some(bytes) = bytes
+                && let Some((excerpts, notices)) =
+                    snippets::collect(guard.transaction(), source, &bytes, &literals).await?
+            {
+                page.hits.last_mut().expect("hit was appended").excerpts = excerpts;
+                page.notice_groups.push(notices);
+                if (self.fits)(page) {
+                    return Ok(());
+                }
+                page.hits
+                    .last_mut()
+                    .expect("hit was appended")
+                    .excerpts
+                    .clear();
+                page.notice_groups.pop();
             }
-            page.hits
-                .last_mut()
-                .expect("hit was appended")
-                .excerpts
-                .clear();
-            page.notice_groups.pop();
         }
         page.coverage.snippets_omitted += 1;
         Ok(())

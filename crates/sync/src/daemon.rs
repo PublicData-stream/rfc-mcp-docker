@@ -143,6 +143,7 @@ async fn daemon() -> Result<()> {
         }
     };
     diagnostics::event(Level::Info, "daemon_ready", || json!({}));
+    let byte_worker = tokio::spawn(crate::byte_index::run(shutdown.clone()));
     let (broker, feed_requests) = Broker::new();
     let broker_control = broker.clone();
     let broker_upstream = upstream.clone();
@@ -189,6 +190,7 @@ async fn daemon() -> Result<()> {
     };
     diagnostics::event(Level::Info, "daemon_stopping", || json!({}));
     shutdown.stop();
+    byte_worker.await?;
     let worker_result = if finished_worker == 1 {
         Ok(Ok(()))
     } else {

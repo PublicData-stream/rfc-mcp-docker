@@ -86,7 +86,12 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn new(key: &[u8; 48], rg: Arc<Rg>, pool: ServePool) -> Result<Self, serde_json::Error> {
+    fn new(
+        key: &[u8; 48],
+        rg: Arc<Rg>,
+        pool: ServePool,
+        settings: config::SearchSettings,
+    ) -> Result<Self, serde_json::Error> {
         let definitions: Vec<ToolSchema> =
             serde_json::from_str(include_str!("../schemas/tools.json"))?;
         let tools = definitions
@@ -108,7 +113,12 @@ impl Mcp {
             })
             .collect();
         Ok(Self {
-            search: Arc::new(Search::new(key, pool)),
+            search: Arc::new(Search::with_exact_profile(
+                key,
+                pool,
+                settings.exact_profile,
+                !settings.disable_byte_index,
+            )),
             rg,
             tools: Arc::new(tools),
         })
@@ -639,6 +649,7 @@ pub async fn run() -> ProbeResult {
         })
         .collect::<io::Result<Vec<_>>>()?;
     let (settings, pool_config) = config::load()?;
+    let search_settings = settings.search;
     let client_ip = ClientIp::load(proxies, settings)?;
     let key_path = setting("RFC_MCP_CURSOR_KEY_FILE", "/run/secrets/rfc_cursor_key")?;
     let key: [u8; 48] = fs::read(key_path)
@@ -669,7 +680,7 @@ pub async fn run() -> ProbeResult {
         origins.clone(),
     ));
     let public = super::mcp::transport(
-        Mcp::new(&key, rg.clone(), pool.clone())?,
+        Mcp::new(&key, rg.clone(), pool.clone(), search_settings)?,
         Some(hosts),
         origins,
     )

@@ -20,13 +20,30 @@ const TOKENIZE: &str = "SELECT literal, ARRAY(
     ORDER BY lexeme LIMIT 65)
     FROM pg_catalog.unnest($1::text[]) input(literal)";
 
-pub(crate) const WINDOW: &str = "SELECT m.rfc_id::integer, d.byte_length::bigint,
+pub(crate) const WINDOW: &str = "SELECT m.rfc_id::integer AS rfc_id, d.byte_length::bigint,
     coalesce(sr.evidence->>'search'='true',false) AND (coalesce(cap.denied,0) & 8) = 0
+        AND coalesce(b.integrity_state='verified',false) AS permitted,
+    d.txt_digest::bytea AS digest
     FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity=m.document_version
+    LEFT JOIN rfc.blobs b ON b.digest=d.txt_digest AND b.byte_length=d.byte_length
     LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
     LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id
     WHERE m.generation_id=$1 AND m.rfc_id>$2::integer
     ORDER BY m.rfc_id LIMIT $3";
+
+pub(crate) fn indexed_window() -> String {
+    format!("WITH batch AS MATERIALIZED ({WINDOW}),
+        grams AS MATERIALIZED (SELECT * FROM unnest($4::integer[], $5::integer[]) AS g(slot, gram))
+        SELECT b.*, ARRAY(
+            SELECT DISTINCT g.slot FROM grams g
+            WHERE b.permitted AND s.checksum IS NOT NULL
+              AND NOT EXISTS (SELECT FROM rfc.byte_index_postings p
+                              WHERE p.format_version=1 AND p.posting_id=s.posting_id AND p.gram=g.gram)
+        )
+        FROM batch b LEFT JOIN rfc.byte_index_state s
+            ON b.permitted AND s.txt_digest=b.digest AND s.format_version=1 AND s.byte_length=b.byte_length
+        ORDER BY b.rfc_id")
+}
 
 #[derive(Debug)]
 pub(crate) enum Logic {

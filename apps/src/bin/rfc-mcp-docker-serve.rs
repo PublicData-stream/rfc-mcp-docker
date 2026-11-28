@@ -61,6 +61,10 @@ async fn run(args: &[String]) -> ProbeResult {
             println!("1");
             Ok(())
         }
+        [option] if option == "--online-byte-index-rollout" => {
+            println!("1");
+            Ok(())
+        }
         [option] if option == "--check-storage-schema" => {
             check_storage_schema(RuntimeRole::Serve).await
         }
