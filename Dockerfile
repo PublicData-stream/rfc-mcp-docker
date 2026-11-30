@@ -132,11 +132,11 @@ RUN --network=none \
 FROM runtime AS phase6-fixture
 COPY --from=phase6-build /out/rfc-phase6-sync /out/rfc-phase6-feed /
 
-FROM docker.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 AS postgres18
+FROM docker.io/library/postgres:19.0-alpine3.24@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS postgres18
 # Maintenance runs PostgreSQL tools directly as the postgres user.
 RUN rm -f /usr/local/bin/gosu
 
-FROM docker.io/library/postgres:19.0-alpine3.24@sha256:8b0ff4cdf221f0c53d7fcda681d3b461be725c492cd881c5ec9c0ad25023f188 AS maintenance
+FROM docker.io/library/postgres:19.0-alpine3.24@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS maintenance
 ARG TARGETARCH
 ARG RFC_MAINTENANCE_VERSION=0.0.0
 ENV RFC_MAINTENANCE_VERSION=$RFC_MAINTENANCE_VERSION
