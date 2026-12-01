@@ -2494,3 +2494,25 @@ indexed legacy profile. It recorded zero `search_unavailable` responses
 and returned 0, 55, 550, and 1,210 resource-limit responses at 1, 4, 16,
 and 32 clients respectively. Both native workloads completed successfully
 at each tier and stayed within 10% of legacy fallback p95 in this replay.
+
+## Internet-Draft Phase 9
+
+The Phase 9 checkout baseline was `9831dc6` with schema 14. The work
+adds a bounded opt-in probe, a source and capacity report, and an ADR
+proposed for maintainer review. Production behavior, migrations, and
+public schemas are outside Phase 9. [ADR](decisions/0013-internet-draft-corpus.md) · [Evidence and compatibility matrix](phase9-discovery.md)
+
+| Check | Observed result |
+| --- | --- |
+| `python3 -B scripts/phase9/upstream.py --self-test` | Passed output, wall-clock, pacing, throttling, response-size, malformed listing, pagination, comparison, typed edge, and synthetic removal checks. |
+| `python3 -B scripts/phase9/upstream.py --live` | The first attempt stopped on a local subprocess header type error. The authorized replay listed 183,619 canonical revisions and 14.17 GiB of TXT and XML. All ten named artifacts agreed byte for byte. Three Datatracker query forms returned HTTP 400 and the replay reported an incomplete result. |
+| Targeted Datatracker follow-up using the probe's client and parsers | Schema-supported ID order, two five-row pages with an unchanged first-page recheck, revision event dates, a replacement edge, and a Draft-to-RFC publication edge were verified. The end-to-end replay and follow-ups used 43 HTTPS starts in total. |
+| `scripts/phase0/check-rust.sh` | Passed formatting, frozen build, Clippy, workspace and documentation tests, documentation warnings, and the MCP wire checks with Cargo output under `/tmp/rust/target`. |
+| `python3 -B scripts/phase0/integration.py --context rootless --project <disposable-image-prefix>` | Passed after retrying with a valid image prefix. The generated prefix on the first attempt produced an invalid image reference before runtime setup. The replay verified MCP behavior, PostgreSQL TLS, roles, restart and locks, exact rsync, and worker confinement including Landlock ABI 8. |
+| `python3 -B scripts/ci/check-doc-links.py` | Passed. |
+
+Maintainer review, historical filename exceptions, operation-specific
+rights approvals, and production index, WAL and throughput measurements
+remain open. Upstream rate-limit thresholds and archive-wide dual-source
+agreement were not established. Minikube and mixed-workload qualification
+belong to the later runtime phases. [Acceptance by phase](decisions/0013-internet-draft-corpus.md#acceptance-by-phase)
