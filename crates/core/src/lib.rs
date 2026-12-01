@@ -3,6 +3,9 @@
 use std::fmt;
 use std::num::NonZero;
 
+mod draft;
+pub use draft::{Corpus, DocumentId, DraftFormat, DraftName, DraftRevision, DraftRevisionId};
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RfcNumber(NonZero<u32>);
 
