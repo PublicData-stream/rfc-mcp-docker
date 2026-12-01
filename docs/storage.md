@@ -48,6 +48,18 @@ The active pointer starts empty at publication sequence zero. Sync can prepare a
 
 Per-generation advisory lock keys are the nonnegative PostgreSQL generation IDs. Readers acquire a shared transaction-scoped lock. Sync retires generations under the corresponding exclusive lock. Key `-1` is reserved for sync coordination and `-2` serializes migrations. [Lock ordering and the mirror fences](publication.md)
 
+### Draft storage in schema 15
+
+Draft series and exact revisions have their own typed keys and tables.
+Draft generation IDs share the RFC identity allocator and file fences.
+Draft publication uses a separate pointer, sequence, job and outbox.
+Format 6 binds a Draft generation to its exact membership, observations,
+artifact proofs, rights receipts, relationships and coverage. A correction
+preserves both byte identities and the version pinned by retained readers.
+The shared collector follows references from both corpora before removing
+canonical bytes. Sync owns all Draft database access in this phase.
+[Architecture and lock order](decisions/0013-internet-draft-corpus.md)
+
 ## Manifest format 1
 
 Encode the following ordered tuple as compact UTF-8 JSON. Use arrays, JSON strings, decimal integers, and `null` for absent values. The serializer emits no extra whitespace or trailing newline. Strings sort lexicographically by UTF-8 bytes, integer keys numerically, and nullable RFC keys with null first. Preserve Unicode sequences.

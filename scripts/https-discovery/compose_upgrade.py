@@ -171,13 +171,13 @@ def qualify(project, source_schema, originals, driver, mixed_sync=None):
             backup_faults(stack, backup, command, files, blobs)
 
         result = subprocess.check_output(command, env=stack.env, text=True, timeout=110)
-        assert f"migration committed from schema {source_schema} to 14" in result, result
+        assert f"migration committed from schema {source_schema} to 15" in result, result
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
         for name, sql in INVENTORY.items():
             assert stack.sql("-c", sql) == files[name].strip()
         result = subprocess.check_output(base, env=stack.env, text=True, timeout=90)
-        assert "already at schema 14; no migration applied" in result, result
+        assert "already at schema 15; no migration applied" in result, result
 
         if mixed_sync:
             current = stack.env["RFC_SYNC_IMAGE"]
@@ -199,11 +199,11 @@ def qualify(project, source_schema, originals, driver, mixed_sync=None):
         stack.run("stop", SERVE)
         if source_schema == 11:
             # A successful preflight from an earlier up must be checked again.
-            stack.sql("-c", "UPDATE rfc.schema_migrations SET version = 99 WHERE version = 14")
+            stack.sql("-c", "UPDATE rfc.schema_migrations SET version = 99 WHERE version = 15")
             try:
                 application_gate(stack, "running PostgreSQL requires maintenance", force=False)
             finally:
-                stack.sql("-c", "UPDATE rfc.schema_migrations SET version = 14 WHERE version = 99")
+                stack.sql("-c", "UPDATE rfc.schema_migrations SET version = 15 WHERE version = 99")
         for generation in files["readable"].splitlines():
             document = json.loads(stack.capture("run", "--rm", "--no-deps", "-T", "-v",
                                                 f"{driver}:/fixture-driver:ro", "--entrypoint",

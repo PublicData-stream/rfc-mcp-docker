@@ -195,4 +195,44 @@ mod tests {
         assert_eq!(snapshot("sample", true), (bytes, digest));
         assert_ne!(snapshot("full", false).1, digest);
     }
+
+    #[test]
+    fn audited_rfc_formats_keep_their_legacy_encoding() {
+        let members = r#""parser-é","index-1",[[1,"txt1","doc1","meta1"],[3,"txt3","doc3","meta3"]],[[1,"updates",3,["e1","e2"]]],[["catalog",null,"updates","partial"]]"#;
+        for (format, ingestion_policy, policy, tail) in [
+            (
+                3,
+                Some("policy-1"),
+                None,
+                r#"["sample","before","after","policy-1",[]],[[9],[]]"#,
+            ),
+            (
+                4,
+                Some("policy-1"),
+                Some(("terms".into(), "registry".into(), false)),
+                r#"["sample","before","after","policy-1",[]],[[9],[]],["terms","registry",false]"#,
+            ),
+            (
+                5,
+                None,
+                None,
+                r#"["sample","before","after",null,[]],[[9],[]]"#,
+            ),
+        ] {
+            let mut manifest = sample(true);
+            manifest.ingestion = Some(Ingestion(
+                "sample".into(),
+                "before".into(),
+                "after".into(),
+                ingestion_policy.map(str::to_owned),
+                serde_json::json!([]),
+            ));
+            manifest.audit = Some(Audit(serde_json::json!([9]), vec![]));
+            manifest.policy = policy;
+            let (bytes, digest) = manifest.encode();
+            let expected = format!("[{format},{members},{tail}]");
+            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(digest, BlobDigest::hash(expected.as_bytes()));
+        }
+    }
 }

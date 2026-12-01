@@ -24,6 +24,7 @@ FIXTURE_TARGETS = {
     "publication-fixture": "phase3-fixture",
     "search-fixture": "phase4-fixture",
     "control-fixture": "phase6-fixture",
+    "draft-fixture": "phase10-fixture",
 }
 CASE_FIXTURES = {
     "phase0": (),
@@ -40,6 +41,7 @@ CASE_FIXTURES = {
     "https-publication": ("publication-fixture", "control-fixture"),
     "https-faults": ("publication-fixture", "control-fixture"),
     "auto-upgrade": ("publication-fixture",),
+    "phase10": ("publication-fixture", "draft-fixture"),
 }
 ARCH_NAMES = {"x86_64": "amd64", "aarch64": "arm64", "amd64": "amd64", "arm64": "arm64"}
 
@@ -64,7 +66,7 @@ def image_targets(prefix, cases):
     if not cases:
         return {}
     targets = dict(APP_TARGETS)
-    if any(case in ("phase7", "phase8", "auto-upgrade") for case in cases):
+    if any(case in ("phase7", "phase8", "auto-upgrade", "phase10") for case in cases):
         targets["maintenance"] = "maintenance"
     for case in cases:
         for fixture in CASE_FIXTURES[case]:

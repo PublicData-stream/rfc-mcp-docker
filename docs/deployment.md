@@ -125,13 +125,13 @@ Use the [operating checks](#operate-and-recover) to match the active PostgreSQL 
 
 ### Upgrade existing volumes
 
-Use the matching schema 14 release. Prepare the current ingestion TOML,
+Use matching schema 15 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
 private spool and audit filesystems, and the independent backup storage.
 Preserve the leases and cooldown recorded in the old spool. Remove legacy
 bulk and HTTPS shadow overrides from the target command.
 
-- For the online byte-index upgrade from PostgreSQL 19 and schema 13, update the Serve, Sync, and Maintenance image pins and run the host deploy command. Keep the PostgreSQL and Feed pins, deployment topology, volumes, and cursor key. The command replaces Serve and Sync one at a time while PostgreSQL and Feed remain running. MCP and Sync each have a brief interruption.
-- For a full-stack upgrade, close the external ingress route and run the same host deploy command. It stops Feed, gracefully stops Sync and Serve, stops PostgreSQL when required, runs maintenance, and verifies Serve before it starts Sync and Feed.
+- For schema 15, close external ingress and stop one-shot Sync writers. Run the host deploy command. It stops Feed, drains Sync and Serve, stops PostgreSQL for the migration, and verifies a paired backup before applying the new schema. It checks Serve before restarting Sync and Feed.
+- The historical online byte-index procedure belongs to the schema 14 release and its matching images.
 - For a stopped deployment, use `compose up -d --wait` with the same project and backing volumes. To apply maintenance and check storage while keeping applications stopped, use the second command below.
 
 ~~~sh
@@ -155,11 +155,8 @@ publication sequence. If it finds an eligible whole-file read, it also
 reassembles the returned bytes and verifies their length and BLAKE3 digest.
 Verify the external HTTPS proxy path separately before reopening ingress.
 
-The online path takes a database snapshot and verifies its archive and
-matching mirror copy before applying schema 14. Sync holds off destructive
-garbage collection during the copy while reconciliation and publication
-can proceed. Provision space on the private backup filesystem for the
-archive, mirror copy, and restore verification.
+Provision space on the private backup filesystem for the archive and mirror
+copy, and on PostgreSQL storage for isolated restore verification.
 
 The deploy command stays attached while Sync backfills authorized originals
 from the active and retained generations. It reports sealed and pending
@@ -173,12 +170,13 @@ incremental allowance. Rerun deploy to remeasure it.
 
 Pass `--disable-byte-index` to deploy to switch exact search to bounded
 fallback and pause further indexing. Deploy without that flag to check
-seals, repair inconsistencies, and resume. If pre-commit verification
-fails, deploy restores the previous application images. Once SQL commits,
-keep the compatible applications and use the fallback switch. Returning
-to the prior schema requires a matched backup and an explicit restore.
+seals, repair inconsistencies, and resume. A failed schema-15 migration
+leaves the source schema available for verification before retry. After
+commit, recovery can retry with matching schema-15 images. Downgrade to
+schema 14 uses the pre-upgrade database and mirror pair in fresh volumes
+with matching schema-14 images.
 
-The runner supports complete application schema histories 9 through 14. It
+The runner supports complete application schema histories 9 through 15. It
 also imports a dedicated RFC PostgreSQL 18 cluster from `18/docker` or
 `RFC_POSTGRES18_DATA_DIR`, a relative path beneath the PostgreSQL backing
 volume. Use a cleanly stopped source and keep its directory for recovery.
@@ -231,7 +229,7 @@ schema 11 and release `2.6.0` expects schema 12.
      -c 'SELECT generation_id, publication_sequence FROM rfc.active_generation'
    ~~~
 
-2. For a complete schema 9–13 history and a schema 14 target, use the
+2. For a complete schema 9–14 history and a schema 15 target, use the
    [upgrade procedure](#upgrade-existing-volumes). For a recovery that
    stays on `2.6.0`, use its pinned checkout and matching image set. Verify
    the independent backup and apply its manual peer-socket migration below

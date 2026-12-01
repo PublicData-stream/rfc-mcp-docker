@@ -2,6 +2,7 @@
 """Qualify automatic backup, migration and startup in production Compose."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import secrets
 from pathlib import Path
@@ -9,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 
 from compose_upgrade import (HISTORY, INVENTORY, SERVE, SYNC, FEED, PSQL, ROOT, dump,
                              hold_coordinator, phase7, rejected)
@@ -20,7 +20,8 @@ def host_command(stack):
     path.touch(mode=0o600)
     return [sys.executable, "-B", str(ROOT / "scripts/deploy/upgrade.py"), "--env-file", str(path),
             "--project-name", stack.name, "--context", stack.docker[-1],
-            "-f", str(ROOT / "scripts/phase7/compose.yml")]
+            "-f", str(ROOT / "scripts/phase7/compose.yml"), *(
+                ("-f", str(stack.historical_overlay)) if hasattr(stack, "historical_overlay") else ())]
 
 
 def tables(stack):
@@ -29,7 +30,7 @@ def tables(stack):
 
 def source_sql(target):
     sql = (ROOT / "migrations/migrate.sql").read_text()
-    if target < 14:
+    if target < 15:
         sql = sql.split(f"SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = {target + 1})", 1)[0]
         sql += "COMMIT;\n"
     return sql.replace("\\ir ", "\\i /migrations/")
@@ -52,7 +53,7 @@ def fresh(stack):
     try:
         stack.run(*admin)
         stack.run("up", "-d", "--wait", SERVE, timeout=180)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
         assert stack.sql("-c", INVENTORY["pointer"]) == "|0"
         stack.run("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "db-maintenance", "-ec",
                   'for receipt in /backups/pg*/receipt.json; do if [ -f "$receipt" ]; then exit 1; fi; done')
@@ -134,8 +135,8 @@ else:
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
     else:
         stack.run("up", "-d", "--wait", SERVE, timeout=240)
-    assert f"application schema {version} to 14" in maintenance_logs(stack)
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
+    assert f"application schema {version} to 15" in maintenance_logs(stack)
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
     assert stack.sql("-c", "SELECT parser_version FROM rfc.generations") == "fixture"
     assert tables(stack) == expected
     backups = completed_backup(stack)
@@ -211,7 +212,7 @@ pg_restore --exit-on-error --single-transaction -d rfc /tmp/source.dump
         assert control() == source
     source = control()
     assert stack.sql("-c", "SHOW server_version").startswith("19.")
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
     assert stack.sql("-c", INVENTORY["readable"]).splitlines() == ["1", "2"]
     assert stack.sql("-c", INVENTORY["pointer"]) == "2|2"
     assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "1"
@@ -367,12 +368,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", required=True)
-    parser.add_argument("--baseline-serve-image", help="pinned pre-search-change Serve image for online rehearsal")
-    parser.add_argument("--baseline-sync-image", help="pinned schema 13 Sync image for the online rehearsal")
+    parser.add_argument("--baseline-serve-image", help="pinned schema-13 Serve image for the historical replay")
+    parser.add_argument("--baseline-sync-image", help="pinned schema-13 Sync image for the historical replay")
+    parser.add_argument("--schema14-image-prefix", help="schema-14 Serve and Sync images for --case online")
     parser.add_argument("--case", action="append",
-                        choices=("fresh", "9", "10", "11", "12", "13", "pg18-docker", "pg18-custom", "online"))
+                        choices=("fresh", "9", "10", "11", "12", "13", "14", "pg18-docker", "pg18-custom", "online"))
     args = parser.parse_args()
-    selected = set(args.case or ("fresh", "9", "10", "11", "12", "13", "pg18-docker", "pg18-custom", "online"))
+    selected = set(args.case or ("fresh", "9", "10", "11", "12", "13", "14", "pg18-docker", "pg18-custom"))
+    if "online" in selected and not args.schema14_image_prefix:
+        parser.error("--case online requires matching --schema14-image-prefix images")
     docker = ["docker", "--context", args.context]
     with tempfile.TemporaryDirectory(prefix="rfc-auto-upgrade-", dir="/tmp") as directory:
         work = Path(directory)
@@ -411,8 +415,15 @@ def main():
                 (case / "tls").mkdir()
                 phase7.phase0.make_leaf(seed.directory / "certs", "localhost", case / "tls")
                 with phase7.deployment(case, seed, args.image_prefix, label_prefix="on-") as stack:
+                    stack.env["RFC_SERVE_IMAGE"] = f"{args.schema14_image_prefix}-serve"
+                    stack.env["RFC_SYNC_IMAGE"] = f"{args.schema14_image_prefix}-sync"
+                    stack.historical_overlay = case / "historical.json"
+                    stack.historical_overlay.write_text(json.dumps({"services": {
+                        service: {"environment": {"RFC_STORAGE_SCHEMA_TARGET": "14"}}
+                        for service in ("db-maintenance", "serve-schema-preflight", "sync-config-preflight")
+                    }}))
                     automatic_online(stack, archive, args.baseline_serve_image, args.baseline_sync_image)
-            for version in (9, 10, 11, 12, 13):
+            for version in (9, 10, 11, 12, 13, 14):
                 if str(version) not in selected:
                     continue
                 case = work / f"{work.name}-schema{version}"

@@ -2516,3 +2516,49 @@ rights approvals, and production index, WAL and throughput measurements
 remain open. Upstream rate-limit thresholds and archive-wide dual-source
 agreement were not established. Minikube and mixed-workload qualification
 belong to the later runtime phases. [Acceptance by phase](decisions/0013-internet-draft-corpus.md#acceptance-by-phase)
+
+## Internet-Draft Phase 10
+
+Schema 15 adds independently sealed Draft generations and a separate
+publication sequence, jobs and outbox. RFC and Draft generations share the
+ID allocator, reader fences and canonical blob store. The Draft fixture
+driver exercises real staging, publication and recovery. Draft acquisition
+and public exposure follow the later phase gates. [Architecture](decisions/0013-internet-draft-corpus.md) · [Upgrade](deployment.md#upgrade-existing-volumes) · [Paired backup](publication.md#backup-and-restore)
+
+The identity and lifecycle commits are `8682a83` and `345310b`.
+
+The December 1 review listed 265,207 TXT/XML files matching current naming
+rules and 269 other Draft-like TXT/XML files. Among the 269, 219 had a
+noncanonical series spelling, 48 had a nonnumeric suffix, and two had a
+numeric suffix of another width. The bounded run used one official
+metadata-only rsync listing and 36 HTTPS metadata requests. It
+corroborated four exact paths against revision events and HTTPS headers.
+The other 265 remain unclassified or excluded, including a one-digit
+filename that overlaps an existing canonical revision. The review
+established identity and addressing for four files. Source byte agreement,
+archive-wide coverage and rights remain later-phase evidence.
+[Exact filename mappings](decisions/0013-internet-draft-corpus.md#reviewed-historical-filenames)
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and MCP wire gates, all-feature Clippy and tests | Passed, including the original RFC manifest encodings for formats 1–5. |
+| Phase 0 rootless Compose integration | Passed PostgreSQL TLS and role checks, wire behavior, source parity and runtime confinement including Landlock ABI 8. |
+| Phase 10 disposable Compose and Minikube | Passed fresh and populated installs, failed migration recovery, retained RFC MCP and cursor parity, Draft publication and rollback, pre- and post-commit interruption, role and range rejection, both directions of shared CAS reachability, checkpoint and reader pins, and interrupted deletion replay. A verified mixed backup restored both corpora. The restored ready Draft published at sequence 16, and allocation resumed above both corpora's generation IDs. |
+| Paired downgrade on Compose and Minikube | Passed with the Serve image built from the exact Phase 9 baseline `da159c4`. The restored schema-14 pair returned the original RFC MCP contract and exact bytes. |
+| Documentation, workflows and HTTP smoke | Markdown links and `actionlint` passed. The HTTP smoke completed its 258-case mutation run. |
+| Defensive diff review | Reviewed corpus ownership, SQL grants, proof seals, CAS reachability and restores directly. The Codex Security workbench opened the runtime diff but could not persist artifacts because the managed Codex state parent is group-writable. |
+
+Run the focused lifecycle matrix with matching image tags and fixture
+images:
+
+~~~sh
+python3 -B scripts/phase10/integration.py --image-prefix "$prefix"
+python3 -B scripts/phase10/integration.py --image-prefix "$prefix" --minikube-profile "$profile"
+~~~
+
+Use a disposable Docker Minikube profile with `MINIKUBE_HOME` and
+`KUBECONFIG` under `/tmp`. The probes use synthetic Draft bodies and a
+private RFC fixture corpus. Pass `--schema14-serve-image` with the image
+built from the pre-change revision to rehearse the paired downgrade.
+Hosted amd64 and arm64 CI runs the Compose case. Production upgrade and
+activation are separate operations.

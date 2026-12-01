@@ -1,6 +1,7 @@
 # 0013 — Independent Internet-Draft publication
 
-Proposed for maintainer review.
+The maintainer approved the Phase 10 identity, storage, and locking design.
+Source, rights, and activation approvals follow the later phase gates.
 
 RFC MCP Docker will serve the IETF public Internet-Draft archive alongside
 the published RFC Series. Include every verifiable public revision for which
@@ -31,6 +32,28 @@ artifact version, current Datatracker metadata, and membership distinct.
 A correction to an archived revision creates new artifact and receipt
 identities. A retained generation or cursor can still identify the exact
 prior version, subject to current rights and removal restrictions.
+
+### Reviewed historical filenames
+
+The Phase 10 review compared one official rsync inventory with
+Datatracker revision events and HTTPS headers. Schema 15 admits the
+following four exact TXT filenames. The archived case in the first row
+is a source filename override for the lowercase Datatracker identity.
+The other three identities retain their Datatracker punctuation.
+
+| Datatracker revision | Archive filename |
+| --- | --- |
+| [`draft-albanna-iana-ipv4-mcast-guidelines-00`](https://datatracker.ietf.org/doc/draft-albanna-iana-ipv4-mcast-guidelines/00/) | `draft-albanna-iana-IPv4-mcast-guidelines-00.txt` |
+| [`draft-balus-l2vpn-vpls-802.1ah-00`](https://datatracker.ietf.org/doc/draft-balus-l2vpn-vpls-802.1ah/00/) | `draft-balus-l2vpn-vpls-802.1ah-00.txt` |
+| [`draft-bradner-1240.his-00`](https://datatracker.ietf.org/doc/draft-bradner-1240.his/00/) | `draft-bradner-1240.his-00.txt` |
+| [`draft-conta-ipv6-nd_ext_ind-00`](https://datatracker.ietf.org/doc/draft-conta-ipv6-nd_ext_ind/00/) | `draft-conta-ipv6-nd_ext_ind-00.txt` |
+
+Similar spellings, additional revisions of these historical series, and
+overlapping alternative filenames require their own evidence. The
+filename review establishes addressing only. Artifact comparison and
+rights remain Phase 11 and Phase 12 gates.
+
+### Seals and ownership
 
 Use per-corpus active pointers, expected publication sequences, retention,
 and jobs. Preserve RFC manifest formats 1–5 exactly. Seal the Draft
@@ -65,7 +88,8 @@ checks, and key rotation. Schedule Draft reconciliation locally. [Current
 publication locks](../publication.md#locks-and-retention) · [Private control plane](../control.md)
 
 Fresh and populated upgrades use forward-only additive migrations after
-schema 14. Require a verified pre-upgrade backup for populated upgrades.
+schema 14. Use a maintenance window and a verified paired backup for the
+schema 14 to 15 upgrade.
 Treat downgrade as a paired restore when binaries or backup formats cannot
 read the migrated state. Draft application rollback must preserve RFC
 state, current restrictions, and digests referenced by either family.
