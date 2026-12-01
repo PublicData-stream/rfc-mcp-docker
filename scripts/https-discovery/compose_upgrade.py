@@ -173,11 +173,11 @@ def qualify(project, source_schema, originals, driver, mixed_sync=None):
         result = subprocess.check_output(command, env=stack.env, text=True, timeout=110)
         assert f"migration committed from schema {source_schema} to 15" in result, result
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
         for name, sql in INVENTORY.items():
             assert stack.sql("-c", sql) == files[name].strip()
         result = subprocess.check_output(base, env=stack.env, text=True, timeout=90)
-        assert "already at schema 15; no migration applied" in result, result
+        assert "already at schema 16; no migration applied" in result, result
 
         if mixed_sync:
             current = stack.env["RFC_SYNC_IMAGE"]

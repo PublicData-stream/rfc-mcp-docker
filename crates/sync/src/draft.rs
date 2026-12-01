@@ -149,6 +149,23 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
     let mirror = BlobWriter::open(&mirror_root())?;
     let tx = writer.client.transaction().await?;
     tx.batch_execute(DURABLE_WRITE).await?;
+    if tx
+        .query_one(
+            "SELECT to_regclass('rfc.draft_restrictions') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get::<_, bool>(0)
+    {
+        crate::policy_cli::fence(&tx).await?;
+    }
+    for revision in &candidate.revisions {
+        if !revision.artifacts.is_empty()
+            && crate::draft_acquisition::restricted(&tx, &revision.id).await?
+        {
+            return Err("restricted Draft originals cannot be staged".into());
+        }
+    }
     let generation: i64 = tx
         .query_one(
             "SELECT rfc.draft_begin($1)",

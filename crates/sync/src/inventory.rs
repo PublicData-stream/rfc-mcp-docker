@@ -346,7 +346,7 @@ fn valid_mode(mode: &str) -> bool {
         && b"xtT-".contains(&other_x)
 }
 
-fn valid_timestamp(date: &str, time: &str) -> bool {
+pub(crate) fn valid_timestamp(date: &str, time: &str) -> bool {
     fn component(text: &[u8]) -> Option<u16> {
         if !text.iter().all(u8::is_ascii_digit) {
             return None;

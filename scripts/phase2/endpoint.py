@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path("/fixture-source")
 
@@ -53,7 +54,35 @@ class Https(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
             return 0
 
+    def draft_fixture(self):
+        url = urlsplit(self.path)
+        scenario = (ROOT / "draft-mode").read_text().strip()
+        if url.path.startswith("/archive/id/"):
+            filename = url.path.removeprefix("/archive/id/")
+            if not filename.startswith("draft-test-") or "/" in filename:
+                return self.status(404)
+            path = ROOT / "draft-https" / filename
+            if scenario == "throttle":
+                return self.status(429, {"Retry-After": "2"})
+            if not path.is_file():
+                return self.status(404)
+            return self.response(path.read_bytes(), "text/plain" if path.suffix == ".txt" else "application/xml")
+        resource = url.path.split("/")[-2]
+        query = parse_qs(url.query)
+        limit, offset = (int(query[key][0]) for key in ("limit", "offset"))
+        rows = json.loads((ROOT / "draft-tracker.json").read_text())[resource]
+        if scenario == "drift" and resource == "docevent":
+            rows[0]["time"] = str(time.monotonic_ns())
+        count = len(rows)
+        next_page = self.path.replace(f"offset={offset}", f"offset={offset + limit}") if count > offset + limit else None
+        data = {"meta": {"offset": offset, "limit": limit, "total_count": count, "next": next_page},
+                "objects": rows[offset:offset + limit]}
+        return self.response(json.dumps(data).encode(), "application/json")
+
     def do_GET(self):
+        if (ROOT / "draft-mode").is_file() and self.path.startswith(("/archive/id/", "/api/v1/doc/")):
+            self.draft_fixture()
+            return
         scenario = mode()
         if scenario.startswith("acquisition-"):
             print(f"acquisition start {self.path} {time.monotonic_ns()}", flush=True)

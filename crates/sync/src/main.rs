@@ -11,6 +11,7 @@ use rfc_storage::{
 use std::{path::Path, process::ExitCode};
 
 const USAGE: &str = "rfc-mcp-docker-sync [status|watch|diagnose] [--json]\n\
+     Use draft status --json for private Draft acquisition status.\n\
      Use policy --help for source-policy operations.\n\
      Run without arguments to start the daemon.\n\
      Use --storage-schema-version or --check-storage-schema for database preflight.\n\
@@ -53,6 +54,9 @@ async fn main() -> ExitCode {
 async fn run(args: &[String]) -> ProbeResult {
     match args {
         [] => run_daemon().await,
+        [command, args @ ..] if command == "draft" => {
+            rfc_mcp_docker_sync::draft_acquisition::command(args).await
+        }
         [command, args @ ..] if command == "policy" => {
             rfc_mcp_docker_sync::policy_cli::run(args).await
         }

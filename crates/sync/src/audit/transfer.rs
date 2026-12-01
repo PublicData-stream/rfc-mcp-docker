@@ -289,6 +289,10 @@ fn row(line: &str) -> Result<(&str, u64, &str)> {
 }
 
 fn command(path: &Path, writable: bool) -> Result<Command> {
+    confined_command(path, writable, TXT_LIMIT as u64)
+}
+
+pub(crate) fn confined_command(path: &Path, writable: bool, limit: u64) -> Result<Command> {
     let rules = child_rules(path, writable)?;
     let parent = std::process::id() as i32;
     let mut cmd = Command::new(RSYNC);
@@ -320,8 +324,8 @@ fn command(path: &Path, writable: bool) -> Result<Command> {
                 rlim_max: 256 * 1024 * 1024,
             };
             let file = libc::rlimit {
-                rlim_cur: TXT_LIMIT as _,
-                rlim_max: TXT_LIMIT as _,
+                rlim_cur: limit,
+                rlim_max: limit,
             };
             check(libc::setrlimit(libc::RLIMIT_AS, &address).into())?;
             check(libc::setrlimit(libc::RLIMIT_FSIZE, &file).into())?;

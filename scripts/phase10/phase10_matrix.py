@@ -22,6 +22,9 @@ from automatic_upgrade import (  # noqa: E402
 OLD = b"old test Draft\r\n\x0c\xff\n"
 NEW = b"corrected test Draft\r\n\x0c\xff\n"
 DRAFT = "SELECT generation_id,publication_sequence FROM rfc.draft_active_generation"
+REMOVAL_REFERENCE = "https://datatracker.ietf.org/doc/statement-iesg-iesg-statement-on-removal-of-an-internet-draft-from-the-ietf-web-site-20121025/"
+REMOVAL_FIXTURE = "draft-test-backup-removal-00"
+NEWER_REMOVAL_FIXTURE = "draft-test-newer-removal-00"
 RFC_OUTBOX = "SELECT generation_id,publication_sequence FROM rfc.notification_outbox ORDER BY publication_sequence"
 VOLUME_ADMIN = ("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
 
@@ -208,12 +211,12 @@ class ComposeBackend:
     def sql(self, query):
         return self.stack.sql("-c", query)
 
-    def command(self, *args, crash=None, pause=None):
+    def command(self, *args, crash=None, pause=None, stdin=False):
         options = []
         for name, value in (("CRASH", crash), ("PAUSE", pause)):
             if value:
                 options.extend(("-e", f"RFC_PHASE3_{name}={value}"))
-        return [*self.stack.docker, "exec", *(("-i",) if pause else ()), *options,
+        return [*self.stack.docker, "exec", *(("-i",) if pause or stdin else ()), *options,
                 self.container, "/draft-driver", *map(str, args)]
 
     def fixture(self, *args):
@@ -278,7 +281,7 @@ def seed_rfc(seed, archive):
 
 
 def read_backup(stack, report, target):
-    summary = re.search(r"Verified backup: (pg19-schema15-[0-9TZ]+-[0-9a-f]+)", report)
+    summary = re.search(r"Verified backup: (pg19-schema(?:15|16)-[0-9TZ]+-[0-9a-f]+)", report)
     assert summary, report
     target.mkdir()
     with tempfile.TemporaryFile(dir=target) as stream:
@@ -288,7 +291,8 @@ def read_backup(stack, report, target):
         stream.seek(0)
         with tarfile.open(fileobj=stream) as backup:
             backup.extractall(target, filter="data")
-    assert json.loads((target / "receipt.json").read_text())["inventory_version"] == 2
+    receipt = json.loads((target / "receipt.json").read_text())
+    assert receipt["inventory_version"] == (3 if receipt["history"][-1] >= 16 else 2)
 
 
 def clean_restore_mirror(stack):
@@ -298,7 +302,7 @@ def clean_restore_mirror(stack):
               "chown 0:0 /mirror; chmod 0755 /mirror")
 
 
-def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document):
+def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document, ledger):
     restored = work / f"{work.name}-restore"
     restored.mkdir()
     (restored / "tls").mkdir()
@@ -313,6 +317,12 @@ def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, doc
             # Simulate a logical restore with an allocator behind the Draft IDs.
             stack.sql("-c", "SELECT setval('rfc.generations_id_seq',1,false)")
             stack.sql("-f", "/migrations/restore-drafts.sql")
+            assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "2"
+            assert stack.sql("-c", "SELECT count(*) FROM rfc.draft_restrictions") == "1"
+            with ComposeBackend(stack, driver) as backend:
+                subprocess.run(backend.command("acquisition", "replay-ledger", "3", stdin=True),
+                               input=ledger, text=True, check=True, timeout=25, env=stack.env)
+                assert json.loads(backend.fixture("acquisition", "export-ledger")) == json.loads(ledger)
             stack.open(SERVE, "test-proxy")
             assert rfc_contract(stack)[:2] == (tools, document)
             assert stack.sql("-c", DRAFT) == f"{last}|15"
@@ -361,7 +371,7 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
         mirror.mkdir()
         stack.env["RFC_MIRROR_DIR"] = str(mirror)
         stack.provision()
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
         assert stack.sql("-c", DRAFT) == "|0"
     upgraded = work / f"{work.name}-upgraded"
     upgraded.mkdir()
@@ -399,12 +409,17 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
         with ComposeBackend(stack, driver) as backend:
             last = lifecycle(backend)
             pending = backend.fixture("stage", 15, "metadata")
+            backend.fixture("acquisition", "confirm-removal", REMOVAL_FIXTURE, REMOVAL_REFERENCE, 1)
         assert rfc_contract(stack)[:2] == (tools, document)
         stack.run("stop", "test-proxy", SERVE, "postgres")
         report = stack.capture("run", "--rm", "--no-deps", "db-maintenance", "--backup-only", timeout=150)
         mixed = work / "mixed-backup"
         read_backup(stack, report, mixed)
-    restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document)
+        stack.run("up", "-d", "--no-deps", "--wait", "postgres", timeout=100)
+        with ComposeBackend(stack, driver) as backend:
+            backend.fixture("acquisition", "confirm-removal", NEWER_REMOVAL_FIXTURE, REMOVAL_REFERENCE, 2)
+            ledger = backend.fixture("acquisition", "export-ledger")
+    restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document, ledger)
     if legacy_image:
         restore_legacy_compose(work, seed, prefix, legacy_image, archive, legacy, tools, document)
     print("Verified maintenance window, paired mixed-corpus backup/restore, and RFC MCP parity", flush=True)

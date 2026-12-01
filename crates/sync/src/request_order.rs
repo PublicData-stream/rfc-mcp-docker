@@ -12,9 +12,11 @@ pub(crate) enum Lane {
     Xml,
     Catalog,
     Feed,
+    Draft,
 }
 
-const LANES: usize = 4;
+const RFC_LANES: usize = 4;
+const LANES: usize = RFC_LANES + 1;
 
 #[derive(Default)]
 struct State {
@@ -51,9 +53,10 @@ impl Order {
             {
                 let mut state = self.state.lock().unwrap();
                 if !state.busy {
-                    let next = (0..LANES)
-                        .map(|offset| (state.next_lane + offset) % LANES)
-                        .find(|&candidate| !state.queues[candidate].is_empty());
+                    let next = (0..RFC_LANES)
+                        .map(|offset| (state.next_lane + offset) % RFC_LANES)
+                        .find(|&candidate| !state.queues[candidate].is_empty())
+                        .or_else(|| (!state.queues[RFC_LANES].is_empty()).then_some(RFC_LANES));
                     if next == Some(lane) && state.queues[lane].front() == Some(&ticket) {
                         state.queues[lane].pop_front();
                         state.busy = true;
@@ -79,7 +82,9 @@ impl Drop for Turn {
         let mut state = self.order.state.lock().unwrap();
         if self.admitted {
             state.busy = false;
-            state.next_lane = (self.lane + 1) % LANES;
+            if self.lane < RFC_LANES {
+                state.next_lane = (self.lane + 1) % RFC_LANES;
+            }
         } else {
             state.queues[self.lane].retain(|&ticket| ticket != self.ticket);
         }

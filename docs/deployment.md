@@ -125,12 +125,12 @@ Use the [operating checks](#operate-and-recover) to match the active PostgreSQL 
 
 ### Upgrade existing volumes
 
-Use matching schema 15 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
+Use matching schema 16 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
 private spool and audit filesystems, and the independent backup storage.
 Preserve the leases and cooldown recorded in the old spool. Remove legacy
 bulk and HTTPS shadow overrides from the target command.
 
-- For schema 15, close external ingress and stop one-shot Sync writers. Run the host deploy command. It stops Feed, drains Sync and Serve, stops PostgreSQL for the migration, and verifies a paired backup before applying the new schema. It checks Serve before restarting Sync and Feed.
+- For schema 15 or 16, close external ingress and stop one-shot Sync writers. Run the host deploy command. It stops Feed, drains Sync and Serve, stops PostgreSQL for the migration, and verifies a paired backup before applying the new schema. It checks Serve before restarting Sync and Feed.
 - The historical online byte-index procedure belongs to the schema 14 release and its matching images.
 - For a stopped deployment, use `compose up -d --wait` with the same project and backing volumes. To apply maintenance and check storage while keeping applications stopped, use the second command below.
 
@@ -170,13 +170,13 @@ incremental allowance. Rerun deploy to remeasure it.
 
 Pass `--disable-byte-index` to deploy to switch exact search to bounded
 fallback and pause further indexing. Deploy without that flag to check
-seals, repair inconsistencies, and resume. A failed schema-15 migration
+seals, repair inconsistencies, and resume. A failed schema 15 or 16 migration
 leaves the source schema available for verification before retry. After
-commit, recovery can retry with matching schema-15 images. Downgrade to
-schema 14 uses the pre-upgrade database and mirror pair in fresh volumes
-with matching schema-14 images.
+commit, recover with images matching the installed schema. For a
+downgrade, restore the verified pre-upgrade database and mirror pair in
+fresh volumes and use images matching that pair.
 
-The runner supports complete application schema histories 9 through 15. It
+The runner supports complete application schema histories 9 through 16. It
 also imports a dedicated RFC PostgreSQL 18 cluster from `18/docker` or
 `RFC_POSTGRES18_DATA_DIR`, a relative path beneath the PostgreSQL backing
 volume. Use a cleanly stopped source and keep its directory for recovery.
@@ -229,7 +229,7 @@ schema 11 and release `2.6.0` expects schema 12.
      -c 'SELECT generation_id, publication_sequence FROM rfc.active_generation'
    ~~~
 
-2. For a complete schema 9–14 history and a schema 15 target, use the
+2. For a complete schema 9–15 history and a schema 16 target, use the
    [upgrade procedure](#upgrade-existing-volumes). For a recovery that
    stays on `2.6.0`, use its pinned checkout and matching image set. Verify
    the independent backup and apply its manual peer-socket migration below

@@ -186,7 +186,7 @@ async fn diagnose(requested: Option<i64>, id: Option<i32>, unresolved: bool) -> 
     )
 }
 
-async fn fence(db: &impl GenericClient) -> Result<()> {
+pub(crate) async fn fence(db: &impl GenericClient) -> Result<()> {
     if !db
         .query_one(
             "SELECT pg_catalog.pg_try_advisory_xact_lock($1)",

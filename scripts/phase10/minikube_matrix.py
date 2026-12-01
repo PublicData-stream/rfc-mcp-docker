@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import select
 import shutil
@@ -80,6 +81,14 @@ class Matrix(Probe):
         shutil.copyfile(directory / "certs/ca.crt", directory / "ca.crt")
         shutil.rmtree(directory / "certs")
         shutil.copytree(phase7.ROOT / "migrations", directory / "migrations")
+        shutil.copytree(seed.source, directory / "source")
+        shutil.copyfile(seed.directory / "certs/ca.crt", directory / "fixture-ca.crt")
+        shutil.copyfile(phase7.ROOT / "scripts/phase2/endpoint.py", directory / "fixture-endpoint.py")
+        shutil.copy2(self.driver, directory / "draft-driver")
+        (directory / "draft-spool").mkdir(mode=0o700)
+        phase11 = runpy.run_path(str(phase7.ROOT / "scripts/phase11/integration.py"))
+        phase11["prepare_drafts"](directory / "source")
+        self.revisions = phase11["REVISIONS"]
         (directory / "mirror").mkdir()
         for name in ("blobs", "generation-locks"):
             shutil.copytree(seed.directory / "mirror" / name, directory / "mirror" / name)
@@ -107,7 +116,7 @@ class Matrix(Probe):
             mount -t tmpfs -o mode=0700,size=256m tmpfs backups
             chown -R 70:70 pgdata clean-pgdata pgsocket backups restore-pgdata downgrade-pgdata db postgres
             chmod 0400 db/postgres.key
-            chown -R 10002:10002 mirror rfc_sync
+            chown -R 10002:10002 mirror rfc_sync draft-spool
             if test -d legacy-mirror; then chown -R 10002:10002 legacy-mirror; fi
             chown 10001:10001 cursor-key notify-key rfc_serve
         """, "sh", self.node_work)
@@ -143,7 +152,7 @@ class Matrix(Probe):
     def maintenance(self, name, *args, expect_failure=False):
         self.pod(name, f"{self.prefix}-maintenance", 70,
                  ["python3", "-B", "/usr/local/libexec/rfc-maintain.py", *args],
-                 env={"RFC_STORAGE_SCHEMA_TARGET": "15"}, mounts=(
+                 env={"RFC_STORAGE_SCHEMA_TARGET": "16"}, mounts=(
                     self.host("db", "/var/lib/postgresql", "pgdata", False),
                     self.host("backups", "/backups", "backups", False),
                     self.host("mirror", "/mirror", "mirror"),
@@ -176,12 +185,15 @@ class Matrix(Probe):
         self.kubectl("wait", "--for=condition=Ready", "pod/serve", "--timeout=85s", timeout=95)
 
     def open_driver(self):
-        self.pod("draft-fixture", f"{self.prefix}-draft-fixture", 10002, ["/bin/sleep", "1800"],
+        self.pod("draft-fixture", f"{self.prefix}-sync", 10002, ["/bin/sleep", "1800"],
                  env={"RFC_DB_HOST": "postgres", "RFC_DB_CA_FILE": "/ca.crt",
                       "RFC_DB_PASSWORD_FILE": "/role-password"}, mounts=(
                     self.host("ca", "/ca.crt", "ca.crt"),
                     self.host("writer", "/role-password", "rfc_sync"),
                     self.host("mirror", "/mirror", self.mirror, False),
+                    self.host("fixture-driver", "/rfc-phase10-fixture", "draft-driver"),
+                    self.host("fixture-ca", "/phase2/ca.crt", "fixture-ca.crt"),
+                    self.host("draft-spool", "/rfc-https-spool", "draft-spool", False),
                  ))
         self.kubectl("wait", "--for=condition=Ready", "pod/draft-fixture", "--timeout=50s", timeout=60)
 
@@ -219,7 +231,7 @@ print(response.read().decode())
         self.execute([*self.docker, "tag", POSTGRES, self.pg_image])
         try:
             self.load([self.pg_image, *(f"{self.prefix}-{suffix}" for suffix in
-                                        ("serve", "fixtures", "maintenance", "draft-fixture")),
+                                        ("serve", "sync", "fixtures", "maintenance")),
                        *([self.legacy_image] if self.legacy_image else [])])
         finally:
             self.execute([*self.docker, "image", "rm", self.pg_image])
@@ -228,9 +240,9 @@ print(response.read().decode())
         self.postgres("clean-pgdata")
         self.bootstrap()
         self.database("-f", "/migrations/migrate.sql")
-        assert self.database("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+        assert self.database("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
         assert self.database("-c", DRAFT) == "|0"
-        print("Minikube fresh schema-15 install passed", flush=True)
+        print("Minikube fresh Draft storage install passed", flush=True)
         self.stop("postgres")
 
         self.postgres("pgdata")
@@ -245,12 +257,16 @@ print(response.read().decode())
         assert self.database("-c", INVENTORY["pointer"]) == incumbent
         self.database("-c", "DROP TABLE rfc.draft_series")
 
-        self.pod("fixtures", f"{self.prefix}-fixtures", 10004, ["/bin/sleep", "1800"])
+        self.pod("fixtures", f"{self.prefix}-fixtures", 10004, ["python3", "-B", "/fixture-endpoint.py"],
+                 mounts=(self.host("source", "/fixture-source", "source"),
+                         self.host("endpoint", "/fixture-endpoint.py", "fixture-endpoint.py")),
+                 readiness=8443)
+        self.service("fixtures", [8443, 8873])
         self.kubectl("wait", "--for=condition=Ready", "pod/fixtures", "--timeout=50s")
         self.applications()
         tools, document, cursor = self.parity_snapshot()
         self.stop("serve", "postgres")
-        assert "application schema 14 to 15" in self.maintenance("upgrade")
+        assert "application schema 14 to 16" in self.maintenance("upgrade")
         self.postgres("pgdata")
         self.applications()
         assert self.parity_snapshot()[:2] == (tools, document)
@@ -262,9 +278,15 @@ print(response.read().decode())
         backend = KubeBackend(self)
         last = lifecycle(backend)
         pending = backend.fixture("stage", 15, "metadata")
+        backend.fixture("acquire-drafts", *self.revisions)
+        acquisition = json.loads(backend.fixture("acquisition", "status", "--json"))["window"]
+        assert acquisition["result"]["inventory"] == "stable", acquisition
+        assert acquisition["artifacts"][f"{self.revisions[0]}.txt"]["outcome"] == "verified", acquisition
+        assert acquisition["artifacts"][f"{self.revisions[3]}.txt"]["outcome"] == "byte_disagreement", acquisition
+        assert self.parity_snapshot()[:2] == (tools, document)
         self.stop("draft-fixture", "serve", "postgres")
         report = self.maintenance("backup", "--backup-only")
-        backup = re.search(r"Verified backup: (pg19-schema15-[0-9TZ]+-[0-9a-f]+)", report)
+        backup = re.search(r"Verified backup: (pg19-schema(?:15|16)-[0-9TZ]+-[0-9a-f]+)", report)
         assert backup, report
         self.mirror = "restored-mirror"
         self.node_command("sh", "-ec", """
@@ -280,6 +302,8 @@ print(response.read().decode())
                      f"/backups/{backup[1]}/corpus.dump")
         self.database("-c", "SELECT setval('rfc.generations_id_seq',1,false)")
         self.database("-f", "/migrations/restore-drafts.sql")
+        assert self.database("-c", "SELECT rights_epoch FROM rfc.policy_state") == "2"
+        assert self.database("-c", "SELECT count(*) FROM rfc.draft_restrictions") == "1"
         self.applications()
         assert self.database("-c", DRAFT) == f"{last}|15"
         assert self.parity_snapshot()[:2] == (tools, document)
@@ -307,13 +331,14 @@ print(response.read().decode())
                           "sh", self.node_work)
 
 
-def minikube(args, work, seed, _driver, archive):
+def minikube(args, work, seed, driver, archive):
     for name in ("MINIKUBE_HOME", "KUBECONFIG"):
         value = os.environ.get(name)
         if not value or Path("/tmp") not in Path(value).resolve().parents:
             raise ValueError(f"set {name} to a disposable path under /tmp")
     probe = Matrix(args.minikube_profile, args.context, args.image_prefix, work, "/tmp", "/tmp")
     probe.legacy_image = args.schema14_serve_image
+    probe.driver = driver
     try:
         probe.run_matrix(seed, archive)
     except BaseException:

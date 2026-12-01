@@ -19,6 +19,7 @@ mod daemon;
 mod diagnostics;
 mod discovery;
 pub mod draft;
+pub mod draft_acquisition;
 mod egress;
 mod feed_broker;
 #[cfg(feature = "phase1-fixtures")]

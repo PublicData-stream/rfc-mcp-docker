@@ -60,6 +60,17 @@ The shared collector follows references from both corpora before removing
 canonical bytes. Sync owns all Draft database access in this phase.
 [Architecture and lock order](decisions/0013-internet-draft-corpus.md)
 
+### Draft acquisition in schema 16
+
+Sync keeps bounded acquisition windows, durable progress, and reviewed
+digest corrections in private tables. The journal seal identifies the
+observed inventory, Datatracker evidence, and per-format results without
+requiring a canonical Draft body. Draft restrictions are keyed by exact
+revision and share the RFC restriction epoch. Both ledgers and the
+acquisition journal are included in paired backup verification.
+[Acquisition and evidence](ingestion.md#private-internet-draft-acquisition) ·
+[Restriction replay](source-policy.md#draft-restrictions-and-ledger-replay)
+
 ## Manifest format 1
 
 Encode the following ordered tuple as compact UTF-8 JSON. Use arrays, JSON strings, decimal integers, and `null` for absent values. The serializer emits no extra whitespace or trailing newline. Strings sort lexicographically by UTF-8 bytes, integer keys numerically, and nullable RFC keys with null first. Preserve Unicode sequences.

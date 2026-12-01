@@ -99,6 +99,9 @@ async fn daemon() -> Result<()> {
     let config = SyncConfig::load()?;
     let lease = Lease::acquire()?;
     Spool::sweep().await?;
+    if crate::draft_acquisition::sweep().is_err() {
+        diagnostics::event(Level::Warn, "draft_staging_cleanup_failed", || json!({}));
+    }
     config.preflight()?;
     let upstream = discovery::upstream(&config)?.with_lease(&lease)?;
     let settings = &config.ingestion;
@@ -527,8 +530,11 @@ async fn worker(
     let mut writer = Writer::connect().await?;
     let mut daily = Instant::now() + jitter(schedule.daily);
     let mut hourly = Instant::now() + jitter(schedule.hourly);
+    let mut draft = None;
+    let mut draft_due = Instant::now();
     while shutdown.check().is_ok() {
         if let Some(scope) = manual.claim() {
+            stop_draft(&mut draft).await;
             let run = live.start(scope, None);
             let result = discovery::execute(&run, &config, upstream, shutdown).await;
             live.finish();
@@ -547,6 +553,7 @@ async fn worker(
         }
         match next {
             Ok(NextJob::Ready(job)) => {
+                stop_draft(&mut draft).await;
                 let result = process_job(&config, upstream, job, shutdown, manual, live).await;
                 if let Some((status, diagnostic)) = result
                     && shutdown.check().is_ok()
@@ -565,6 +572,7 @@ async fn worker(
                 }
             }
             Ok(NextJob::Idle) if Instant::now() >= hourly => {
+                stop_draft(&mut draft).await;
                 hourly = Instant::now() + jitter(schedule.hourly);
                 let changed =
                     catalog_changed(upstream, config.ingestion.max_accepted_bytes, shutdown).await;
@@ -584,17 +592,60 @@ async fn worker(
                     }),
                 }
             }
-            _ => tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => break,
-                _ = sleep(LOOP_TICK) => {}
-            },
+            other => {
+                if matches!(other, Ok(NextJob::Idle | NextJob::Waiting(_)))
+                    && config.ingestion.draft.enabled
+                    && Instant::now() >= draft_due
+                    && draft.as_ref().is_none_or(
+                        |(_, job): &(Shutdown, tokio::task::JoinHandle<()>)| job.is_finished(),
+                    )
+                {
+                    stop_draft(&mut draft).await;
+                    let draft_config = config.ingestion.draft.clone();
+                    let upstream = upstream.clone();
+                    let stop = Shutdown::new();
+                    let child = stop.clone();
+                    draft = Some((
+                        stop,
+                        tokio::spawn(async move {
+                            if crate::draft_acquisition::run(&draft_config, &upstream, &child)
+                                .await
+                                .is_err()
+                                && child.check().is_ok()
+                            {
+                                diagnostics::event(
+                                    Level::Warn,
+                                    "draft_acquisition_deferred",
+                                    || json!({}),
+                                );
+                            }
+                        }),
+                    ));
+                    draft_due = Instant::now() + Duration::from_secs(30);
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = sleep(LOOP_TICK) => {}
+                }
+            }
         }
         if writer.client.is_closed() {
+            stop_draft(&mut draft).await;
             return Err("synchronization worker lost its database connection".into());
         }
     }
+    stop_draft(&mut draft).await;
     Ok(())
+}
+
+async fn stop_draft(task: &mut Option<(Shutdown, tokio::task::JoinHandle<()>)>) {
+    if let Some((stop, job)) = task.take() {
+        stop.stop();
+        if job.await.is_err() {
+            diagnostics::event(Level::Warn, "draft_acquisition_worker_failed", || json!({}));
+        }
+    }
 }
 
 async fn process_job(

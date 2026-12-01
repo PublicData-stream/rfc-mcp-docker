@@ -263,3 +263,43 @@ active generation and then retained generations. It uses the local
 mirror and rechecks search authorization at seal time. Generation
 publication can proceed while this work is pending.
 [Byte-trigram storage](storage.md#byte-trigram-index)
+
+## Private Internet-Draft acquisition
+
+Schema 16 adds an opt-in Draft sample in the existing Sync daemon. Set
+`[ingestion.draft].enabled = true` and populate `sample_revisions` with
+one to eight distinct exact revision IDs, then restart Sync. The daemon
+starts at most one window per 24 hours and uses spare RFC scheduling
+capacity. Changes to the sample take effect at the next window. Read
+`rfc-mcp-docker-sync draft status --json` to inspect private progress,
+coverage, the comparison outcomes, and the selection seal.
+
+The authoritative availability inventory is the IETF public archive rsync
+module. The closing inventory rechecks selected file names, sizes and
+modification times. Each accepted TXT or XML observation requires verified
+HTTPS and exact rsync byte agreement. These transports share one source
+authority. TXT is the coordinate representation. XML validation and
+availability are independent. The archive and Datatracker provide
+separately scoped evidence. Stable Datatracker pages record a bounded
+sample observation, with explicit incomplete coverage when a query or
+recheck fails or a revision date is unknown.
+
+Each window allows 48 HTTPS starts, two metadata-only rsync listings, 8 MiB
+per artifact, and 32 MiB of artifact data per transport. A listing is
+bounded to 128 MiB and 180 seconds. Sync reserves attempts and bytes before
+transfer and accounts for interrupted attempts conservatively. A window
+interrupted during a listing may close with incomplete inventory coverage.
+`Retry-After` persists across restart. Live captures are transient and
+cleaned from the private spool. The durable journal contains evidence and
+coverage for the previous 30 days. The live sample does not install
+originals in canonical storage.
+
+When two channels agree on corrected bytes, use
+`draft approve-correction REVISION FORMAT OLD-DIGEST NEW-DIGEST REVIEW-REF`
+in Sync. The next window must corroborate the exact approved digest pair.
+Use `draft confirm-removal REVISION OFFICIAL-REF EXPECTED-EPOCH` after
+verifying exceptional removal against official evidence. The current
+release applies synthetic tombstones automatically in fixtures. Live
+marker recognition requires a corroborated official marker template.
+Suspected markers and source disagreement remain held for review.
+[Paired backup and rights replay](publication.md#backup-and-restore)

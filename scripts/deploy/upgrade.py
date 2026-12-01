@@ -929,9 +929,9 @@ def automatic(args):
     with deployment_lock(stack) as journal:
         if args.disable_byte_index:
             if not stack.postgres or live_database(stack) not in (
-                (19, list(range(1, 15))), (19, list(range(1, 16)))
+                (19, list(range(1, 15))), (19, list(range(1, 16))), (19, list(range(1, 17)))
             ):
-                raise ValueError("disabling the byte index requires live schema 14 or 15 PostgreSQL")
+                raise ValueError("disabling the byte index requires live schema 14, 15, or 16 PostgreSQL")
             capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
             print("Byte index reads and backfill disabled", flush=True)
             return

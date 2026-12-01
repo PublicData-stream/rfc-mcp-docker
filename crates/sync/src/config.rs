@@ -40,6 +40,7 @@ pub(crate) struct Ingestion {
     pub pipeline: Pipeline,
     pub revalidation: Revalidation,
     pub database: Database,
+    pub draft: Draft,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -87,6 +88,13 @@ pub(crate) struct Database {
     pub batch_size: u64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Draft {
+    pub enabled: bool,
+    pub sample_revisions: Vec<String>,
+}
+
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
@@ -106,6 +114,7 @@ impl Default for Ingestion {
             pipeline: Pipeline::default(),
             revalidation: Revalidation::default(),
             database: Database::default(),
+            draft: Draft::default(),
         }
     }
 }
@@ -273,6 +282,23 @@ impl SyncConfig {
 
     fn validate(&self) -> Result<()> {
         let i = &self.ingestion;
+        let sample = &i.draft.sample_revisions;
+        if (i.draft.enabled && sample.is_empty())
+            || sample.len() > 8
+            || sample
+                .iter()
+                .any(|id| rfc_core::DraftRevisionId::new(id).is_none())
+            || sample
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != sample.len()
+        {
+            return Err(
+                "Draft sampling requires one to eight distinct exact revision IDs when enabled"
+                    .into(),
+            );
+        }
         let p = &i.pipeline;
         let r = &i.revalidation;
         for (key, value, min, max) in [

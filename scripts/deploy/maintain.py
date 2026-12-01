@@ -51,6 +51,16 @@ DRAFT_INVENTORY = {
                                             (SELECT max(id) FROM rfc.draft_generations),0)
         FROM rfc.generations_id_seq""",
 }
+ACQUISITION_INVENTORY = {
+    "rights_epoch": "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
+    "rfc_restrictions": "SELECT to_jsonb(r) FROM rfc.policy_restrictions r ORDER BY epoch",
+    "draft_restrictions": "SELECT to_jsonb(r) FROM rfc.draft_restrictions r ORDER BY epoch",
+    "draft_acquisition": "SELECT started_us,state FROM rfc.draft_acquisition_windows ORDER BY started_us",
+    "draft_baselines": """SELECT name,revision,format,encode(digest,'hex')
+                          FROM rfc.draft_acquisition_baselines ORDER BY name,revision,format""",
+    "draft_correction_approvals": """SELECT to_jsonb(a) FROM rfc.draft_correction_approvals a
+                                     ORDER BY name,revision,format,old_digest,new_digest""",
+}
 HISTORY = "SELECT version FROM rfc.schema_migrations ORDER BY version"
 PG_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C", "PGCONNECT_TIMEOUT": "5",
           "PGOPTIONS": "-c timezone=UTC -c statement_timeout=0 -c lock_timeout=5000"}
@@ -241,6 +251,10 @@ def inventory(socket, history=None):
     if history is None:
         history = get_history(socket)
     queries = INVENTORY | (DRAFT_INVENTORY if 15 in history else {})
+    if 16 in history:
+        queries |= ACQUISITION_INVENTORY
+    elif 13 in history:
+        queries |= {name: ACQUISITION_INVENTORY[name] for name in ("rights_epoch", "rfc_restrictions")}
     files = {name: sql(socket, query) for name, query in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
@@ -417,7 +431,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 2 if 15 in history else 1,
+            "inventory_version": 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

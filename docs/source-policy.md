@@ -92,3 +92,19 @@ replayed in epoch order and the final epoch and effective rights have
 been checked. Back up `rfc.policy_state` and `rfc.policy_restrictions`
 with the paired database and mirror inventory. [Publication and recovery](publication.md) ·
 [Deployment](deployment.md)
+
+### Draft restrictions and ledger replay
+
+A confirmed exceptional archive removal adds an exact Draft revision to
+the private ledger under the same rights fence as RFC restrictions.
+Export both ledgers with `rfc-mcp-docker-sync draft export-ledger` to
+protected operator storage after recording a restriction. Record the final
+epoch and the export digest independently. After a paired schema 16
+restore, keep ingress closed and Draft acquisition disabled while checking
+the export against that recorded digest. Pipe the verified export to
+`rfc-mcp-docker-sync draft replay-ledger FINAL-EPOCH` with the matching Sync
+image and database. The command verifies the restored prefix and applies
+only the missing suffix in epoch order in one transaction. Compare a new
+export with the supplied ledger before resuming service. Handle retained
+Draft originals under the documented removal disposition. Phase 12 adds
+the Draft public-read enforcement path.

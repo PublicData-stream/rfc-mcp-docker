@@ -42,6 +42,7 @@ CASE_FIXTURES = {
     "https-faults": ("publication-fixture", "control-fixture"),
     "auto-upgrade": ("publication-fixture",),
     "phase10": ("publication-fixture", "draft-fixture"),
+    "phase11": ("draft-fixture",),
 }
 ARCH_NAMES = {"x86_64": "amd64", "aarch64": "arm64", "amd64": "amd64", "arm64": "arm64"}
 

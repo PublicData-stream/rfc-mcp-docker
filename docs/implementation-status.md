@@ -2588,3 +2588,29 @@ same native amd64 bundle. The paired schema-14 downgrade also passed on both
 engines with the same Serve image built from `da159c4`. Both restore paths
 preserved RFC MCP parity. All four runs exited successfully and removed their
 scratch directories. The corrected probes were verified locally on amd64.
+
+## Internet-Draft Phase 11
+
+Schema 16 adds private, resumable Draft sample acquisition to Sync. The
+daemon uses a named daily window with a durable request budget, exact
+HTTPS and rsync byte comparison, a closing inventory recheck, and separate
+Datatracker coverage. Live sample bodies are transient. Phase 11 records
+Draft archive removals under the existing shared rights epoch and adds
+export and replay of both restriction ledgers.
+[Private acquisition](ingestion.md#private-internet-draft-acquisition) ·
+[Ledger replay](source-policy.md#draft-restrictions-and-ledger-replay)
+
+The acquisition scope is the explicitly configured sample. The first
+window establishes source evidence and later windows refresh it. This
+phase does not qualify archive-wide transfer or durable retention of
+official originals. Live automatic removal requires an official marker
+template with corroborated evidence. Until then, Sync holds suspected
+markers for review and the private operator command records verified
+removals. The synthetic replay exercises automatic recording.
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and MCP wire checks, all-feature Clippy and tests | Passed, including the new acquisition and Datatracker unit checks. Markdown links and `actionlint` passed. |
+| PostgreSQL 19 fresh migration and role check | Applied schema 16 in an isolated container. Sync recorded an exact-revision restriction under the rights fence and a duplicate returned the same epoch. |
+| Live Datatracker capability checks | Seven paced GETs confirmed bulk document and event filtering, numeric ID order, bounded state listing, and filtered relationship queries. Ordering the state resource by slug returned HTTP 400. The implementation uses its bounded one-page form. |
+| Codex Security diff and defensive review | The workbench opened the diff but rejected the first artifact write because its state parent was group-writable. Read-only review found and addressed closing-inventory checkpoint loss, incorrect fixture egress, an exact-key SQL constraint mismatch, and the need to recheck a restriction between transfers. |

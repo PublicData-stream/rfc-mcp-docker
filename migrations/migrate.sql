@@ -132,6 +132,12 @@ SET LOCAL ROLE rfc_owner;
 \ir 0015-internet-drafts.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (15);
 \endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 16) AND NOT :skip_drafts AS apply_v16
+\gset
+\if :apply_v16
+\ir 0016-draft-acquisition.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (16);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

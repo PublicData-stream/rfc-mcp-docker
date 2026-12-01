@@ -53,7 +53,7 @@ def fresh(stack):
     try:
         stack.run(*admin)
         stack.run("up", "-d", "--wait", SERVE, timeout=180)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
         assert stack.sql("-c", INVENTORY["pointer"]) == "|0"
         stack.run("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "db-maintenance", "-ec",
                   'for receipt in /backups/pg*/receipt.json; do if [ -f "$receipt" ]; then exit 1; fi; done')
@@ -136,7 +136,7 @@ else:
     else:
         stack.run("up", "-d", "--wait", SERVE, timeout=240)
     assert f"application schema {version} to 15" in maintenance_logs(stack)
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
     assert stack.sql("-c", "SELECT parser_version FROM rfc.generations") == "fixture"
     assert tables(stack) == expected
     backups = completed_backup(stack)
@@ -212,7 +212,7 @@ pg_restore --exit-on-error --single-transaction -d rfc /tmp/source.dump
         assert control() == source
     source = control()
     assert stack.sql("-c", "SHOW server_version").startswith("19.")
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 16)))
+    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
     assert stack.sql("-c", INVENTORY["readable"]).splitlines() == ["1", "2"]
     assert stack.sql("-c", INVENTORY["pointer"]) == "2|2"
     assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "1"

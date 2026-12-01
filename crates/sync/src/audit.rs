@@ -1,7 +1,7 @@
 //! Required TXT revalidation under the acquisition coordinator.
 
 mod journal;
-mod transfer;
+pub(crate) mod transfer;
 
 use crate::{
     acquisition::{Accepted, LocalFailure, Original},

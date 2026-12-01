@@ -36,3 +36,8 @@ retry_backoff_seconds = [5, 30]
 
 [ingestion.database]
 batch_size = 32
+
+# Optional private observation of exact public Internet-Draft revisions.
+[ingestion.draft]
+enabled = false
+sample_revisions = []

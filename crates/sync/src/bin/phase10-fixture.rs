@@ -27,6 +27,20 @@ fn generation(value: &str) -> Result<GenerationId> {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, revisions @ ..] if command == "acquire-drafts" => {
+            rfc_mcp_docker_sync::draft_acquisition::fixture(revisions, false).await?;
+        }
+        [command] if command == "qualify-official-drafts" => {
+            let revisions = [
+                "draft-ietf-quic-transport-34",
+                "draft-ietf-6lo-schc-15dot4-15",
+            ]
+            .map(str::to_owned);
+            rfc_mcp_docker_sync::draft_acquisition::fixture(&revisions, true).await?;
+        }
+        [command, args @ ..] if command == "acquisition" => {
+            rfc_mcp_docker_sync::draft_acquisition::command(args).await?;
+        }
         [command, expected, variant, extra @ ..] if command == "stage" => {
             println!("{}", stage(expected.parse()?, variant, extra).await?.get());
         }

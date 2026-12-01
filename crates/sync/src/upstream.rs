@@ -487,6 +487,43 @@ impl Upstream {
             .map(|(current, requested)| current.max(requested));
     }
 
+    /// A Draft request may start only while the RFC gate has spare capacity.
+    pub(crate) async fn draft_response(
+        &self,
+        client: &Client,
+        request: reqwest::Request,
+        stop: &Shutdown,
+    ) -> Result<(reqwest::Response, tokio::sync::OwnedSemaphorePermit)> {
+        loop {
+            let queued = cancellable(Some(stop), self.order.wait(Lane::Draft)).await?;
+            let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+                drop(queued);
+                cancellable(Some(stop), time::sleep(Duration::from_millis(50))).await?;
+                continue;
+            };
+            let mut next = self.next_request.lock().await;
+            let deadline = next.ok_or("HTTPS cooldown exceeds clock range")?;
+            if deadline > time::Instant::now() {
+                drop(next);
+                drop(permit);
+                drop(queued);
+                cancellable(Some(stop), time::sleep_until(deadline)).await?;
+                continue;
+            }
+            let response = client.execute(request);
+            tokio::pin!(response);
+            let initial = poll_fn(|context| Poll::Ready(response.as_mut().poll(context))).await;
+            *next = Some(time::Instant::now() + self.start_interval());
+            drop(next);
+            drop(queued);
+            let response = match initial {
+                Poll::Ready(result) => result?,
+                Poll::Pending => cancellable(Some(stop), response).await??,
+            };
+            return Ok((response, permit));
+        }
+    }
+
     async fn fetch_once(
         &self,
         source: Source,
@@ -820,7 +857,7 @@ fn validator(headers: &header::HeaderMap, name: header::HeaderName) -> Result<Op
     Ok(Some(value.to_owned()))
 }
 
-fn retry_after(headers: &header::HeaderMap, now: SystemTime) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &header::HeaderMap, now: SystemTime) -> Option<Duration> {
     let all = headers.get_all(header::RETRY_AFTER);
     let mut values = all.iter();
     let value = values.next()?.to_str().ok()?.trim();
