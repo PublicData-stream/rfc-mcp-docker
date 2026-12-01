@@ -41,6 +41,13 @@ RUN --network=none \
     cargo build --release --bin rfc-phase4-fixture --features phase4-fixtures --frozen \
     && cp /tmp/rust/target/release/rfc-phase4-fixture /out/
 
+FROM build AS phase10-build
+RUN --network=none \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/tmp/rust/target,sharing=locked \
+    cargo build --release --bin rfc-phase10-fixture --features phase10-fixtures --frozen \
+    && cp /tmp/rust/target/release/rfc-phase10-fixture /out/
+
 FROM docker.io/library/rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS ripgrep
 WORKDIR /ripgrep
 ARG TARGETARCH
@@ -118,6 +125,9 @@ COPY --from=phase3-build /out/rfc-phase3-fixture /rfc-phase3-fixture
 
 FROM runtime AS phase4-fixture
 COPY --from=phase4-build /out/rfc-phase4-fixture /rfc-phase4-fixture
+
+FROM runtime AS phase10-fixture
+COPY --from=phase10-build /out/rfc-phase10-fixture /rfc-phase10-fixture
 
 # Phase 6 exercises daemon entrypoints with synthetic upstreams and crash hooks.
 FROM build AS phase6-build

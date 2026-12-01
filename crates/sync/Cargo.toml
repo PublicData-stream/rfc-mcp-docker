@@ -28,6 +28,7 @@ roxmltree = "0.21"
 phase1-fixtures = []
 phase3-fixtures = ["rfc-storage/phase3-fixtures"]
 phase6-fixtures = ["phase3-fixtures"]
+phase10-fixtures = ["phase3-fixtures"]
 
 [[bin]]
 name = "rfc-phase1-fixture"
@@ -38,3 +39,8 @@ required-features = ["phase1-fixtures"]
 name = "rfc-phase3-fixture"
 path = "src/bin/phase3-fixture.rs"
 required-features = ["phase3-fixtures"]
+
+[[bin]]
+name = "rfc-phase10-fixture"
+path = "src/bin/phase10-fixture.rs"
+required-features = ["phase10-fixtures"]

@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod byte_index;
+pub mod draft;
 pub mod manifest;
 pub mod policy;
 pub mod postgres;

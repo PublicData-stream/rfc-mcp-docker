@@ -18,6 +18,7 @@ mod config;
 mod daemon;
 mod diagnostics;
 mod discovery;
+pub mod draft;
 mod egress;
 mod feed_broker;
 #[cfg(feature = "phase1-fixtures")]
@@ -45,7 +46,7 @@ pub use discovery::reconcile_audited_fixture;
 pub use discovery::{Scope, reconcile};
 pub use monitor::{Command as MonitorCommand, inspect};
 pub use publication::promote;
-pub use recovery::{Maintenance, maintain};
+pub use recovery::{Maintenance, maintain, maintain_drafts};
 pub use xml::validate_feed;
 
 pub struct Writer {

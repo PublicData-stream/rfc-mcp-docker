@@ -22,7 +22,7 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+const SCHEMA_VERSIONS: [i32; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
 const READ_DEADLINE: Duration = Duration::from_secs(15);
@@ -67,7 +67,7 @@ impl RuntimeRole {
         }
     }
 
-    fn privileges(self, byte_index: bool) -> Vec<String> {
+    fn privileges(self, schema: usize) -> Vec<String> {
         let mut grants: Vec<_> = PUBLIC_READS
             .iter()
             .map(|name| format!("{name}:SELECT"))
@@ -182,7 +182,7 @@ impl RuntimeRole {
                 );
             }
         }
-        if byte_index {
+        if schema >= 14 {
             let additional: &[&str] = match self {
                 Self::Serve => &[
                     "byte_index_control:SELECT",
@@ -199,6 +199,44 @@ impl RuntimeRole {
                 ],
             };
             grants.extend(additional.iter().map(|grant| (*grant).to_owned()));
+        }
+        if schema >= 15 && self == Self::Sync {
+            for relation in [
+                "draft_series",
+                "draft_revisions",
+                "draft_observations",
+                "draft_artifact_versions",
+                "draft_source_proofs",
+                "draft_rights_receipts",
+                "draft_corrections",
+                "draft_generation_series",
+                "draft_generation_revisions",
+                "draft_generation_artifacts",
+                "draft_relationships",
+                "draft_coverage",
+                "draft_checkpoints",
+            ] {
+                grants.extend([format!("{relation}:SELECT"), format!("{relation}:INSERT")]);
+            }
+            grants.extend(
+                [
+                    "draft_archive_aliases:SELECT",
+                    "draft_generations:SELECT",
+                    "draft_active_generation:SELECT",
+                    "draft_jobs:SELECT",
+                    "draft_outbox:SELECT",
+                    "draft_manifest_payload(bigint):EXECUTE",
+                    "draft_begin(bigint):EXECUTE",
+                    "draft_seal(bigint,bytea,bytea):EXECUTE",
+                    "draft_promote(bigint,bigint,boolean,bytea,bytea):EXECUTE",
+                    "draft_read_lock(bigint):EXECUTE",
+                    "draft_retire(bigint,integer,integer,boolean):EXECUTE",
+                    "draft_abandon_building():EXECUTE",
+                    "draft_fail(bigint):EXECUTE",
+                    "draft_name_valid(text):EXECUTE",
+                ]
+                .map(str::to_owned),
+            );
         }
         grants
     }
@@ -390,8 +428,8 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    let byte_index = versions == SCHEMA_VERSIONS;
-    if !byte_index && versions != SCHEMA_VERSIONS[..13] {
+    let schema = versions.len();
+    if !(13..=SCHEMA_VERSIONS.len()).contains(&schema) || versions != SCHEMA_VERSIONS[..schema] {
         return Err(format!(
             "unsupported storage schema version for {}: expected {:?}, observed {:?}",
             role.name(),
@@ -413,10 +451,10 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         return Err("Serve requires a PostgreSQL temporary file limit of at most 32 MiB".into());
     }
     let mut differences = client
-        .query(PRIVILEGE_CHECK, &[&role.privileges(byte_index)])
+        .query(PRIVILEGE_CHECK, &[&role.privileges(schema)])
         .await?;
     // The live DDL may have committed between the history and ACL queries.
-    if !byte_index && !differences.is_empty() {
+    if schema == 13 && !differences.is_empty() {
         let migrated: bool = client
             .query_one(
                 "SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version=14)",
@@ -426,7 +464,7 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
             .try_get(0)?;
         if migrated {
             differences = client
-                .query(PRIVILEGE_CHECK, &[&role.privileges(true)])
+                .query(PRIVILEGE_CHECK, &[&role.privileges(14)])
                 .await?;
         }
     }

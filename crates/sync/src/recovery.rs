@@ -1,5 +1,5 @@
 use crate::Writer;
-use rfc_core::{BlobDigest, GenerationId};
+use rfc_core::{BlobDigest, Corpus, GenerationId};
 use rfc_storage::{
     blob::BlobWriter,
     postgres::{Result, mirror_root},
@@ -108,7 +108,7 @@ async fn recover(
     }
 
     if let Maintenance::Discard(target) = operation {
-        if !retire(writer, mirror, target, false, &retention, true).await? {
+        if !retire(writer, mirror, Corpus::Rfc, target, false, &retention, true).await? {
             return Err("generation is not ready for discard or is busy".into());
         }
         report.retired_generations += 1;
@@ -136,6 +136,7 @@ async fn recover(
             if retire(
                 writer,
                 mirror,
+                Corpus::Rfc,
                 generation,
                 row.try_get(1)?,
                 &retention,
@@ -152,6 +153,105 @@ async fn recover(
     tx.batch_execute(DURABLE_TRANSACTION).await?;
     tx.query_one("SELECT rfc.prune_ingestion_checkpoints(NULL, NULL)", &[])
         .await?;
+    tx.commit().await?;
+    collect_blobs(writer, mirror, &mut report).await?;
+    Ok(report)
+}
+
+/// Retire only Draft work. Physical collection always verifies both corpora.
+pub async fn maintain_drafts(operation: Maintenance) -> Result<()> {
+    let mut writer = Writer::connect().await?;
+    let _coordinator = writer.acquire_coordinator().await?;
+    let mirror = BlobWriter::open(&mirror_root())?;
+    let retention = Retention::from_environment()?;
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute(DURABLE_TRANSACTION).await?;
+    let abandoned: i64 = tx
+        .query_one("SELECT rfc.draft_abandon_building()", &[])
+        .await?
+        .try_get(0)?;
+    tx.commit().await?;
+    let mut report = Report {
+        abandoned_candidates: u64::try_from(abandoned)?,
+        cleaned_stages: mirror.recover_staging()?,
+        ..Report::default()
+    };
+    let backup_fence = Writer::connect().await?;
+    let locked: bool = backup_fence
+        .client
+        .query_one("SELECT pg_catalog.pg_try_advisory_lock(-5::bigint)", &[])
+        .await?
+        .try_get(0)?;
+    if !locked {
+        if matches!(operation, Maintenance::Discard(_)) {
+            return Err("a live backup currently protects generation files".into());
+        }
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if let Maintenance::Discard(target) = operation {
+        if !retire(
+            &mut writer,
+            &mirror,
+            Corpus::InternetDraft,
+            target,
+            false,
+            &retention,
+            true,
+        )
+        .await?
+        {
+            return Err("Draft generation is not ready for discard or is busy".into());
+        }
+        report.retired_generations += 1;
+    }
+    let collect = matches!(operation, Maintenance::Collect);
+    let mut after = -1i64;
+    loop {
+        let rows = writer.client.query(
+            "WITH ranked AS (
+                SELECT id, retired_at, row_number() OVER (ORDER BY last_publication_sequence DESC) AS rank
+                FROM rfc.draft_generations WHERE state = 'retained'
+             ), eligible AS (
+                SELECT id, false AS retained FROM rfc.draft_generations WHERE state = 'failed'
+                UNION ALL SELECT id, true FROM ranked WHERE $1 AND rank > $2::integer
+                    AND retired_at <= clock_timestamp() - make_interval(hours => $3::integer)
+             ) SELECT id, retained FROM eligible WHERE id > $4 ORDER BY id LIMIT $5",
+            &[&collect, &retention.count, &retention.hours, &after, &RETIRE_BATCH],
+        ).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            after = row.try_get(0)?;
+            let id = GenerationId::new(after).ok_or("invalid Draft generation ID")?;
+            if retire(
+                &mut writer,
+                &mirror,
+                Corpus::InternetDraft,
+                id,
+                row.try_get(1)?,
+                &retention,
+                false,
+            )
+            .await?
+            {
+                report.retired_generations += 1;
+            }
+        }
+    }
+    collect_blobs(&mut writer, &mirror, &mut report).await?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
+}
+
+async fn collect_blobs(
+    writer: &mut Writer,
+    mirror: &BlobWriter,
+    report: &mut Report,
+) -> Result<()> {
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute(DURABLE_TRANSACTION).await?;
     tx.query_one("SELECT rfc.mark_unreachable_blobs()", &[])
         .await?;
     tx.commit().await?;
@@ -235,12 +335,13 @@ async fn recover(
         .query_one("SELECT count(*) FROM rfc.blob_deletion_queue", &[])
         .await?
         .try_get(0)?;
-    Ok(report)
+    Ok(())
 }
 
 async fn retire(
     writer: &mut Writer,
     mirror: &BlobWriter,
+    corpus: Corpus,
     generation: GenerationId,
     retained: bool,
     retention: &Retention,
@@ -265,9 +366,13 @@ async fn retire(
         None
     };
     rfc_storage::fixture_boundary("retirement_locked");
+    let lifecycle = match corpus {
+        Corpus::Rfc => "SELECT rfc.retire_generation($1, $2, $3, $4)",
+        Corpus::InternetDraft => "SELECT rfc.draft_retire($1, $2, $3, $4)",
+    };
     let result = tx
         .query_one(
-            "SELECT rfc.retire_generation($1, $2, $3, $4)",
+            lifecycle,
             &[&id, &retention.count, &retention.hours, &discard],
         )
         .await?

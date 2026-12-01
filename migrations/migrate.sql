@@ -118,6 +118,20 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 14) AS appl
 \ir 0014-byte-trigrams.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (14);
 \endif
+\set skip_drafts false
+\if :{?online_byte_index}
+-- This entry point remains the historical schema 13 to 14 online path.
+\set skip_drafts true
+\endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 15) AND NOT :skip_drafts AS apply_v15
+\gset
+\if :apply_v15
+RESET ROLE;
+\ir 0015-draft-lock-grant.inc
+SET LOCAL ROLE rfc_owner;
+\ir 0015-internet-drafts.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (15);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

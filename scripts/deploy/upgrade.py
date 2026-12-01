@@ -235,7 +235,7 @@ def upgrade(args):
             state = f"database was already at schema {target}; no migration applied"
         else:
             source = len(history)
-            if source not in (9, 10, 11, 12) or history != versions[:source]:
+            if not 9 <= source < target or history != versions[:source]:
                 raise ValueError(f"unsupported source migration history {history}")
             if args.backup_dir is None:
                 raise ValueError("--backup-dir is required before applying migrations")
@@ -928,8 +928,10 @@ def automatic(args):
         return
     with deployment_lock(stack) as journal:
         if args.disable_byte_index:
-            if not stack.postgres or live_database(stack) != (19, list(range(1, 15))):
-                raise ValueError("disabling the byte index requires live schema 14 PostgreSQL")
+            if not stack.postgres or live_database(stack) not in (
+                (19, list(range(1, 15))), (19, list(range(1, 16)))
+            ):
+                raise ValueError("disabling the byte index requires live schema 14 or 15 PostgreSQL")
             capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
             print("Byte index reads and backfill disabled", flush=True)
             return
@@ -1000,8 +1002,9 @@ def automatic(args):
             run_compose(stack, "stop", "-t", "30", SERVE, timeout=55)
             raise
         run_compose(stack, "up", "-d", "--pull", "never", SYNC, FEED)
-        if target == "14":
+        if int(target) >= 14:
             verify_online_sync(stack)
+            audit_index_seals(stack)
             supervise_index(stack, args)
 
 

@@ -1,0 +1,573 @@
+//! Private candidate construction and sequence-checked Draft publication.
+
+use crate::{Writer, register_blob};
+use rfc_core::{
+    BlobDigest, Coverage, DraftFormat, DraftName, DraftRevisionId, GenerationId, RfcNumber,
+};
+use rfc_storage::{
+    blob::{BlobWriter, DurableBlob},
+    draft::{DraftManifest, manifest},
+    manifest::identity,
+    postgres::{Result, mirror_root},
+};
+use std::collections::BTreeSet;
+use tokio_postgres::GenericClient;
+
+const DURABLE_WRITE: &str =
+    "SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = '120s'";
+const QUARANTINE_HOURS: i32 = 24;
+const MAX_BATCH_REVISIONS: usize = 8;
+const MAX_TRANSPORT_BYTES: usize = 32 * 1024 * 1024;
+
+pub struct Evidence<'a> {
+    pub locator: &'a str,
+    pub observed_us: i64,
+}
+
+#[derive(Clone, Copy)]
+pub enum ArchiveState {
+    Unknown,
+    Available,
+    Absent,
+    Removed,
+}
+
+impl ArchiveState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Available => "available",
+            Self::Absent => "absent",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Lifecycle {
+    pub latest_known: Option<bool>,
+    pub active: Option<bool>,
+    pub superseded: Option<bool>,
+    pub replaced: Option<bool>,
+    pub withdrawn: Option<bool>,
+    pub published_as_rfc: Option<bool>,
+}
+
+pub struct Revision<'a> {
+    pub id: DraftRevisionId,
+    pub series_tracker: Evidence<'a>,
+    pub tracker: Evidence<'a>,
+    pub submission: Option<(i64, Evidence<'a>)>,
+    pub lifecycle: Lifecycle,
+    pub archive: ArchiveState,
+    pub archive_evidence: Option<Evidence<'a>>,
+    pub artifacts: Vec<Artifact<'a>>,
+}
+
+pub struct Artifact<'a> {
+    pub format: DraftFormat,
+    pub https: &'a [u8],
+    pub rsync: &'a [u8],
+    pub observed_us: i64,
+    pub expires_us: i64,
+    pub rights_evidence: Evidence<'a>,
+    pub correction: Option<(BlobDigest, Evidence<'a>)>,
+}
+
+pub enum Endpoint<'a> {
+    Series(&'a DraftName),
+    Revision(&'a DraftRevisionId),
+    Rfc(RfcNumber),
+    Unparsed(&'a str),
+}
+
+pub enum LinkKind {
+    Replaces,
+    Succeeds,
+    PublishedAs,
+    Normative,
+    Informative,
+    Unclassified,
+}
+
+impl LinkKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Replaces => "replaces",
+            Self::Succeeds => "succeeds",
+            Self::PublishedAs => "published-as",
+            Self::Normative => "normative",
+            Self::Informative => "informative",
+            Self::Unclassified => "unclassified",
+        }
+    }
+}
+
+pub struct Link<'a> {
+    pub source: &'a DraftName,
+    pub source_revision: Option<&'a DraftRevisionId>,
+    pub kind: LinkKind,
+    pub target: Endpoint<'a>,
+    pub resolved: bool,
+    pub evidence: Evidence<'a>,
+}
+
+pub struct Candidate<'a> {
+    pub expected_sequence: i64,
+    pub inventory: Evidence<'a>,
+    pub coverage: Coverage,
+    pub revisions: Vec<Revision<'a>>,
+    pub links: Vec<Link<'a>>,
+}
+
+/// Stage a bounded, privately authorized batch. The callers own upstream
+/// observation and rights assessment. Phase 10 calls this only from fixtures.
+pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
+    if !(1..=MAX_BATCH_REVISIONS).contains(&candidate.revisions.len())
+        || candidate
+            .revisions
+            .iter()
+            .any(|revision| revision.artifacts.len() > 2)
+    {
+        return Err("Draft staging batch exceeds revision or format bounds".into());
+    }
+    let artifacts = candidate
+        .revisions
+        .iter()
+        .flat_map(|revision| &revision.artifacts);
+    let (https, rsync) = artifacts.fold((0usize, 0usize), |(https, rsync), artifact| {
+        (
+            https.saturating_add(artifact.https.len()),
+            rsync.saturating_add(artifact.rsync.len()),
+        )
+    });
+    if https.max(rsync) > MAX_TRANSPORT_BYTES {
+        return Err("Draft staging batch exceeds byte limits".into());
+    }
+    let mut writer = Writer::connect().await?;
+    let _coordinator = writer.acquire_coordinator().await?;
+    let mirror = BlobWriter::open(&mirror_root())?;
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute(DURABLE_WRITE).await?;
+    let generation: i64 = tx
+        .query_one(
+            "SELECT rfc.draft_begin($1)",
+            &[&candidate.expected_sequence],
+        )
+        .await?
+        .try_get(0)?;
+    let inventory = record_observation(&tx, "archive", &candidate.inventory, None).await?;
+    tx.execute(
+        "INSERT INTO rfc.draft_coverage (generation_id, facet, coverage, evidence)
+         VALUES ($1,'inventory',$2::text,$3::bytea)",
+        &[
+            &generation,
+            &candidate.coverage.as_str(),
+            &inventory.as_bytes().as_slice(),
+        ],
+    )
+    .await?;
+
+    let mut admitted = BTreeSet::new();
+    let mut incomplete = false;
+    for revision in candidate.revisions {
+        if !admitted.insert(revision.id.clone()) {
+            return Err("Draft candidate contains a duplicate revision".into());
+        }
+        write_revision(&tx, generation, &revision).await?;
+        for artifact in revision.artifacts {
+            if !write_artifact(&tx, &mirror, generation, &revision.id, artifact).await? {
+                incomplete = true;
+            }
+        }
+    }
+    if incomplete {
+        tx.query_one("SELECT rfc.draft_fail($1)", &[&generation])
+            .await?;
+        tx.commit().await?;
+        return Err("Draft candidate has quarantined archive evidence".into());
+    }
+    for link in candidate.links {
+        write_link(&tx, generation, link).await?;
+    }
+    let generation_id = GenerationId::new(generation).ok_or("invalid Draft generation ID")?;
+    mirror.prepare_generation_fence(generation_id)?;
+    let seal = manifest(&tx, generation_id).await?;
+    tx.query_one(
+        "SELECT rfc.draft_seal($1,$2,$3)",
+        &[&generation, &seal.bytes, &seal.digest.as_bytes().as_slice()],
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(generation_id)
+}
+
+async fn record_observation(
+    db: &impl GenericClient,
+    kind: &str,
+    evidence: &Evidence<'_>,
+    blob: Option<DurableBlob>,
+) -> Result<BlobDigest> {
+    let digest = blob.map(DurableBlob::digest);
+    let byte_length = blob.map(DurableBlob::byte_length);
+    let id = identity(
+        "internet-draft-observation-v1",
+        &(
+            kind,
+            evidence.locator,
+            evidence.observed_us,
+            digest.map(|value| value.to_string()),
+            byte_length,
+        ),
+    )?;
+    db.execute(
+        "INSERT INTO rfc.draft_observations (identity,kind,locator,observed_us,digest,byte_length)
+         VALUES ($1::bytea,$2,$3,$4,$5::bytea,$6::bigint) ON CONFLICT DO NOTHING",
+        &[
+            &id.as_bytes().as_slice(),
+            &kind,
+            &evidence.locator,
+            &evidence.observed_us,
+            &digest.as_ref().map(|value| value.as_bytes().as_slice()),
+            &byte_length,
+        ],
+    )
+    .await?;
+    Ok(id)
+}
+
+async fn write_revision(
+    db: &impl GenericClient,
+    generation: i64,
+    revision: &Revision<'_>,
+) -> Result<()> {
+    let name = revision.id.name().as_str();
+    let number = i16::from(revision.id.revision().get());
+    let series_tracker = record_observation(db, "tracker", &revision.series_tracker, None).await?;
+    let tracker = record_observation(db, "tracker", &revision.tracker, None).await?;
+    let (submitted_us, submission) = match &revision.submission {
+        Some((date, evidence)) if *date > 0 => (
+            Some(*date),
+            Some(record_observation(db, "tracker", evidence, None).await?),
+        ),
+        Some(_) => return Err("Draft submission date is invalid".into()),
+        None => (None, None),
+    };
+    let archive = match &revision.archive_evidence {
+        Some(evidence) => Some(record_observation(db, "archive", evidence, None).await?),
+        None => None,
+    };
+    db.execute(
+        "INSERT INTO rfc.draft_series VALUES ($1) ON CONFLICT DO NOTHING",
+        &[&name],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO rfc.draft_revisions VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        &[&name, &number],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO rfc.draft_generation_series VALUES ($1,$2,$3::bytea) ON CONFLICT DO NOTHING",
+        &[&generation, &name, &series_tracker.as_bytes().as_slice()],
+    )
+    .await?;
+    db.query_one(
+        "SELECT 1 FROM rfc.draft_generation_series WHERE generation_id=$1 AND name=$2 AND tracker_observation=$3::bytea",
+        &[&generation, &name, &series_tracker.as_bytes().as_slice()],
+    ).await?;
+    let facts = &revision.lifecycle;
+    db.execute(
+        "INSERT INTO rfc.draft_generation_revisions
+         VALUES ($1,$2,$3,$4,$5::bytea,$6::bytea,$7,$8,$9,$10,$11,$12,$13,$14::bytea)",
+        &[
+            &generation,
+            &name,
+            &number,
+            &submitted_us,
+            &submission.as_ref().map(|value| value.as_bytes().as_slice()),
+            &tracker.as_bytes().as_slice(),
+            &facts.latest_known,
+            &facts.active,
+            &facts.superseded,
+            &facts.replaced,
+            &facts.withdrawn,
+            &facts.published_as_rfc,
+            &revision.archive.as_str(),
+            &archive.as_ref().map(|value| value.as_bytes().as_slice()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn write_artifact(
+    db: &impl GenericClient,
+    mirror: &BlobWriter,
+    generation: i64,
+    revision: &DraftRevisionId,
+    artifact: Artifact<'_>,
+) -> Result<bool> {
+    let name = revision.name().as_str();
+    let number = i16::from(revision.revision().get());
+    let format = artifact.format.extension();
+    let max_bytes = match artifact.format {
+        DraftFormat::Txt => 8 * 1024 * 1024,
+        DraftFormat::Xml => 16 * 1024 * 1024,
+    };
+    if [artifact.https, artifact.rsync]
+        .iter()
+        .any(|bytes| bytes.is_empty() || bytes.len() as u64 > max_bytes)
+    {
+        return Err("Draft source artifact is outside byte limits".into());
+    }
+    let prior = db
+        .query_opt(
+            "SELECT a.identity::bytea,a.digest::bytea FROM rfc.draft_generation_artifacts m
+         JOIN rfc.draft_generations g ON g.id=m.generation_id
+         JOIN rfc.draft_artifact_versions a ON a.identity=m.artifact
+         WHERE m.name=$1 AND m.revision=$2 AND m.format=$3 AND g.state IN ('published','retained')
+         ORDER BY g.last_publication_sequence DESC LIMIT 1",
+            &[&name, &number, &format],
+        )
+        .await?;
+    let https_blob = mirror.install(artifact.https, max_bytes)?.blob();
+    let rsync_blob = if artifact.https == artifact.rsync {
+        https_blob
+    } else {
+        mirror.install(artifact.rsync, max_bytes)?.blob()
+    };
+    register_blob(db, https_blob).await?;
+    if rsync_blob.digest() != https_blob.digest() {
+        register_blob(db, rsync_blob).await?;
+    }
+    let filename = revision.filename(artifact.format);
+    let https = record_observation(
+        db,
+        "https",
+        &Evidence {
+            locator: &format!("https://www.ietf.org/archive/id/{filename}"),
+            observed_us: artifact.observed_us,
+        },
+        Some(https_blob),
+    )
+    .await?;
+    let rsync = record_observation(
+        db,
+        "rsync",
+        &Evidence {
+            locator: &format!("rsync://rsync.ietf.org/id-archive/{filename}"),
+            observed_us: artifact.observed_us,
+        },
+        Some(rsync_blob),
+    )
+    .await?;
+    let digest = https_blob.digest();
+    let old_digest = prior.as_ref().map(|row| read_digest(row, 1)).transpose()?;
+    let changed = old_digest.is_some_and(|previous| previous != digest);
+    if artifact.https != artifact.rsync
+        || (changed
+            && !artifact
+                .correction
+                .as_ref()
+                .is_some_and(|(prior, _)| Some(*prior) == old_digest))
+    {
+        for observation in [https, rsync] {
+            let pin = identity(
+                "internet-draft-quarantine-v1",
+                &(revision.to_string(), format, observation.to_string()),
+            )?;
+            db.execute(
+                "INSERT INTO rfc.draft_checkpoints (identity,name,revision,format,kind,observation,expires_at)
+                 VALUES ($1::bytea,$2,$3,$4,'quarantine',$5::bytea,clock_timestamp()+make_interval(hours=>$6))
+                 ON CONFLICT DO NOTHING",
+                &[&pin.as_bytes().as_slice(), &name, &number, &format,
+                  &observation.as_bytes().as_slice(), &QUARANTINE_HOURS],
+            ).await?;
+        }
+        return Ok(false);
+    }
+
+    let length = https_blob.byte_length();
+    let version = identity(
+        "internet-draft-artifact-v1",
+        &(revision.to_string(), format, digest.to_string(), length),
+    )?;
+    db.execute(
+        "INSERT INTO rfc.draft_artifact_versions VALUES ($1::bytea,$2,$3,$4,$5::bytea,$6::bigint)
+         ON CONFLICT DO NOTHING",
+        &[
+            &version.as_bytes().as_slice(),
+            &name,
+            &number,
+            &format,
+            &digest.as_bytes().as_slice(),
+            &length,
+        ],
+    )
+    .await?;
+    if let (Some(previous), Some((prior_digest, evidence))) =
+        (prior.filter(|_| changed), artifact.correction)
+    {
+        let prior_version = read_digest(&previous, 0)?;
+        let observation = record_observation(db, "archive", &evidence, None).await?;
+        db.execute(
+            "INSERT INTO rfc.draft_corrections VALUES
+             ($1,$2,$3,$4,$5::bytea,$6::bytea,$7::bytea,$8::bytea,$9::bytea)",
+            &[
+                &generation,
+                &name,
+                &number,
+                &format,
+                &prior_version.as_bytes().as_slice(),
+                &prior_digest.as_bytes().as_slice(),
+                &version.as_bytes().as_slice(),
+                &digest.as_bytes().as_slice(),
+                &observation.as_bytes().as_slice(),
+            ],
+        )
+        .await?;
+    }
+    let proof = identity(
+        "internet-draft-proof-v1",
+        &(
+            version.to_string(),
+            https.to_string(),
+            rsync.to_string(),
+            artifact.expires_us,
+        ),
+    )?;
+    db.execute(
+        "INSERT INTO rfc.draft_source_proofs VALUES ($1::bytea,$2::bytea,$3::bytea,$4::bytea,$5) ON CONFLICT DO NOTHING",
+        &[&proof.as_bytes().as_slice(), &version.as_bytes().as_slice(), &https.as_bytes().as_slice(),
+          &rsync.as_bytes().as_slice(), &artifact.expires_us],
+    ).await?;
+    let rights = record_observation(db, "rights", &artifact.rights_evidence, None).await?;
+    let receipt = identity(
+        "internet-draft-rights-v1",
+        &(version.to_string(), rights.to_string(), "unresolved"),
+    )?;
+    db.execute(
+        "INSERT INTO rfc.draft_rights_receipts (identity,artifact,evidence,decision,byte_length)
+         VALUES ($1::bytea,$2::bytea,$3::bytea,'unresolved',$4::bigint) ON CONFLICT DO NOTHING",
+        &[
+            &receipt.as_bytes().as_slice(),
+            &version.as_bytes().as_slice(),
+            &rights.as_bytes().as_slice(),
+            &length,
+        ],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO rfc.draft_generation_artifacts VALUES ($1,$2,$3,$4,$5::bytea,$6::bytea,$7::bytea)",
+        &[&generation, &name, &number, &format, &version.as_bytes().as_slice(),
+          &proof.as_bytes().as_slice(), &receipt.as_bytes().as_slice()],
+    ).await?;
+    Ok(true)
+}
+
+async fn write_link(db: &impl GenericClient, generation: i64, link: Link<'_>) -> Result<()> {
+    let source = link.source.as_str();
+    let source_revision = match link.source_revision {
+        Some(revision) if revision.name() == link.source => {
+            Some(i16::from(revision.revision().get()))
+        }
+        Some(_) => return Err("Draft edge source does not own its revision".into()),
+        None => None,
+    };
+    let (target_kind, name, revision, rfc, label) = match link.target {
+        Endpoint::Series(name) => ("series", Some(name.as_str()), None, None, None),
+        Endpoint::Revision(id) => (
+            "revision",
+            Some(id.name().as_str()),
+            Some(i16::from(id.revision().get())),
+            None,
+            None,
+        ),
+        Endpoint::Rfc(number) => ("rfc", None, None, Some(i32::try_from(number.get())?), None),
+        Endpoint::Unparsed(label) => ("unparsed", None, None, None, Some(label)),
+    };
+    let kind = link.kind.as_str();
+    let evidence = record_observation(db, "tracker", &link.evidence, None).await?;
+    let edge = identity(
+        "internet-draft-link-v1",
+        &(
+            source,
+            source_revision,
+            kind,
+            target_kind,
+            name,
+            revision,
+            rfc,
+            label,
+            evidence.to_string(),
+        ),
+    )?;
+    db.execute(
+        "INSERT INTO rfc.draft_relationships (generation_id,identity,source_name,source_revision,kind,
+            target_kind,target_name,target_revision,target_rfc,target_label,resolved,evidence)
+         VALUES ($1,$2::bytea,$3,$4,$5,$6,$7,$8,$9::integer,$10,$11,$12::bytea)",
+        &[&generation, &edge.as_bytes().as_slice(), &source, &source_revision, &kind,
+          &target_kind, &name, &revision, &rfc, &label, &link.resolved, &evidence.as_bytes().as_slice()],
+    ).await?;
+    Ok(())
+}
+
+fn read_digest(row: &tokio_postgres::Row, column: usize) -> Result<BlobDigest> {
+    Ok(BlobDigest::from_bytes(
+        row.try_get::<_, &[u8]>(column)?.try_into()?,
+    ))
+}
+
+pub async fn promote(generation: GenerationId, expected: i64, rollback: bool) -> Result<i64> {
+    let sequence = expected
+        .checked_add(1)
+        .filter(|_| expected >= 0)
+        .ok_or("invalid Draft publication sequence")?;
+    let id = i64::try_from(generation.get())?;
+    let action = if rollback { "rollback" } else { "publish" };
+    let event = identity("internet-draft-publication-v1", &(sequence, id, action))?;
+    let mut writer = Writer::connect().await?;
+    let _coordinator = writer.acquire_coordinator().await?;
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute(DURABLE_WRITE).await?;
+    let pointer: i64 = tx
+        .query_one(
+            "SELECT publication_sequence FROM rfc.draft_active_generation",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    if pointer != expected {
+        let committed = tx.query_opt(
+            "SELECT publication_sequence FROM rfc.draft_outbox
+             WHERE publication_sequence=$1 AND event_identity=$2::bytea AND generation_id=$3 AND action=$4",
+            &[&sequence, &event.as_bytes().as_slice(), &id, &action],
+        ).await?;
+        return committed
+            .map(|row| row.try_get(0))
+            .transpose()?
+            .ok_or_else(|| "Draft publication sequence conflict".into());
+    }
+    let mirror = BlobWriter::open(&mirror_root())?;
+    let stored = DraftManifest::verify_stored(&tx, generation).await?;
+    stored.verify_originals(&tx, &mirror).await?;
+    mirror.verify_generation_fence(generation)?;
+    let assigned = tx
+        .query_one(
+            "SELECT rfc.draft_promote($1,$2,$3,$4,$5)",
+            &[
+                &id,
+                &expected,
+                &rollback,
+                &stored.digest.as_bytes().as_slice(),
+                &event.as_bytes().as_slice(),
+            ],
+        )
+        .await?
+        .try_get(0)?;
+    rfc_storage::fixture_boundary("before_draft_publication_commit");
+    tx.commit().await?;
+    rfc_storage::fixture_boundary("after_draft_publication_commit");
+    Ok(assigned)
+}

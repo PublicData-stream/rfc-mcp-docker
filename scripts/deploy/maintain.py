@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,24 @@ INVENTORY = {
     "pointer": "SELECT generation_id,publication_sequence FROM rfc.active_generation",
     "readable": "SELECT id FROM rfc.generations WHERE state IN ('published','retained') ORDER BY id",
     "blobs": "SELECT encode(digest,'hex'),byte_length FROM rfc.blobs ORDER BY digest",
+}
+DRAFT_INVENTORY = {
+    "draft_pointer": "SELECT generation_id,publication_sequence FROM rfc.draft_active_generation",
+    "draft_readable": "SELECT id FROM rfc.draft_generations WHERE state IN ('published','retained') ORDER BY id",
+    "draft_ready": "SELECT id FROM rfc.draft_generations WHERE state='ready' ORDER BY id",
+    "draft_seals": """SELECT id,encode(manifest_digest,'hex') FROM rfc.draft_generations
+                      WHERE state IN ('published','retained','ready') ORDER BY id""",
+    "draft_checkpoints": """
+        SELECT to_jsonb(c),encode(o.digest,'hex'),o.byte_length
+        FROM rfc.draft_checkpoints c JOIN rfc.draft_observations o ON o.identity=c.observation
+        ORDER BY c.identity""",
+    "draft_outbox": """
+        SELECT publication_sequence,encode(event_identity,'hex'),generation_id,action
+        FROM rfc.draft_outbox ORDER BY publication_sequence""",
+    "generation_allocator": """
+        SELECT last_value,is_called,greatest((SELECT max(id) FROM rfc.generations),
+                                            (SELECT max(id) FROM rfc.draft_generations),0)
+        FROM rfc.generations_id_seq""",
 }
 HISTORY = "SELECT version FROM rfc.schema_migrations ORDER BY version"
 PG_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C", "PGCONNECT_TIMEOUT": "5",
@@ -218,8 +237,47 @@ def expect_history(history, target):
             f"unsupported source migration history {history}; expected a complete history from schema 9 to {target}")
 
 
-def inventory(socket):
-    return {name: sql(socket, query) for name, query in INVENTORY.items()}
+def inventory(socket, history=None):
+    if history is None:
+        history = get_history(socket)
+    queries = INVENTORY | (DRAFT_INVENTORY if 15 in history else {})
+    files = {name: sql(socket, query) for name, query in queries.items()}
+    if 15 in history:
+        last, called, greatest = files["generation_allocator"].strip().split("|")
+        require(int(last) > int(greatest) or (int(last) == int(greatest) and called == "t"),
+                "shared generation allocator precedes a stored generation")
+        require(sql(socket, """
+            SELECT NOT EXISTS (
+                SELECT FROM rfc.draft_generations g
+                WHERE state IN ('published','retained','ready')
+                  AND convert_from(manifest_bytes, 'UTF8')::jsonb IS DISTINCT FROM rfc.draft_manifest_payload(g.id)
+            )
+        """).strip() == "t", "readable Draft manifest differs from its evidence")
+        for generation, expected in (row.split("|") for row in files["draft_seals"].splitlines()):
+            require(re.fullmatch(r"[0-9]+", generation), "invalid readable Draft ID")
+            manifest = bytes.fromhex(sql(socket, f"""
+                SELECT encode(manifest_bytes,'hex') FROM rfc.draft_generations WHERE id={generation}
+            """))
+            actual = run(["b3sum"], input=manifest, stdout=subprocess.PIPE).stdout.decode().split()[0]
+            require(actual == expected, f"Draft manifest digest differs for generation {generation}")
+    return files
+
+
+def copy_generation_fences(directory, files):
+    protected = [value for key in ("readable", "draft_readable", "draft_ready")
+                 for value in files[key].splitlines()]
+    require(len(protected) == len(set(protected)), "corpus generation IDs overlap")
+    for generation in protected:
+        require(re.fullmatch(r"[0-9]+", generation), "invalid readable generation ID")
+        relative = Path("generation-locks", generation)
+        source = MIRROR / relative
+        info = source.stat(follow_symlinks=False)
+        require(source.resolve() == source and stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1 and info.st_size == 0 and stat.S_IMODE(info.st_mode) == 0o444,
+                f"invalid generation fence {generation}")
+        copy = directory / "mirror" / relative
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.touch(mode=0o444, exist_ok=False)
 
 
 def dedicated(socket):
@@ -337,11 +395,15 @@ def backup(source, restore, source_major, source_id, history, files):
         run([tool("pg_dump"), "-h", str(source), "-U", "postgres", "-d", "rfc", "-Fc",
              "--schema=rfc", "--lock-wait-timeout=5000", "-f", str(archive)])
         copy_blobs(partial, files["blobs"])
+        if 15 in history:
+            copy_generation_fences(partial, files)
         verifiers = dict(row.split("|", 1) for row in sql(source,
             "SELECT rolname,rolpassword FROM pg_authid WHERE rolname IN ('postgres','rfc_serve','rfc_sync')").splitlines())
         bootstrap(restore, verifiers=verifiers)
         run([tool("pg_restore"), "-h", str(restore), "-U", "postgres", "-d", "rfc",
              "--exit-on-error", "--single-transaction", str(archive)])
+        if 15 in history:
+            sql(restore, args=("-f", str(MIGRATIONS / "restore-drafts.sql")))
         expected = fingerprint(source, rebuild_search=source_major == 18)
         restored = fingerprint(restore, rebuild_search=source_major == 18)
         if source_major == 18:
@@ -355,6 +417,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
+            "inventory_version": 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })
@@ -383,7 +446,14 @@ def migrate(socket, history, target, files=None):
     sql(socket, args=(*args, "-f", str(MIGRATIONS / "migrate.sql")))
     require(get_history(socket) == list(range(1, target + 1)), "unexpected migration history after SQL")
     if files is not None:
-        require(inventory(socket) == files, "migration changed the publication or blob inventory")
+        migrated = inventory(socket)
+        require(all(migrated[name] == value for name, value in files.items()),
+                "migration changed the publication or blob inventory")
+        if target >= 15 and 15 not in history:
+            require(migrated["draft_pointer"] == "|0\n" and not migrated["draft_readable"]
+                    and not migrated["draft_ready"]
+                    and not migrated["draft_checkpoints"] and not migrated["draft_outbox"],
+                    "migration unexpectedly activated Draft state")
 
 
 def install(data):
@@ -395,7 +465,7 @@ def install(data):
     fsync_directory(data.parent)
 
 
-def prepare(source, major, target):
+def prepare(source, major, target, *, backup_only=False):
     work_root = ROOT / ".rfc-work"
     work_root.mkdir(mode=0o700, exist_ok=True)
     require(work_root.resolve() == work_root, "unsafe database maintenance work directory")
@@ -409,6 +479,7 @@ def prepare(source, major, target):
         work, sockets = Path(temp), Path(sockets)
         staged = work / "target"
         if major is None:
+            require(not backup_only, "backup requires a populated PostgreSQL cluster")
             init(staged)
             with cluster(staged, 19, sockets / "fresh") as fresh:
                 bootstrap(fresh)
@@ -438,7 +509,9 @@ def prepare(source, major, target):
         with cluster(source, major, sockets / "source", managed_identity=source_id if major == 19 else None) as live:
             history = get_history(live)
             expect_history(history, target)
-            if major == 19 and len(history) == target:
+            if backup_only:
+                require(major == 19 and len(history) == target, "backup requires the current schema")
+            if not backup_only and major == 19 and len(history) == target:
                 sql(live, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
                 print(f"PostgreSQL 19 already uses application schema {target}")
                 return
@@ -447,6 +520,8 @@ def prepare(source, major, target):
             init(staged)
             with cluster(staged, 19, sockets / "restore") as restored:
                 token = backup(live, restored, major, source_id, history, files)
+                if backup_only:
+                    return
                 destination = restored if major == 18 else live
                 migrate(destination, history, target, files)
                 sql(destination, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
@@ -515,6 +590,7 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--online-current", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--live-backup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--backup-only", action="store_true", help="verify a paired backup of a stopped current database")
     args = parser.parse_args()
     os.umask(0o077)
     if args.live_backup:
@@ -544,13 +620,14 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            require(not args.backup_only, "stop PostgreSQL and application writers before backing up")
             socket = ROOT / ".rfc-peer"
             require((socket / ".s.PGSQL.5432").is_socket(), "database maintenance lock is already held")
             require(get_history(socket, readonly=True) == list(range(1, target + 1)),
                     "running PostgreSQL requires maintenance. Stop the stack or use the deploy command.")
             print(f"Running PostgreSQL verified at application schema {target}")
             return
-        prepare(*locate(), target)
+        prepare(*locate(), target, backup_only=args.backup_only)
 
 
 def terminate(_signum, _frame):
