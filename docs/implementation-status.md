@@ -2562,3 +2562,16 @@ private RFC fixture corpus. Pass `--schema14-serve-image` with the image
 built from the pre-change revision to rehearse the paired downgrade.
 Hosted amd64 and arm64 CI runs the Compose case. Production upgrade and
 activation are separate operations.
+
+### Schema-15 Compose probe fixes
+
+Phase 4 retained a schema-14 history assertion after the schema-15 migration
+landed. The probe now compares the complete ordered history with the schema
+target reported by the Serve image. The outdated assertion stopped the hosted
+probe before its search checks. [Phase 4 amd64 CI](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46671976486/job/142744208819)
+
+Local Phase 0 and Phase 4 passed through the CI runner on rootful and rootless
+Docker. Both used the same verified native amd64 image bundle and a non-root
+host caller. Phase 4 exercised schema-3 rejection, repeatable migration and
+legacy-row preservation, then compared 124 queries with the independent graph
+evaluator. The offline Rust and MCP wire gate and Markdown link check passed.
