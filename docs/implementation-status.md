@@ -2612,9 +2612,15 @@ removals. The synthetic replay exercises automatic recording.
 | --- | --- |
 | Offline Rust and MCP wire checks, all-feature Clippy and tests | Passed, including the new acquisition, Datatracker, inert legacy XML, and RFC-priority unit checks. Markdown links and `actionlint` passed. |
 | Phase 0 rootless Compose | Passed MCP wire, database TLS and roles, upstream fixture TLS and exact rsync, and Landlock ABI 8 and seccomp checks. |
-| Phase 11 rootless Compose | Passed the committed-checkpoint restart, exact TXT and independent XML comparison, absent format, disagreement quarantine, synthetic removal, cooldown recovery, correction review, metadata drift, and shared ledger replay. |
+| Phase 11 rootless Compose | Passed the committed-checkpoint restart, exact TXT and independent XML comparison, absent format, disagreement quarantine, synthetic removal, cooldown recovery, correction approval and recheck, a newly available original, metadata drift, and shared ledger replay. |
 | Phase 10 rootless Compose and paired restore | Passed retained RFC and private Draft lifecycle checks. Restored a verified paired backup at rights epoch 2 and replayed a newer Draft restriction to epoch 3 before reopening Serve. |
+| Rootless Minikube | Passed fresh and populated schema setup, preserved RFC MCP and retained Draft reads, checked private Draft acquisition and a mismatched pair, and restored the mixed corpus with its Draft restriction and shared epoch. |
 | PostgreSQL 19 fresh migration and role check | Applied schema 16 in an isolated container. Sync recorded an exact-revision restriction under the rights fence and a duplicate returned the same epoch. |
 | Official two-revision Compose sample | The first window matched all four transport pairs and found stable Datatracker pages. Its XML structural check rejected both legacy DTD declarations. After adding bounded lexical parsing, the replay verified both TXT/XML pairs and both revision dates with stable inventory and complete metadata within the named scope. It used 18 HTTPS starts, two metadata-only lists, and 1,427,403 artifact bytes per transport. |
 | Live Datatracker capability checks | Seven paced GETs confirmed bulk document and event filtering, numeric ID order, bounded state listing, and filtered relationship queries. Ordering the state resource by slug returned HTTP 400. The implementation uses its bounded one-page form. |
 | Codex Security diff and defensive review | The workbench opened the diff but rejected the first artifact write because its state parent was group-writable. Read-only review found and addressed closing-inventory checkpoint loss, incorrect fixture egress, an exact-key SQL constraint mismatch, and the need to recheck a restriction between transfers. |
+
+The fixture replays are available through `scripts/phase11/integration.py`
+and `scripts/phase10/integration.py`. The Phase 11 runner's explicit
+`--live` mode uses the reviewed two-revision sample. The deterministic
+Compose matrix runs without official network access.
