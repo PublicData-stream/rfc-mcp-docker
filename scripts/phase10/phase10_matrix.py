@@ -23,6 +23,7 @@ OLD = b"old test Draft\r\n\x0c\xff\n"
 NEW = b"corrected test Draft\r\n\x0c\xff\n"
 DRAFT = "SELECT generation_id,publication_sequence FROM rfc.draft_active_generation"
 RFC_OUTBOX = "SELECT generation_id,publication_sequence FROM rfc.notification_outbox ORDER BY publication_sequence"
+VOLUME_ADMIN = ("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
 
 
 def failed(command, message, code=None, **options):
@@ -290,6 +291,13 @@ def read_backup(stack, report, target):
     assert json.loads((target / "receipt.json").read_text())["inventory_version"] == 2
 
 
+def clean_restore_mirror(stack):
+    stack.run("stop", "test-proxy", SERVE)
+    # Empty the disposable bind mount before the host traverses the private restore tree.
+    stack.run(*VOLUME_ADMIN, "find /mirror -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; "
+              "chown 0:0 /mirror; chmod 0755 /mirror")
+
+
 def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document):
     restored = work / f"{work.name}-restore"
     restored.mkdir()
@@ -297,10 +305,9 @@ def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, doc
     phase7.phase0.make_leaf(seed.directory / "certs", "localhost", restored / "tls")
     with phase7.deployment(restored, seed, prefix, label_prefix="d10-restore-") as stack:
         stack.env["RFC_MIRROR_DIR"] = str(mixed / "mirror")
-        admin = ("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
         try:
             stack.provision(migrate=False)
-            stack.run(*admin, "find /mirror -type d -exec chmod 0755 {} +; "
+            stack.run(*VOLUME_ADMIN, "find /mirror -type d -exec chmod 0755 {} +; "
                       "find /mirror -type f -exec chmod 0444 {} +; chown -R 10002:10002 /mirror")
             stack.restore(mixed / "corpus.dump")
             # Simulate a logical restore with an allocator behind the Draft IDs.
@@ -315,8 +322,7 @@ def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, doc
                 allocated = backend.fixture("stage", 16, "metadata")
                 assert int(allocated) > int(pending)
         finally:
-            stack.run("stop", "test-proxy", SERVE)
-            stack.run(*admin, "chown -R 0:0 /mirror")
+            clean_restore_mirror(stack)
 
 
 def restore_legacy_compose(work, seed, prefix, image, archive, legacy, tools, document):
@@ -327,10 +333,9 @@ def restore_legacy_compose(work, seed, prefix, image, archive, legacy, tools, do
     with phase7.deployment(case, seed, prefix, label_prefix="d10-downgrade-") as stack:
         stack.env["RFC_MIRROR_DIR"] = str(legacy)
         stack.env["RFC_SERVE_IMAGE"] = image
-        admin = ("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
         try:
             stack.provision(migrate=False)
-            stack.run(*admin, "chown -R 10002:10002 /mirror")
+            stack.run(*VOLUME_ADMIN, "chown -R 10002:10002 /mirror")
             stack.restore(archive)
             assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
             assert stack.sql("-c", "SELECT to_regclass('rfc.draft_generations') IS NULL") == "t"
@@ -339,8 +344,7 @@ def restore_legacy_compose(work, seed, prefix, image, archive, legacy, tools, do
             stack.client = phase7.phase5.Client(port, stack.ca)
             assert rfc_contract(stack)[:2] == (tools, document)
         finally:
-            stack.run("stop", "test-proxy", SERVE)
-            stack.run(*admin, "chown -R 0:0 /mirror")
+            clean_restore_mirror(stack)
     print("Restored the pre-upgrade pair with the schema-14 Serve image", flush=True)
 
 

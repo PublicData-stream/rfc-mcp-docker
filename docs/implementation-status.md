@@ -2575,3 +2575,16 @@ Docker. Both used the same verified native amd64 image bundle and a non-root
 host caller. Phase 4 exercised schema-3 rejection, repeatable migration and
 legacy-row preservation, then compared 124 queries with the independent graph
 evaluator. The offline Rust and MCP wire gate and Markdown link check passed.
+
+Both hosted Phase 10 jobs completed the restore and MCP parity checks, then
+failed when the host tried to remove the private directories inside the
+restored mirror. The probe now empties each disposable restore mirror through
+the Compose volume administrator before removing the host scratch directory.
+[Phase 10 amd64 CI](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46671976486/job/142744208768) ·
+[Phase 10 arm64 CI](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46671976486/job/142735986567)
+
+Local Phase 10 passed through the CI runner on both Docker engines with the
+same native amd64 bundle. The paired schema-14 downgrade also passed on both
+engines with the same Serve image built from `da159c4`. Both restore paths
+preserved RFC MCP parity. All four runs exited successfully and removed their
+scratch directories. The corrected probes were verified locally on amd64.
