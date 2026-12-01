@@ -397,7 +397,7 @@ fn locator(node: Element<'_, '_>) -> String {
     format!("xml-bytes:{}:{}", range.start, range.end)
 }
 
-pub(crate) fn parse(bytes: &[u8], byte_limit: usize, nodes_limit: u32) -> Result<Document<'_>> {
+fn parse(bytes: &[u8], byte_limit: usize, nodes_limit: u32) -> Result<Document<'_>> {
     if bytes.is_empty() || bytes.len() > byte_limit {
         return Err("XML input exceeds bounds".into());
     }

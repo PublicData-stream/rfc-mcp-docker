@@ -23,6 +23,7 @@ toml.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt-multi-thread", "signal", "sync"] }
 libc.workspace = true
 roxmltree = "0.21"
+quick-xml = "=0.42.0"
 
 [features]
 phase1-fixtures = []

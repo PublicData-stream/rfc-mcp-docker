@@ -278,8 +278,9 @@ The authoritative availability inventory is the IETF public archive rsync
 module. The closing inventory rechecks selected file names, sizes and
 modification times. Each accepted TXT or XML observation requires verified
 HTTPS and exact rsync byte agreement. These transports share one source
-authority. TXT is the coordinate representation. XML validation and
-availability are independent. The archive and Datatracker provide
+authority. TXT is the coordinate representation. XML structural validation and availability are independent. Sync checks the
+archived XML root and exact revision with bounded tokenization. Legacy DTDs
+and entity references stay inert during acquisition. The archive and Datatracker provide
 separately scoped evidence. Stable Datatracker pages record a bounded
 sample observation, with explicit incomplete coverage when a query or
 recheck fails or a revision date is unknown.

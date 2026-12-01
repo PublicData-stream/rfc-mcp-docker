@@ -3,6 +3,7 @@
 mod ledger;
 mod source;
 mod tracker;
+mod xml;
 
 use crate::{
     Writer,
@@ -407,16 +408,7 @@ fn valid_artifact(id: &DraftRevisionId, format: DraftFormat, media: &str, bytes:
         }
         DraftFormat::Xml => {
             ["application/xml", "text/xml", "application/octet-stream"].contains(&media)
-                && crate::xml::parse(bytes, source::FILE_LIMIT as usize, 200_000).is_ok_and(|doc| {
-                    let root = doc.root_element();
-                    root.has_tag_name("rfc")
-                        && root
-                            .attribute("docName")
-                            .is_some_and(|name| name == id.to_string())
-                        && !root.descendants().any(|node| {
-                            node.has_tag_name(("http://www.w3.org/2001/XInclude", "include"))
-                        })
-                })
+                && xml::valid(bytes, &id.to_string())
         }
     }
 }
@@ -671,7 +663,7 @@ mod tests {
             "text/xml",
             br#"<rfc docName="draft-example-00"/>"#
         ));
-        assert!(!valid_artifact(
+        assert!(valid_artifact(
             &id,
             DraftFormat::Xml,
             "text/xml",

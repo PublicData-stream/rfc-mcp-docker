@@ -124,4 +124,22 @@ mod tests {
         drop(held);
         assert!(txt.as_mut().poll(&mut context).is_ready());
     }
+
+    #[tokio::test]
+    async fn queued_rfc_requests_take_priority_over_drafts() {
+        let order = Arc::new(Order::default());
+        let held = order.wait(Lane::Txt).await;
+        let mut draft = Box::pin(order.wait(Lane::Draft));
+        let mut feed = Box::pin(order.wait(Lane::Feed));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(draft.as_mut().poll(&mut context).is_pending());
+        assert!(feed.as_mut().poll(&mut context).is_pending());
+        drop(held);
+        assert!(draft.as_mut().poll(&mut context).is_pending());
+        let Poll::Ready(held) = feed.as_mut().poll(&mut context) else {
+            panic!("The RFC request must start before queued Draft work");
+        };
+        drop(held);
+        assert!(draft.as_mut().poll(&mut context).is_ready());
+    }
 }

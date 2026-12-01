@@ -26,7 +26,8 @@ def prepare_drafts(root):
         config.write("[id-archive]\npath = /fixture-source/draft-rsync\n")
     contents = {
         f"{REVISIONS[0]}.txt": BODY,
-        f"{REVISIONS[0]}.xml": f'<rfc docName="{REVISIONS[0]}"/>'.encode(),
+        f"{REVISIONS[0]}.xml": (f'<!DOCTYPE rfc SYSTEM "external.dtd" [<!ENTITY external SYSTEM "about:blank">]>\n'
+                                       f'<rfc docName="{REVISIONS[0]}"><front>&external;</front></rfc>').encode(),
         f"{REVISIONS[1]}.txt": f"{REVISIONS[1]}\n".encode(),
         f"{REVISIONS[2]}.txt": (
             f"Synthetic tombstone: Internet-Draft {REVISIONS[2]} removed from the Public I-D Archive.\n".encode()
@@ -107,6 +108,21 @@ def replay(project, driver, volume):
     updated = window()
     assert updated["artifacts"][f"{REVISIONS[0]}.txt"]["outcome"] == "correction_review", updated
     assert any(row["observation"]["coverage"] == "incomplete" for row in updated["tracker"]["outcomes"]), updated
+    filename = f"{REVISIONS[0]}.txt"
+    old = scanned["artifacts"][filename]["https_digest"]
+    new = updated["artifacts"][filename]["https_digest"]
+    baseline = "SELECT encode(digest,'hex') FROM rfc.draft_acquisition_baselines WHERE name='draft-test-a-pair' AND format='txt'"
+    assert project.sql(baseline) == old
+    invoke("acquisition", "approve-correction", REVISIONS[0], "txt", old, new, "fixture correction")
+    mature_window()
+    (project.source / "draft-mode").write_text("normal")
+    for directory in ("draft-https", "draft-rsync"):
+        (project.source / directory / f"{REVISIONS[-1]}.txt").write_bytes(f"{REVISIONS[-1]}\n".encode())
+    invoke("acquire-drafts", *REVISIONS)
+    refreshed = window()
+    assert refreshed["artifacts"][filename]["outcome"] == "verified", refreshed
+    assert refreshed["artifacts"][f"{REVISIONS[-1]}.txt"]["outcome"] == "verified", refreshed
+    assert project.sql(baseline) == new
     print("Draft restart, byte comparison, cooldown, correction review, and shared ledger replay passed", flush=True)
 
 
