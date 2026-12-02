@@ -92,6 +92,17 @@ impl Report {
                     "Draft generation {:?}, publication sequence {}, refresh {}",
                     draft.generation_id, draft.publication_sequence, draft.refresh
                 )?;
+                if let Some(archive) = &draft.archive
+                    && let Some(generation) = archive["generation_id"].as_i64()
+                {
+                    writeln!(
+                        output,
+                        "Draft archive generation {generation}, state {}, backlog {}, review pending {}",
+                        archive["state"].as_str().unwrap_or("unknown"),
+                        archive["backlog"],
+                        archive["needs_review"]
+                    )?;
+                }
                 if let Some(pending) = draft.pending_notifications {
                     writeln!(output, "Draft notifications pending {pending}")?;
                 }

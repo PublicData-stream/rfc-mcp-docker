@@ -233,19 +233,33 @@ pub(super) async fn complete(
     let Some(result) = &window.result else {
         return Ok(None);
     };
-    if result["incomplete"] != false || result["inventory"] != "stable" {
+    if (result["incomplete"] != false && window.archive.is_none())
+        || result["inventory"] != "stable"
+    {
         return Ok(None);
     }
     let selection = result["selection_seal"]
         .as_str()
         .and_then(BlobDigest::from_hex)
         .ok_or("missing Draft selection seal")?;
-    if let Some(row) = writer.client.query_opt(
+    if window.archive.is_none() && let Some(row) = writer.client.query_opt(
         "SELECT generation_id FROM rfc.draft_policy_windows WHERE started_us=$1 AND selection_seal=$2::bytea",
         &[&started, &selection.as_bytes().as_slice()],
     ).await? {
         return Ok(GenerationId::new(row.try_get(0)?));
     }
+    let series_observed = if let Some(target) = window.archive {
+        writer
+            .client
+            .query_one(
+                "SELECT started_us FROM rfc.draft_archive_runs WHERE generation_id=$1",
+                &[&target],
+            )
+            .await?
+            .try_get(0)?
+    } else {
+        window.closing_us.ok_or("no closing Draft inventory")?
+    };
     let expected = writer
         .client
         .query_one(
@@ -266,10 +280,12 @@ pub(super) async fn complete(
     let mut metadata = Vec::new();
     for id in revisions {
         stop.check()?;
-        let submission = window
-            .tracker
-            .submission(id)
-            .ok_or("missing verified Draft submission")?;
+        let Some(submission) = window.tracker.submission(id) else {
+            if window.archive.is_some() {
+                continue;
+            }
+            return Err("missing verified Draft submission".into());
+        };
         let submitted: i64 = writer
             .client
             .query_one(
@@ -313,6 +329,9 @@ pub(super) async fn complete(
             );
         }
     }
+    if metadata.is_empty() {
+        return Ok(None);
+    }
     let inventory_url = format!("rsync://rsync.ietf.org/id-archive/#selection-{selection}");
     let members = metadata
         .iter()
@@ -345,7 +364,7 @@ pub(super) async fn complete(
                 id: (*id).clone(),
                 series_tracker: Evidence {
                     locator: submission.document,
-                    observed_us: closing,
+                    observed_us: series_observed,
                 },
                 tracker: Evidence {
                     locator: submission.document,
@@ -391,6 +410,7 @@ pub(super) async fn complete(
         links: vec![],
     };
     let reviewed = ReviewedWindow {
+        archive: window.archive,
         started,
         selection,
         approvals,

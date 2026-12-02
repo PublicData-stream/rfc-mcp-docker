@@ -17,3 +17,4 @@ disable_byte_index = false
 # Expose reviewed Drafts after publishing a format-8 generation.
 [draft]
 expose = false
+allow_sample = false

@@ -493,13 +493,16 @@ impl ServePool {
         &self,
         deadline: Instant,
         pinned: Option<rfc_core::GenerationId>,
+        allow_sample: bool,
         operation: impl for<'a, 'b> AsyncFnOnce(&'a crate::draft::DraftReadGuard<'b>) -> Result<T>,
     ) -> Result<Option<T>> {
         let class = PoolClass::Public;
         let mut lease = self.acquire(class, deadline).await?;
         let client = lease.session.client.as_mut().expect("leased client");
         let result = timeout_at(deadline, async {
-            let Some(guard) = crate::draft::DraftReadGuard::public(client, pinned).await? else {
+            let Some(guard) =
+                crate::draft::DraftReadGuard::public(client, pinned, allow_sample).await?
+            else {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
             };
             let result = operation(&guard).await?;
@@ -562,13 +565,14 @@ impl ServePool {
         Ok(result)
     }
 
-    pub async fn draft_available(&self, deadline: Instant) -> Result<bool> {
+    pub async fn draft_available(&self, deadline: Instant, allow_sample: bool) -> Result<bool> {
         let class = PoolClass::Readiness;
         let lease = self.acquire(class, deadline).await?;
         let client = lease.session.client.as_ref().expect("leased client");
         let row = timeout_at(deadline, client.query_one(
-            "SELECT EXISTS (SELECT FROM rfc.draft_public_generations WHERE active_sequence IS NOT NULL)",
-            &[],
+            "SELECT EXISTS (SELECT FROM rfc.draft_public_generations WHERE active_sequence IS NOT NULL
+                 AND (manifest_format = 9 OR $1::boolean))",
+            &[&allow_sample],
         )).await.map_err(|_| PoolError::Deadline)??;
         self.release(class, lease.session);
         Ok(row.try_get(0)?)

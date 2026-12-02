@@ -1,5 +1,6 @@
 //! Durable, private Internet-Draft acquisition evidence.
 
+pub(crate) mod archive;
 mod ledger;
 mod source;
 mod staging;
@@ -33,6 +34,8 @@ const FILE_FORMATS: [DraftFormat; 2] = [DraftFormat::Txt, DraftFormat::Xml];
 
 #[derive(Serialize, Deserialize)]
 struct Window {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<i64>,
     revisions: Vec<String>,
     https_starts: u8,
     lists: u8,
@@ -87,6 +90,7 @@ impl Artifact {
 impl Window {
     fn new(revisions: Vec<String>, cooldown_us: i64) -> Self {
         Self {
+            archive: None,
             revisions,
             https_starts: 0,
             lists: 0,
@@ -116,6 +120,22 @@ impl Window {
 }
 
 async fn save(db: &impl GenericClient, started: i64, window: &Window) -> Result<()> {
+    if let Some(target) = window.archive {
+        let state = serde_json::to_string(window)?;
+        let changed = db.execute(
+            "WITH cooldown AS (
+                 UPDATE rfc.draft_archive_control SET budget=jsonb_set(budget,'{cooldown_us}',to_jsonb($4::bigint))
+                 WHERE coalesce((budget->>'cooldown_us')::bigint,0)<$4
+             )
+             UPDATE rfc.draft_archive_runs SET pending=jsonb_build_object('started',$2::bigint,'window',$3::text::jsonb)
+             WHERE generation_id=$1 AND pending->>'started'=$2::bigint::text",
+            &[&target,&started,&state,&window.cooldown_us],
+        ).await?;
+        if changed != 1 {
+            return Err("Draft archive checkpoint was replaced".into());
+        }
+        return Ok(());
+    }
     db.execute(
         "UPDATE rfc.draft_acquisition_windows SET state=$2::text::jsonb WHERE started_us=$1",
         &[&started, &serde_json::to_string(window)?],
@@ -160,6 +180,9 @@ pub(crate) async fn run(
     stop: &Shutdown,
     accepted: Option<u64>,
 ) -> Result<()> {
+    if let Some(budget) = &config.archive {
+        return archive::run(config, budget, upstream, stop, accepted).await;
+    }
     if !upstream.is_fixture() && config.inspection_review_ref.is_none() {
         return Err("official Draft inspection requires a documented review reference".into());
     }
@@ -227,8 +250,53 @@ pub(crate) async fn run(
         staging::clear_disabled()?;
         None
     };
+    process(
+        &mut writer,
+        started,
+        &mut window,
+        &revisions,
+        &scope,
+        spool.as_ref(),
+        upstream,
+        stop,
+        accepted,
+    )
+    .await?;
+    if let Some(spool) = spool.filter(|_| window.result.is_some()) {
+        if let Some(generation) = staging::complete(
+            &writer,
+            started,
+            &window,
+            &revisions,
+            &spool,
+            (stop, accepted),
+        )
+        .await?
+        {
+            staging::discard_superseded(&writer, generation, stop).await?;
+        }
+        spool.clear()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process(
+    writer: &mut Writer,
+    started: i64,
+    window: &mut Window,
+    revisions: &[DraftRevisionId],
+    scope: &BTreeMap<String, String>,
+    spool: Option<&staging::Spool>,
+    upstream: &Upstream,
+    stop: &Shutdown,
+    accepted: Option<u64>,
+) -> Result<()> {
     while window.result.is_none() && now_us()? < started.saturating_add(DAY_US) {
         stop.check()?;
+        if window.archive.is_some() && archive::paused(&writer.client).await? {
+            break;
+        }
         if now_us()? < window.cooldown_us {
             break;
         }
@@ -236,23 +304,23 @@ pub(crate) async fn run(
             check_capacity(accepted, spool.is_some())?;
         }
         if let Some(reason) = window.closing.clone() {
-            finish(&mut writer, started, &mut window, &revisions, &reason).await?;
+            finish(writer, started, window, revisions, &reason).await?;
             break;
         }
         if window.opening.is_none() {
             if window.lists != 0 {
                 return finish(
-                    &mut writer,
+                    writer,
                     started,
-                    &mut window,
-                    &revisions,
+                    window,
+                    revisions,
                     "opening_inventory_unavailable",
                 )
                 .await;
             }
             window.lists += 1;
-            save(&writer.client, started, &window).await?;
-            match source::listing(upstream, &scope, stop).await {
+            save(&writer.client, started, window).await?;
+            match source::listing(upstream, scope, stop).await {
                 Ok(inventory) => {
                     window.opening = Some(inventory);
                     window.opening_us = Some(now_us()?);
@@ -261,21 +329,21 @@ pub(crate) async fn run(
                 Err(error) => {
                     window.inventory_error = Some(source::inventory_diagnostic(&*error).to_owned());
                     return finish(
-                        &mut writer,
+                        writer,
                         started,
-                        &mut window,
-                        &revisions,
+                        window,
+                        revisions,
                         "opening_inventory_unavailable",
                     )
                     .await;
                 }
             }
-        } else if let Some(url) = window.tracker.url(&revisions)? {
+        } else if let Some(url) = window.tracker.url(revisions)? {
             if window.https_starts >= 48 {
                 window.tracker.fail("https_request_budget");
             } else {
                 window.https_starts += 1;
-                save(&writer.client, started, &window).await?;
+                save(&writer.client, started, window).await?;
                 match source::https(upstream, url.clone(), tracker::BODY_LIMIT, stop).await {
                     Ok(capture) if capture.retry.is_some() => {
                         window.delay(capture.retry.unwrap())?
@@ -295,45 +363,59 @@ pub(crate) async fn run(
             .flat_map(|id| FILE_FORMATS.into_iter().map(move |format| (id, format)))
             .find(|(id, format)| !window.artifacts.contains_key(&id.filename(*format)))
         {
-            let artifact = acquire(
-                &mut writer.client,
-                (started, spool.as_ref()),
-                &mut window,
-                id,
-                format,
-                upstream,
-                stop,
-            )
-            .await?;
+            let reused = if let (Some(target), Some(spool)) = (window.archive, spool) {
+                archive::reuse(&mut writer.client, target, window, id, format, spool).await?
+            } else {
+                None
+            };
+            let artifact = if reused.is_some() {
+                reused
+            } else {
+                acquire(
+                    &mut writer.client,
+                    (started, spool),
+                    window,
+                    id,
+                    format,
+                    upstream,
+                    stop,
+                )
+                .await?
+            };
             if let Some(mut artifact) = artifact {
                 if inspection_denied(&writer.client, id).await? {
                     artifact = Artifact::new("restricted")?;
                 }
                 #[cfg(feature = "phase3-fixtures")]
                 if artifact.outcome == "confirmed_fixture_tombstone" {
-                    record_fixture_removal(&mut writer, id, &artifact).await?;
+                    record_fixture_removal(writer, id, &artifact).await?;
                 }
                 window.artifacts.insert(id.filename(format), artifact);
-                save(&writer.client, started, &window).await?;
+                save(&writer.client, started, window).await?;
                 #[cfg(feature = "phase3-fixtures")]
                 if upstream.is_fixture() {
                     rfc_storage::fixture_boundary("draft_acquisition_artifact_committed");
                 }
             }
         } else {
+            if window.archive.is_some() {
+                window.closing_us = Some(now_us()?);
+                finish(writer, started, window, revisions, "stable").await?;
+                break;
+            }
             if window.lists != 1 {
                 return finish(
-                    &mut writer,
+                    writer,
                     started,
-                    &mut window,
-                    &revisions,
+                    window,
+                    revisions,
                     "closing_inventory_unavailable",
                 )
                 .await;
             }
             window.lists += 1;
-            save(&writer.client, started, &window).await?;
-            let reason = match source::listing(upstream, &scope, stop).await {
+            save(&writer.client, started, window).await?;
+            let reason = match source::listing(upstream, scope, stop).await {
                 Ok(closing) if Some(&closing) == window.opening.as_ref() => {
                     window.closing_us = Some(now_us()?);
                     "stable"
@@ -347,22 +429,7 @@ pub(crate) async fn run(
             };
             window.closing = Some(reason.to_owned());
         }
-        save(&writer.client, started, &window).await?;
-    }
-    if let Some(spool) = spool.filter(|_| window.result.is_some()) {
-        if let Some(generation) = staging::complete(
-            &writer,
-            started,
-            &window,
-            &revisions,
-            &spool,
-            (stop, accepted),
-        )
-        .await?
-        {
-            staging::discard_superseded(&writer, generation, stop).await?;
-        }
-        spool.clear()?;
+        save(&writer.client, started, window).await?;
     }
     Ok(())
 }
@@ -605,7 +672,7 @@ async fn finish(
         ),
     )?;
     window.result = Some(
-        json!({"inventory":inventory,"metadata_scope":"named_sample",
+        json!({"inventory":inventory,"metadata_scope":if window.archive.is_some() {"archive_batch"} else {"named_sample"},
         "coverage":coverage,"incomplete":incomplete,"selection_seal":seal.to_string()}),
     );
     save(&tx, started, window).await?;
@@ -685,28 +752,52 @@ impl Window {
     }
 }
 
+impl Window {
+    fn policy_observation(&self, started: i64, id: &DraftRevisionId) -> Result<Value> {
+        let Some(submission) = self.tracker.submission(id) else {
+            return Ok(Value::Null);
+        };
+        let artifacts: BTreeMap<_, _> = FILE_FORMATS
+            .into_iter()
+            .filter_map(|format| {
+                self.artifacts
+                    .get(&id.filename(format))
+                    .map(|value| (format.extension(), value))
+            })
+            .collect();
+        Ok(json!({"window":started,"submission":submission,
+            "evidence":staging::evidence(id,&submission)?.to_string(),"artifacts":artifacts,
+            "metadata":self.metadata(id)}))
+    }
+}
+
 pub(crate) async fn policy_observation(
     db: &impl GenericClient,
     id: &DraftRevisionId,
 ) -> Result<Value> {
-    let Some((started, window)) = latest(db).await? else {
-        return Ok(Value::Null);
-    };
-    let Some(submission) = window.tracker.submission(id) else {
-        return Ok(Value::Null);
-    };
-    let artifacts: BTreeMap<_, _> = FILE_FORMATS
-        .into_iter()
-        .filter_map(|format| {
-            window
-                .artifacts
-                .get(&id.filename(format))
-                .map(|value| (format.extension(), value))
-        })
-        .collect();
-    Ok(json!({"window":started,"submission":submission,
-        "evidence":staging::evidence(id,&submission)?.to_string(),"artifacts":artifacts,
-        "metadata":window.metadata(id)}))
+    let sample = latest(db).await?;
+    if db
+        .query_one("SELECT max(version)>=20 FROM rfc.schema_migrations", &[])
+        .await?
+        .try_get::<_, bool>(0)?
+        && let Some(row) = db
+            .query_opt(
+                "SELECT observation::text FROM rfc.draft_archive_work w
+             JOIN rfc.draft_archive_runs a USING (generation_id)
+             WHERE item=$1 AND observation IS NOT NULL AND observation<>'null'
+               AND a.started_us>=$2 ORDER BY a.started_us DESC LIMIT 1",
+                &[
+                    &id.to_string(),
+                    &sample.as_ref().map_or(0, |(started, _)| *started),
+                ],
+            )
+            .await?
+    {
+        return Ok(serde_json::from_str(row.try_get(0)?)?);
+    }
+    sample.map_or(Ok(Value::Null), |(started, window)| {
+        window.policy_observation(started, id)
+    })
 }
 
 pub(crate) async fn restricted(db: &impl GenericClient, id: &DraftRevisionId) -> Result<bool> {
@@ -742,8 +833,39 @@ pub async fn fixture(revisions: &[String], official: bool) -> Result<()> {
         &Draft {
             enabled: true,
             sample_revisions: revisions.to_vec(),
+            archive: None,
             stage_approved: !official && std::env::var_os("RFC_DRAFT_FIXTURE_STAGE").is_some(),
             inspection_review_ref: std::env::var("RFC_DRAFT_INSPECTION_REVIEW_REF").ok(),
+        },
+        &upstream,
+        &Shutdown::new(),
+        None,
+    )
+    .await
+}
+
+/// Run one production archive worker step against the private fixture upstream.
+#[cfg(feature = "phase3-fixtures")]
+pub async fn fixture_archive() -> Result<()> {
+    let lease = crate::egress::Lease::acquire()?;
+    let leader = Writer::connect().await?;
+    leader.acquire_egress_leader().await?;
+    let upstream =
+        Upstream::discovery_fixture(crate::config::Https::default())?.with_lease(&lease)?;
+    run(
+        &Draft {
+            enabled: true,
+            inspection_review_ref: Some("Phase 15 synthetic archive".into()),
+            archive: Some(crate::config::DraftArchive {
+                budget_ref: "Phase 15 synthetic archive".into(),
+                daily_https_starts: 480,
+                daily_rsync_listings: 12,
+                daily_https_bytes: 512 * 1024 * 1024,
+                daily_rsync_bytes: 2048 * 1024 * 1024,
+                daily_runtime_seconds: 4200,
+                projected_storage_bytes: 1024 * 1024,
+            }),
+            ..Draft::default()
         },
         &upstream,
         &Shutdown::new(),
@@ -807,7 +929,7 @@ pub async fn command(args: &[String]) -> Result<()> {
         [status, json] if status == "status" && json == "--json" => {
             let writer = Writer::connect().await?;
             let result = latest(&writer.client).await?;
-            println!("{}", match result {
+            let mut output = match result {
                 Some((started, window)) => {
                     let generation = if window.stage_approved {
                         writer.client.query_opt(
@@ -819,7 +941,48 @@ pub async fn command(args: &[String]) -> Result<()> {
                     json!({"started_us":started,"window":window,"staging":generation})
                 }
                 None => json!({"window":null}),
-            });
+            };
+            if writer.client.query_one(
+                "SELECT max(version)>=20 FROM rfc.schema_migrations",&[],
+            ).await?.try_get::<_,bool>(0)? {
+                output["archive"] = archive::status(&writer.client).await?;
+            }
+            println!("{output}");
+        }
+        [scope, verb] if scope == "archive" && matches!(verb.as_str(),"pause" | "resume") => {
+            let writer = Writer::connect().await?;
+            writer.client.execute("UPDATE rfc.draft_archive_control SET paused=$1",
+                &[&(verb == "pause")]).await?;
+        }
+        [scope, verb, item] if scope == "archive" && verb == "retry" => {
+            let item = exact(item)?.to_string();
+            let writer = Writer::connect().await?;
+            let _coordinator = writer.acquire_coordinator().await?;
+            let row = writer.client.query_opt(
+                "SELECT w.generation_id FROM rfc.draft_archive_work w
+                 JOIN rfc.draft_generations g ON g.id=w.generation_id
+                 WHERE w.item=$1 AND g.state='building' ORDER BY w.generation_id DESC LIMIT 1",
+                &[&item],
+            ).await?.ok_or("Draft revision is outside the building archive")?;
+            writer.client.query_one("SELECT rfc.draft_archive_reset_item($1,$2,true)",
+                &[&row.try_get::<_,i64>(0)?,&item]).await?;
+        }
+        [scope, verb, item, digest, reference] if scope == "archive" && verb == "review-gap" => {
+            let digest = BlobDigest::from_hex(digest).ok_or("invalid Draft archive review evidence")?;
+            let writer = Writer::connect().await?;
+            let inserted = writer.client.execute(
+                "INSERT INTO rfc.draft_archive_reviews
+                 SELECT $1,$2::bytea,$3 WHERE EXISTS (SELECT FROM rfc.draft_archive_work
+                    WHERE item=$1 AND outcome->>'review_evidence'=encode($2::bytea,'hex'))
+                 ON CONFLICT DO NOTHING",
+                &[&item,&digest.as_bytes().as_slice(),&reference],
+            ).await?;
+            if inserted == 0 && !writer.client.query_one(
+                "SELECT EXISTS (SELECT FROM rfc.draft_archive_reviews WHERE item=$1 AND evidence=$2::bytea AND review_ref=$3)",
+                &[&item,&digest.as_bytes().as_slice(),&reference],
+            ).await?.try_get::<_,bool>(0)? {
+                return Err("Draft archive gap evidence or review reference differs".into());
+            }
         }
         [verb, id, reference, expected] if verb == "confirm-removal" => {
             let id = exact(id)?;
@@ -852,7 +1015,7 @@ pub async fn command(args: &[String]) -> Result<()> {
         }
         [verb] if verb == "export-ledger" => ledger::export().await?,
         [verb, epoch] if verb == "replay-ledger" => ledger::replay(epoch.parse()?).await?,
-        _ => return Err("expected draft status --json, publish or rollback GENERATION --expect-sequence SEQUENCE, discard GENERATION, gc, confirm-removal REVISION OFFICIAL-REF EXPECTED-EPOCH, approve-correction REVISION FORMAT OLD-DIGEST NEW-DIGEST REVIEW-REF, export-ledger, or replay-ledger FINAL-EPOCH".into()),
+        _ => return Err("expected draft status --json, archive pause, archive resume, archive retry REVISION, archive review-gap ITEM EVIDENCE REVIEW-REF, publish or rollback GENERATION --expect-sequence SEQUENCE, discard GENERATION, gc, confirm-removal REVISION OFFICIAL-REF EXPECTED-EPOCH, approve-correction REVISION FORMAT OLD-DIGEST NEW-DIGEST REVIEW-REF, export-ledger, or replay-ledger FINAL-EPOCH".into()),
     }
     Ok(())
 }

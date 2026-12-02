@@ -127,6 +127,7 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
 }
 
 pub(crate) struct ReviewedWindow {
+    pub archive: Option<i64>,
     pub started: i64,
     pub selection: BlobDigest,
     pub approvals: BTreeMap<String, (BlobDigest, Option<serde_json::Value>)>,
@@ -196,7 +197,9 @@ async fn stage_inner(
     {
         crate::policy_cli::fence(&tx).await?;
     }
+    let archive = reviewed.as_ref().and_then(|window| window.archive);
     if let Some(window) = &reviewed
+        && archive.is_none()
         && let Some(row) = tx.query_opt(
             "SELECT generation_id FROM rfc.draft_policy_windows WHERE started_us=$1 AND selection_seal=$2::bytea",
             &[&window.started, &window.selection.as_bytes().as_slice()],
@@ -211,14 +214,38 @@ async fn stage_inner(
             return Err("restricted Draft originals cannot be staged".into());
         }
     }
-    let generation: i64 = tx
-        .query_one(
+    let generation: i64 = if let Some(target) = archive {
+        let window = reviewed.as_ref().ok_or("missing archive batch")?;
+        let row = tx.query_one(
+            "SELECT g.state, b.selection::bytea FROM rfc.draft_generations g
+             JOIN rfc.draft_archive_runs a ON a.generation_id=g.id
+             JOIN rfc.draft_active_generation active ON active.publication_sequence=g.expected_sequence
+             LEFT JOIN rfc.draft_archive_batches b ON b.generation_id=g.id AND b.started_us=$2
+             WHERE g.id=$1 AND a.pending->>'started'=$2::bigint::text",
+            &[&target, &window.started],
+        ).await?;
+        if let Some(selection) = row.try_get::<_, Option<&[u8]>>(1)? {
+            if selection != window.selection.as_bytes() {
+                return Err("Draft archive batch identity changed after commit".into());
+            }
+            return GenerationId::new(target)
+                .ok_or_else(|| "invalid Draft archive generation ID".into());
+        }
+        if row.try_get::<_, &str>(0)? != "building" {
+            return Err("Draft archive is not building".into());
+        }
+        target
+    } else {
+        tx.query_one(
             "SELECT rfc.draft_begin($1)",
             &[&candidate.expected_sequence],
         )
         .await?
-        .try_get(0)?;
-    if let Some(window) = &reviewed {
+        .try_get(0)?
+    };
+    if let Some(window) = &reviewed
+        && archive.is_none()
+    {
         tx.execute(
             "INSERT INTO rfc.draft_policy_windows VALUES ($1,$2,$3::bytea)",
             &[
@@ -229,18 +256,19 @@ async fn stage_inner(
         )
         .await?;
     }
-    let inventory = record_observation(&tx, "archive", &candidate.inventory, None).await?;
-    tx.execute(
-        "INSERT INTO rfc.draft_coverage (generation_id, facet, coverage, evidence)
+    if archive.is_none() {
+        let inventory = record_observation(&tx, "archive", &candidate.inventory, None).await?;
+        tx.execute(
+            "INSERT INTO rfc.draft_coverage (generation_id, facet, coverage, evidence)
          VALUES ($1,'inventory',$2::text,$3::bytea)",
-        &[
-            &generation,
-            &candidate.coverage.as_str(),
-            &inventory.as_bytes().as_slice(),
-        ],
-    )
-    .await?;
-
+            &[
+                &generation,
+                &candidate.coverage.as_str(),
+                &inventory.as_bytes().as_slice(),
+            ],
+        )
+        .await?;
+    }
     let metadata_supported = reviewed.is_some()
         && tx
             .query_one(
@@ -344,6 +372,17 @@ async fn stage_inner(
     }
     stop.check()?;
     let generation_id = GenerationId::new(generation).ok_or("invalid Draft generation ID")?;
+    if archive.is_some() {
+        let window = reviewed.as_ref().ok_or("missing archive batch")?;
+        let members = admitted.iter().map(ToString::to_string).collect::<Vec<_>>();
+        tx.execute(
+            "INSERT INTO rfc.draft_archive_batches (generation_id,started_us,members,receipt,selection)
+             VALUES ($1,$2,$3,rfc.draft_archive_batch_digest($1,$3,$4),$4)",
+            &[&generation,&window.started,&members,&window.selection.as_bytes().as_slice()],
+        ).await?;
+        tx.commit().await?;
+        return Ok(generation_id);
+    }
     mirror.prepare_generation_fence(generation_id)?;
     let seal = manifest(&tx, generation_id).await?;
     tx.query_one(
@@ -702,6 +741,21 @@ async fn promote_inner(
     let action = if rollback { "rollback" } else { "publish" };
     let event = identity("internet-draft-publication-v1", &(sequence, id, action))?;
     let mut writer = Writer::connect().await?;
+    let archive = writer
+        .client
+        .query_opt(
+            "SELECT manifest_format=9 FROM rfc.draft_generations WHERE id=$1",
+            &[&id],
+        )
+        .await?
+        .map(|row| row.try_get::<_, Option<bool>>(0))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false);
+    if archive {
+        crate::draft_acquisition::archive::verify_originals(&writer.client, id, &Shutdown::new())
+            .await?;
+    }
     let _coordinator = writer.acquire_coordinator().await?;
     let tx = writer.client.transaction().await?;
     tx.batch_execute(DURABLE_WRITE).await?;
@@ -725,6 +779,7 @@ async fn promote_inner(
     }
     let mirror = BlobWriter::open(&mirror_root())?;
     if reviewed
+        && !archive
         && !tx
             .query_one(
                 "SELECT EXISTS (SELECT FROM rfc.draft_policy_windows WHERE generation_id=$1)",
@@ -736,7 +791,9 @@ async fn promote_inner(
         return Err("Draft generation lacks a reviewed staging window".into());
     }
     let stored = DraftManifest::verify_stored(&tx, generation).await?;
-    stored.verify_originals(&tx, &mirror).await?;
+    if !archive {
+        stored.verify_originals(&tx, &mirror).await?;
+    }
     mirror.verify_generation_fence(generation)?;
     let assigned = tx
         .query_one(

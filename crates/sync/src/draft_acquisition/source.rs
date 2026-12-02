@@ -338,10 +338,21 @@ pub(super) async fn listing(
     stop: &Shutdown,
 ) -> Result<BTreeMap<String, Entry>> {
     let data = rsync(upstream, None, FILE_LIMIT, stop).await?;
-    inventory(&data, names)
+    inventory(&data, Some(names))
 }
 
-fn inventory(data: &[u8], names: &BTreeMap<String, String>) -> Result<BTreeMap<String, Entry>> {
+pub(super) async fn archive_listing(
+    upstream: &Upstream,
+    stop: &Shutdown,
+) -> Result<BTreeMap<String, Entry>> {
+    let data = rsync(upstream, None, FILE_LIMIT, stop).await?;
+    inventory(&data, None)
+}
+
+fn inventory(
+    data: &[u8],
+    names: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, Entry>> {
     let mut selected = BTreeMap::new();
     let mut root = false;
     for row in data
@@ -377,19 +388,23 @@ fn inventory(data: &[u8], names: &BTreeMap<String, String>) -> Result<BTreeMap<S
                 return Err("Draft inventory has an unexpected directory".into());
             }
             root = true;
-        } else if let Some(expected) = names.get(name)
-            && (expected != name
-                || !mode.starts_with('-')
-                || fields.next().is_some()
-                || selected
-                    .insert(
-                        name.to_owned(),
-                        Entry {
-                            size,
-                            mtime: format!("{day} {clock}"),
-                        },
-                    )
-                    .is_some())
+        } else if let Some(expected) = match names {
+            Some(names) => names.get(name).map(String::as_str),
+            None => (name.starts_with("draft-")
+                && (name.ends_with(".txt") || name.ends_with(".xml")))
+            .then_some(name),
+        } && (expected != name
+            || !mode.starts_with('-')
+            || fields.next().is_some()
+            || selected
+                .insert(
+                    name.to_owned(),
+                    Entry {
+                        size,
+                        mtime: format!("{day} {clock}"),
+                    },
+                )
+                .is_some())
         {
             return Err("ambiguous or nonregular selected Draft filename".into());
         }
@@ -420,15 +435,21 @@ mod tests {
         let names =
             BTreeMap::from([("draft-example-00.txt".into(), "draft-example-00.txt".into())]);
         assert_eq!(
-            inventory(format!("{root}{line}").as_bytes(), &names).unwrap()["draft-example-00.txt"]
+            inventory(format!("{root}{line}").as_bytes(), Some(&names)).unwrap()["draft-example-00.txt"]
                 .size,
             42
         );
-        assert!(inventory(format!("{root}{line}{line}").as_bytes(), &names).is_err());
-        assert!(inventory(format!("{root}{}", line.trim_end()).as_bytes(), &names).is_err());
+        assert!(inventory(format!("{root}{line}{line}").as_bytes(), Some(&names)).is_err());
+        assert!(
+            inventory(
+                format!("{root}{}", line.trim_end()).as_bytes(),
+                Some(&names)
+            )
+            .is_err()
+        );
         let alias =
             BTreeMap::from([("draft-example-00.txt".into(), "draft-Example-00.txt".into())]);
-        assert!(inventory(format!("{root}{line}").as_bytes(), &alias).is_err());
+        assert!(inventory(format!("{root}{line}").as_bytes(), Some(&alias)).is_err());
     }
 
     #[test]

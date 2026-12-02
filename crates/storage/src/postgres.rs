@@ -22,8 +22,8 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 19] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+const SCHEMA_VERSIONS: [i32; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
@@ -307,6 +307,24 @@ impl RuntimeRole {
                 ],
             };
             grants.extend(extra.iter().map(|entry| (*entry).to_owned()));
+        }
+        if schema >= 20 && matches!(self, Self::Sync) {
+            grants.extend(
+                [
+                    "draft_archive_control:SELECT,UPDATE",
+                    "draft_archive_runs:SELECT,INSERT,UPDATE",
+                    "draft_archive_work:SELECT,INSERT,UPDATE",
+                    "draft_archive_reviews:SELECT,INSERT",
+                    "draft_archive_batches:SELECT,INSERT",
+                    "draft_archive_batch_digest(bigint,text[],bytea):EXECUTE",
+                    "draft_archive_seal(bigint,bytea,bytea):EXECUTE",
+                    "draft_archive_batch_originals(bigint,text[]):EXECUTE",
+                    "draft_archive_summary(bigint):EXECUTE",
+                    "draft_archive_reset_item(bigint,text,boolean):EXECUTE",
+                    "draft_archive_status():EXECUTE",
+                ]
+                .map(str::to_owned),
+            );
         }
         grants
     }

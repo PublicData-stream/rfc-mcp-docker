@@ -95,6 +95,7 @@ pub(super) struct DraftSnapshot {
     pub next_attempt_ms: Option<i64>,
     pub staged_job: Option<serde_json::Value>,
     pub pending_notifications: Option<i64>,
+    pub archive: Option<serde_json::Value>,
 }
 
 impl DraftSnapshot {
@@ -114,7 +115,7 @@ async fn draft_snapshot(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<D
         return Ok(None);
     }
     let row = tx.query_one(
-        "SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format=8,false),
+        "SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format IN (8,9),false),
                 (extract(epoch FROM published.committed_at)*1000)::bigint,
                 w.started_us/1000,
                 CASE WHEN w.started_us IS NULL THEN 'pending'
@@ -159,6 +160,11 @@ async fn draft_snapshot(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<D
             .map(serde_json::from_str)
             .transpose()?,
         pending_notifications: row.try_get(9)?,
+        archive: if schema >= 20 {
+            Some(crate::draft_acquisition::archive::status(tx).await?)
+        } else {
+            None
+        },
     }))
 }
 

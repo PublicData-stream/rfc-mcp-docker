@@ -25,10 +25,11 @@ pub(super) struct FileSettings {
     pub(super) draft: DraftSettings,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct DraftSettings {
     pub(super) expose: bool,
+    pub(super) allow_sample: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]

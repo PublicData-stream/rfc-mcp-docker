@@ -95,13 +95,13 @@ impl Mcp {
         rg: Arc<Rg>,
         pool: ServePool,
         settings: config::SearchSettings,
-        expose_drafts: bool,
+        draft: config::DraftSettings,
     ) -> Result<Self, serde_json::Error> {
         let definitions: Vec<ToolSchema> =
             serde_json::from_str(include_str!("../schemas/tools.json"))?;
         let tools = definitions
             .into_iter()
-            .filter(|tool| expose_drafts || !DRAFT_TOOLS.contains(&tool.name.as_str()))
+            .filter(|tool| draft.expose || !DRAFT_TOOLS.contains(&tool.name.as_str()))
             .map(|definition| {
                 Tool::new(
                     definition.name,
@@ -118,8 +118,14 @@ impl Mcp {
                 )
             })
             .collect();
-        let drafts =
-            expose_drafts.then(|| Arc::new(DraftSearch::new(key, pool.clone(), rg.clone())));
+        let drafts = draft.expose.then(|| {
+            Arc::new(DraftSearch::new(
+                key,
+                pool.clone(),
+                rg.clone(),
+                draft.allow_sample,
+            ))
+        });
         Ok(Self {
             drafts,
             search: Arc::new(Search::with_exact_profile(
@@ -368,7 +374,7 @@ struct Admission {
     rg: Arc<Rg>,
     pool: ServePool,
     readiness: Semaphore,
-    expose_drafts: bool,
+    draft: config::DraftSettings,
     in_flight: Semaphore,
     sources: Mutex<HashMap<IpAddr, Bucket>>,
     client_ip: ClientIp,
@@ -386,13 +392,13 @@ impl Admission {
         client_ip: ClientIp,
         hosts: Vec<Authority>,
         origins: Vec<String>,
-        expose_drafts: bool,
+        draft: config::DraftSettings,
     ) -> Self {
         Self {
             rg,
             pool,
             readiness: Semaphore::new(2),
-            expose_drafts,
+            draft,
             in_flight: Semaphore::new(REQUESTS),
             sources: Mutex::default(),
             client_ip,
@@ -599,13 +605,16 @@ async fn metrics(State(state): State<Arc<Admission>>) -> String {
     let _ = writeln!(
         output,
         "rfc_mcp_draft_exposure_enabled {}",
-        u8::from(state.expose_drafts)
+        u8::from(state.draft.expose)
     );
-    if !state.expose_drafts {
+    if !state.draft.expose {
         let _ = writeln!(output, "rfc_mcp_draft_public_ready 0");
     } else if let Ok(ready) = state
         .pool
-        .draft_available(Instant::now() + Duration::from_millis(250))
+        .draft_available(
+            Instant::now() + Duration::from_millis(250),
+            state.draft.allow_sample,
+        )
         .await
     {
         let _ = writeln!(output, "rfc_mcp_draft_public_ready {}", u8::from(ready));
@@ -694,7 +703,7 @@ pub async fn run() -> ProbeResult {
         .collect::<io::Result<Vec<_>>>()?;
     let (settings, pool_config) = config::load()?;
     let search_settings = settings.search;
-    let expose_drafts = settings.draft.expose;
+    let draft = settings.draft;
     let client_ip = ClientIp::load(proxies, settings)?;
     let key_path = setting("RFC_MCP_CURSOR_KEY_FILE", "/run/secrets/rfc_cursor_key")?;
     let key: [u8; 48] = fs::read(key_path)
@@ -716,7 +725,7 @@ pub async fn run() -> ProbeResult {
     let admin_listener = TcpListener::bind(admin_addr).await?;
     eprintln!("RFC MCP listening on {}", pub_listener.local_addr()?);
     let pool = ServePool::new(pool_config, notification.is_some())?;
-    if expose_drafts && pool.public_capacity() < 2 {
+    if draft.expose && pool.public_capacity() < 2 {
         return Err(invalid("Draft exposure requires at least two public database slots").into());
     }
     let rg = Arc::new(Rg::initialize().await);
@@ -726,16 +735,10 @@ pub async fn run() -> ProbeResult {
         client_ip,
         allowed,
         origins.clone(),
-        expose_drafts,
+        draft,
     ));
     let public = super::mcp::transport(
-        Mcp::new(
-            &key,
-            rg.clone(),
-            pool.clone(),
-            search_settings,
-            expose_drafts,
-        )?,
+        Mcp::new(&key, rg.clone(), pool.clone(), search_settings, draft)?,
         Some(hosts),
         origins,
     )

@@ -24,7 +24,7 @@ pub async fn manifest(db: &impl GenericClient, generation: GenerationId) -> Resu
             .await?
             .try_get(0)?,
     )?;
-    if !matches!(payload[0].as_i64(), Some(6..=8))
+    if !matches!(payload[0].as_i64(), Some(6..=9))
         || payload[1].as_str() != Some("internet-draft")
         || payload[2].as_i64() != Some(id)
     {
@@ -150,6 +150,7 @@ impl<'a> DraftReadGuard<'a> {
     pub(crate) async fn public(
         client: &'a mut Client,
         pinned: Option<GenerationId>,
+        allow_sample: bool,
     ) -> Result<Option<Self>> {
         let tx = client.build_transaction().read_only(true).start().await?;
         tx.batch_execute("SET LOCAL statement_timeout = '5s'")
@@ -159,8 +160,9 @@ impl<'a> DraftReadGuard<'a> {
             .query_opt(
                 "SELECT id,coalesce(active_sequence,last_publication_sequence)
             FROM rfc.draft_public_generations
-            WHERE ($1::bigint IS NULL AND active_sequence IS NOT NULL) OR id=$1",
-                &[&requested],
+            WHERE (($1::bigint IS NULL AND active_sequence IS NOT NULL) OR id=$1)
+                  AND (manifest_format = 9 OR $2::boolean)",
+                &[&requested, &allow_sample],
             )
             .await?
         else {

@@ -277,6 +277,21 @@ def read_inventory(query, history, *, include_draft_jobs=True):
             "draft_metadata_approvals": "SELECT to_jsonb(a) FROM rfc.draft_metadata_approvals a ORDER BY identity",
             "draft_metadata_members": "SELECT to_jsonb(m) FROM rfc.draft_metadata_members m ORDER BY generation_id,name,revision",
         }
+    if 20 in history:
+        queries |= {
+            "draft_archive_control": "SELECT to_jsonb(c) FROM rfc.draft_archive_control c",
+            "draft_archive_runs": "SELECT to_jsonb(a) FROM rfc.draft_archive_runs a ORDER BY generation_id",
+            "draft_archive_work": "SELECT to_jsonb(w) FROM rfc.draft_archive_work w ORDER BY generation_id,item",
+            "draft_archive_batches": "SELECT to_jsonb(b) FROM rfc.draft_archive_batches b ORDER BY generation_id,started_us",
+            "draft_archive_reviews": "SELECT to_jsonb(r) FROM rfc.draft_archive_reviews r ORDER BY item,evidence",
+        }
+        require(query("""
+            SELECT NOT EXISTS (
+                SELECT FROM rfc.draft_archive_batches b JOIN rfc.draft_generations g ON g.id=b.generation_id
+                WHERE g.state IN ('building','ready','published','retained')
+                  AND b.receipt <> rfc.draft_archive_batch_digest(b.generation_id,b.members,b.selection)
+            )
+        """).strip() == "t", "Draft archive batch differs from its evidence")
     files = {name: query(statement) for name, statement in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
@@ -453,7 +468,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
+            "inventory_version": 6 if 20 in history else 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

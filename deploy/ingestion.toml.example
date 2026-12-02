@@ -44,3 +44,15 @@ enabled = false
 sample_revisions = []
 stage_approved = false
 # inspection_review_ref = "maintainer review reference for transient inspection of this sample"
+
+# Private archive mode uses its own approved daily budget. Leave this table
+# commented for daily sampling. Set enabled and inspection_review_ref above
+# before admitting archive work. Empty sample_revisions and disable stage_approved.
+# [ingestion.draft.archive]
+# budget_ref = "approved operator budget reference"
+# daily_https_starts = 480
+# daily_rsync_listings = 4
+# daily_https_bytes = 536870912
+# daily_rsync_bytes = 1073741824
+# daily_runtime_seconds = 3600
+# projected_storage_bytes = 21474836480

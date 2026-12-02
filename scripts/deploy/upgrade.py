@@ -441,7 +441,7 @@ ORDER BY b.byte_length, d.rfc_id LIMIT 1
 
 def verify_draft_serve(stack):
     pointer = capture(stack.exec(*PSQL, "-c", """
-        SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format=8,false)
+        SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format IN (8,9),false)
         FROM rfc.draft_active_generation a
         LEFT JOIN rfc.draft_generations g ON g.id=a.generation_id
     """)).strip().split("|")

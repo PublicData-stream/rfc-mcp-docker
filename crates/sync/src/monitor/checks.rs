@@ -83,7 +83,35 @@ pub(super) fn diagnose(live: &Source<Snapshot>, db: &Source<database::Snapshot>)
                 json!({}),
             ));
         }
-        if draft.stale(snapshot.sampled_at_ms) {
+        let archive = draft
+            .archive
+            .as_ref()
+            .filter(|archive| !archive["generation_id"].is_null());
+        if let Some(archive) = archive
+            && archive["needs_review"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        {
+            findings.push(finding(
+                "draft_archive_review_pending",
+                Severity::Warning,
+                "Draft archive items require a coverage decision.",
+                action,
+                json!({"count":archive["needs_review"],"generation_id":archive["generation_id"]}),
+            ));
+        }
+        let stale = archive.map_or_else(
+            || draft.stale(snapshot.sampled_at_ms),
+            |archive| {
+                archive["closing_us"]
+                    .as_i64()
+                    .or_else(|| archive["started_us"].as_i64())
+                    .is_some_and(|last| {
+                        snapshot.sampled_at_ms.saturating_sub(last / 1000) >= 86_400_000
+                    })
+            },
+        );
+        if stale {
             findings.push(finding(
                 "draft_refresh_stale",
                 Severity::Warning,

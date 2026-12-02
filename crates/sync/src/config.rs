@@ -93,8 +93,40 @@ pub(crate) struct Database {
 pub(crate) struct Draft {
     pub enabled: bool,
     pub sample_revisions: Vec<String>,
+    pub archive: Option<DraftArchive>,
     pub stage_approved: bool,
     pub inspection_review_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftArchive {
+    pub budget_ref: String,
+    pub daily_https_starts: u64,
+    pub daily_rsync_listings: u64,
+    pub daily_https_bytes: u64,
+    pub daily_rsync_bytes: u64,
+    pub daily_runtime_seconds: u64,
+    pub projected_storage_bytes: u64,
+}
+
+impl DraftArchive {
+    fn validate(&self) -> Result<()> {
+        if self.budget_ref.trim().is_empty()
+            || self.budget_ref.len() > 1024
+            || !(48..=86_400).contains(&self.daily_https_starts)
+            || !(2..=480).contains(&self.daily_rsync_listings)
+            || !(46 * 1024 * 1024..=i64::MAX as u64).contains(&self.daily_https_bytes)
+            || !(288 * 1024 * 1024..=i64::MAX as u64).contains(&self.daily_rsync_bytes)
+            || !(600..=86_400).contains(&self.daily_runtime_seconds)
+            || self.projected_storage_bytes == 0
+        {
+            return Err(
+                "Draft archive requires bounded daily limits and a documented budget".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for SyncConfig {
@@ -296,7 +328,15 @@ impl SyncConfig {
         if i.draft.stage_approved && !i.draft.enabled {
             return Err("approved Draft staging requires enabled sampling".into());
         }
-        if (i.draft.enabled && sample.is_empty())
+        if let Some(archive) = &i.draft.archive {
+            archive.validate()?;
+            if !sample.is_empty() || i.draft.stage_approved {
+                return Err(
+                    "Draft archive and daily sample must use separate configurations".into(),
+                );
+            }
+        }
+        if (i.draft.enabled && i.draft.archive.is_none() && sample.is_empty())
             || sample.len() > 8
             || sample
                 .iter()

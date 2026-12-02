@@ -38,6 +38,7 @@ pub struct DraftSearch {
     pool: ServePool,
     rg: Arc<Rg>,
     work: Arc<Semaphore>,
+    allow_sample: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -266,17 +267,21 @@ struct Page<'a> {
 type Result<T> = rfc_storage::postgres::Result<T>;
 
 impl DraftSearch {
-    pub fn new(key: &[u8; 48], pool: ServePool, rg: Arc<Rg>) -> Self {
+    pub fn new(key: &[u8; 48], pool: ServePool, rg: Arc<Rg>, allow_sample: bool) -> Self {
         Self {
             key: CursorKey::new(key),
             pool,
             rg,
             work: Arc::new(Semaphore::new(1)),
+            allow_sample,
         }
     }
 
     pub async fn available(&self, deadline: Instant) -> bool {
-        self.pool.draft_available(deadline).await.unwrap_or(false)
+        self.pool
+            .draft_available(deadline, self.allow_sample)
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn call(
@@ -313,7 +318,7 @@ impl DraftSearch {
             .try_acquire()
             .map_err(|_| SearchError::ResourceLimit)?;
         self.pool
-            .with_draft(deadline, pinned, async |guard| {
+            .with_draft(deadline, pinned, self.allow_sample, async |guard| {
                 // Use the same epoch captured by the storage guard for handoff.
                 let epoch = guard.public_epoch();
                 if cursor.as_ref().is_some_and(|cursor| cursor.epoch != epoch) {
