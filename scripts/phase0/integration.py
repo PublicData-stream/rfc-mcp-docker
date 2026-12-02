@@ -57,6 +57,7 @@ def make_ca(directory, name):
     run([*CERT_COMMAND, "-x509", "-days", "2", "-subj", f"/CN={name}",
          "-addext", "basicConstraints=critical,CA:TRUE",
          "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+         "-addext", "subjectKeyIdentifier=hash",
          "-keyout", str(directory / f"{name}.key"), "-out", str(directory / f"{name}.crt")],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -66,7 +67,8 @@ def make_leaf(directory, name, target):
     extensions = directory / f"{name}.ext"
     key = target / f"{name}.key"
     cert = target / f"{name}.crt"
-    extensions.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=serverAuth\n")
+    extensions.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=serverAuth\n"
+                          "authorityKeyIdentifier=keyid:always\n")
     run([*CERT_COMMAND, "-subj", f"/CN={name}", "-keyout", str(key), "-out", str(request)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     run(["openssl", "x509", "-req", "-in", str(request), "-days", "2", "-sha256",

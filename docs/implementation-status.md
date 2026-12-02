@@ -2624,3 +2624,32 @@ The fixture replays are available through `scripts/phase11/integration.py`
 and `scripts/phase10/integration.py`. The Phase 11 runner's explicit
 `--live` mode uses the reviewed two-revision sample. The deterministic
 Compose matrix runs without official network access.
+
+### Automatic upgrade probes for schema 16
+
+CI run `46785687410` reached schema 16 on both architectures. The shared
+Compose probe still expected a schema 15 completion message. The probes
+now take the target from the numbered migrations and check both the
+maintenance log and the database history in Compose. The default Compose
+matrix includes a populated schema 15 source with an in-progress Draft
+generation and job.
+[amd64 job](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46785687410/job/143142336337) ·
+[arm64 job](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46785687410/job/143139477069)
+
+The first local replay passed the same-major upgrades and reached schema 16
+on the PostgreSQL 18 import. The HTTPS read then failed because the fixture
+leaf omitted the Authority Key Identifier. The fixture now sets the CA and
+leaf key identifiers explicitly. Strict OpenSSL validation accepts the
+correct chain and still rejects the wrong CA and hostname.
+
+The offline Rust and MCP wire gate passed. The native amd64 Phase 0
+Compose probe passed, including its verified database and fixture TLS
+checks. The `auto-upgrade` replay passed fresh startup, each schema 9 through 15
+upgrade to 16, and both PostgreSQL 18 import layouts. The schema 15
+case preserved the building Draft generation and job, left its pointer
+unpublished, and reused the verified backup and running PostgreSQL on
+the second startup.
+
+Disposable rootless Minikube 1.39.0 on Kubernetes 1.37.0 verified the
+schema 12 to 16 backup and repeated startup. The historical schema 13
+to 14 check preserved the live PostgreSQL server and its reader.

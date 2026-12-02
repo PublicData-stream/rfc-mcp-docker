@@ -15,6 +15,12 @@ from compose_upgrade import (HISTORY, INVENTORY, SERVE, SYNC, FEED, PSQL, ROOT, 
                              hold_coordinator, phase7, rejected)
 
 
+MIGRATIONS = ROOT / "migrations"
+SCHEMA_TARGET = max(int(path.name[:4]) for path in MIGRATIONS.glob("[0-9][0-9][0-9][0-9]-*.sql"))
+TARGET_HISTORY = list(map(str, range(1, SCHEMA_TARGET + 1)))
+SCHEMA_SOURCES = range(9, SCHEMA_TARGET)
+
+
 def host_command(stack):
     path = stack.work / "compose.env"
     path.touch(mode=0o600)
@@ -29,9 +35,14 @@ def tables(stack):
 
 
 def source_sql(target):
-    sql = (ROOT / "migrations/migrate.sql").read_text()
-    if target < 15:
-        sql = sql.split(f"SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = {target + 1})", 1)[0]
+    if not 1 <= target <= SCHEMA_TARGET:
+        raise ValueError(f"unsupported fixture schema {target}")
+    sql = (MIGRATIONS / "migrate.sql").read_text()
+    if target < SCHEMA_TARGET:
+        boundary = f"SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = {target + 1})"
+        sql, marker, _ = sql.partition(boundary)
+        if not marker:
+            raise ValueError(f"missing migration boundary after fixture schema {target}")
         sql += "COMMIT;\n"
     return sql.replace("\\ir ", "\\i /migrations/")
 
@@ -53,7 +64,7 @@ def fresh(stack):
     try:
         stack.run(*admin)
         stack.run("up", "-d", "--wait", SERVE, timeout=180)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
+        assert stack.sql("-c", HISTORY).splitlines() == TARGET_HISTORY
         assert stack.sql("-c", INVENTORY["pointer"]) == "|0"
         stack.run("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "db-maintenance", "-ec",
                   'for receipt in /backups/pg*/receipt.json; do if [ -f "$receipt" ]; then exit 1; fi; done')
@@ -66,9 +77,15 @@ def fresh(stack):
 def automatic_schema(stack, version, digest, original):
     stack.provision(migrate=False)
     stack.capture("exec", "-T", "postgres", *PSQL, "-f", "/dev/stdin", input=source_sql(version))
+    source_history = list(map(str, range(1, version + 1)))
+    assert stack.sql("-c", HISTORY).splitlines() == source_history
     # An independently backed up catalog row must survive even without a published generation.
     stack.sql("-c", "INSERT INTO rfc.generations(parser_version,index_version) VALUES ('fixture','fixture')")
     stack.sql("-c", f"INSERT INTO rfc.blobs(digest,byte_length) VALUES (decode('{digest}','hex'),{len(original)})")
+    draft_id = None
+    if version == 15:
+        draft_id = int(stack.sql("-c", "SELECT pg_advisory_xact_lock(-1::bigint); "
+                                 "SELECT rfc.draft_begin(0)").splitlines()[-1])
     expected = tables(stack)
     if version == 11:
         rejected(stack.command("up", "-d", "--wait", SERVE), stack.env, "db-maintenance")
@@ -90,7 +107,7 @@ def automatic_schema(stack, version, digest, original):
         rejected(stack.command("up", "-d", "--wait", SERVE), stack.env, "db-maintenance")
         assert 'relation "policy_state" already exists' in maintenance_logs(stack)
         stack.run("up", "-d", "--no-deps", "--wait", "postgres")
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, version + 1)))
+        assert stack.sql("-c", HISTORY).splitlines() == source_history
         assert tables(stack) == expected
         stack.sql("-c", "DROP TABLE rfc.policy_state")
         stack.run("stop", "postgres")
@@ -135,10 +152,15 @@ else:
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
     else:
         stack.run("up", "-d", "--wait", SERVE, timeout=240)
-    assert f"application schema {version} to 15" in maintenance_logs(stack)
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
+    completion = f"Database prepared: PostgreSQL 19 to 19, application schema {version} to {SCHEMA_TARGET}"
+    assert completion in maintenance_logs(stack).splitlines(), f"Missing maintenance log: {completion}"
+    assert stack.sql("-c", HISTORY).splitlines() == TARGET_HISTORY
     assert stack.sql("-c", "SELECT parser_version FROM rfc.generations") == "fixture"
     assert tables(stack) == expected
+    if draft_id is not None:
+        assert stack.sql("-c", "SELECT g.id,g.state,j.state FROM rfc.draft_generations g "
+                         "JOIN rfc.draft_jobs j ON j.generation_id=g.id") == f"{draft_id}|building|building"
+        assert stack.sql("-c", "SELECT generation_id,publication_sequence FROM rfc.draft_active_generation") == "|0"
     backups = completed_backup(stack)
     assert backups
     postgres = stack.capture("ps", "-q", "postgres")
@@ -212,7 +234,7 @@ pg_restore --exit-on-error --single-transaction -d rfc /tmp/source.dump
         assert control() == source
     source = control()
     assert stack.sql("-c", "SHOW server_version").startswith("19.")
-    assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
+    assert stack.sql("-c", HISTORY).splitlines() == TARGET_HISTORY
     assert stack.sql("-c", INVENTORY["readable"]).splitlines() == ["1", "2"]
     assert stack.sql("-c", INVENTORY["pointer"]) == "2|2"
     assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "1"
@@ -371,10 +393,10 @@ def main():
     parser.add_argument("--baseline-serve-image", help="pinned schema-13 Serve image for the historical replay")
     parser.add_argument("--baseline-sync-image", help="pinned schema-13 Sync image for the historical replay")
     parser.add_argument("--schema14-image-prefix", help="schema-14 Serve and Sync images for --case online")
-    parser.add_argument("--case", action="append",
-                        choices=("fresh", "9", "10", "11", "12", "13", "14", "pg18-docker", "pg18-custom", "online"))
+    default_cases = ("fresh", *map(str, SCHEMA_SOURCES), "pg18-docker", "pg18-custom")
+    parser.add_argument("--case", action="append", choices=(*default_cases, "online"))
     args = parser.parse_args()
-    selected = set(args.case or ("fresh", "9", "10", "11", "12", "13", "14", "pg18-docker", "pg18-custom"))
+    selected = set(args.case or default_cases)
     if "online" in selected and not args.schema14_image_prefix:
         parser.error("--case online requires matching --schema14-image-prefix images")
     docker = ["docker", "--context", args.context]
@@ -423,7 +445,7 @@ def main():
                         for service in ("db-maintenance", "serve-schema-preflight", "sync-config-preflight")
                     }}))
                     automatic_online(stack, archive, args.baseline_serve_image, args.baseline_sync_image)
-            for version in (9, 10, 11, 12, 13, 14):
+            for version in SCHEMA_SOURCES:
                 if str(version) not in selected:
                     continue
                 case = work / f"{work.name}-schema{version}"

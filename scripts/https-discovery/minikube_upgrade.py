@@ -9,7 +9,7 @@ import secrets
 import subprocess
 import tempfile
 
-from automatic_upgrade import source_sql
+from automatic_upgrade import SCHEMA_TARGET, source_sql
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
         mounts = [("data", "/var/lib/postgresql"), ("backups", "/backups"),
                   ("mirror", "/mirror"), ("scratch", "/tmp"), ("passwords", "/run/secrets")]
         return {"name": name, "image": args.image, "imagePullPolicy": "Never", "command": command,
-                "env": [{"name": "RFC_STORAGE_SCHEMA_TARGET", "value": "16"}],
+                "env": [{"name": "RFC_STORAGE_SCHEMA_TARGET", "value": str(SCHEMA_TARGET)}],
                 "securityContext": {"runAsUser": uid, "runAsGroup": uid,
                     "readOnlyRootFilesystem": True, "allowPrivilegeEscalation": False,
                     "capabilities": {"drop": ["ALL"], "add": ["CHOWN"] if uid == 0 else []}},
@@ -67,13 +67,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as scratch, m.cluster(m.TARGET, 19,
     m.sql(db, "INSERT INTO rfc.generations(parser_version,index_version) VALUES ('minikube','fixture')")
     assert m.get_history(db) == list(range(1, 13))
 """
-    check = load + """
+    check = load + f"""
 with tempfile.TemporaryDirectory(dir="/tmp") as scratch, m.cluster(m.TARGET, 19, Path(scratch) / "peer") as db:
-    assert m.get_history(db) == list(range(1, 17))
+    assert m.get_history(db) == list(range(1, {SCHEMA_TARGET} + 1))
     assert m.sql(db, "SELECT parser_version FROM rfc.generations").strip() == "minikube"
     assert m.inventory(db)["pointer"] == "|0\\n"
 assert len(list(m.BACKUPS.glob("*/receipt.json"))) == 1
-print("Minikube schema 12 to 15, restore verification and repeated startup passed")
+print("Minikube schema 12 to {SCHEMA_TARGET}, restore verification and repeated startup passed")
 """
     live = load + f"""
 import select
