@@ -94,7 +94,9 @@ def exchange(address, port, context, name, arguments, *, report_unavailable=Fals
 
 
 def main():
-    index, duration = map(int, sys.argv[1:])
+    index, duration = map(int, sys.argv[1:3])
+    draft = sys.argv[3] if len(sys.argv) > 3 else None
+    workload = (("draft_get", {"id": draft}), ("draft_list", {"series": draft[:-3]})) if draft else MIX
     context = ssl.create_default_context(cafile="/capacity-ca.crt")
     gate = Path("/capacity-gate/go")
     print("ready", flush=True)
@@ -103,7 +105,7 @@ def main():
         assert time.monotonic() < deadline, "load client start deadline"
         time.sleep(0.025)
     mode = gate.read_text().strip()
-    assert mode in {"mixed", "admission", "comparison", "search", "byte-search"}
+    assert mode in {"mixed", "admission", "comparison", "search", "byte-search", "draft-comparison"}
     if mode == "admission":
         records = [exchange("test-proxy", 8443, context, *MIX[1])]
     else:
@@ -119,7 +121,8 @@ def main():
                                   report_unavailable=mode == "byte-search")
                 record[0] = label
             else:
-                record = exchange("test-proxy", 8443, context, *MIX[index % len(MIX)])
+                record = exchange("test-proxy", 8443, context, *workload[index % len(workload)],
+                                  report_unavailable=mode == "draft-comparison")
             if tick >= started + warmup:
                 records.append(record)
             index += 1

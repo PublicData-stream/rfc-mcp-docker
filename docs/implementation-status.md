@@ -2738,3 +2738,55 @@ The first format-8 Minikube restore stopped before PostgreSQL initialization.
 The fixture now creates and assigns the restore directory to the database
 user before mounting it. The full replay then restored the format-8 pair
 and reopened the same Draft catalog.
+
+## Internet-Draft Phase 14
+
+Schema 19 adds durable delivery for authenticated Draft publication and
+rollback notifications. Sync preserves the independent Draft sequence and
+replays the historical journal. Serve verifies each event against committed
+database state while retaining database-backed reads and the current rights
+fence. Draft acquisition yields to RFC jobs and defers under disk pressure.
+An enabled Draft sampler reports incomplete refreshes and warns after 24
+hours without verified coverage. Serve can continue using a previously
+published format-8 generation. [Draft exposure](deployment.md#internet-draft-exposure) ·
+[Private notifications](control.md#draft-publication-notifications) ·
+[Paired recovery](publication.md#backup-and-restore)
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and HTTP | Passed formatting, frozen build, workspace and all-feature tests and Clippy, docs, the MCP wire gate, and the 258-case HTTP mutation suite. A focused test confirmed that a Draft worker ignoring cancellation is reaped at the five-second timeout. |
+| Rootful Compose | The populated schema-18 fixture kept both pointers, retained generations, a ready Draft, a checkpoint and mixed restrictions. The interrupted migration left schema 18 intact. Retry replayed both historical Draft events and recovered after terminating the Sync leader backend. A restored pair replayed a newer restriction before Serve reopened. A capped mirror produced a staging `ENOSPC`, which rolled back the transaction. Staging then succeeded on the normal mirror. |
+| Minikube schema 18 to 19 | A disposable rootless profile verified the paired backup of a populated source schema, kept a building Draft generation, and passed repeated startup. |
+| Rootful Phases 0 and 13 | Passed image and runtime isolation checks, all six Draft tools, original-byte reads, corrupt-original handling, cursor fencing, buffered revocation, and ordered ledger replay. |
+| Rootless Compose | Passed the schema-18 upgrade and replay, stopped-receiver retry, stable RFC reads and cursor, leader recovery, coordinator-contention rollback retry, and paired restore. Filling the private spool to just above the RFC floor deferred Draft acquisition before it opened a window. The local CI runner also verified acknowledgment replay and a signed rollback acknowledgment. |
+| Rootless Minikube mixed-corpus replay | Passed fresh and populated storage, shared CAS and GC, retained RFC reads, reviewed Draft staging, scoped Draft exposure, and format-7 and format-8 restore. Replayed newer denials before reopening ingress. |
+
+The Phase 14 Compose case is part of native amd64 and arm64 CI. The
+disposable local runs used the same pinned native image set. The
+`scripts/phase8/capacity.py --draft-comparison` probe runs paired
+10,000-RFC fixtures at 1, 4, 16, and 32 clients. The mixed profile adds
+a Draft client and three bounded staging attempts during each sampled
+interval. Both profiles use the same durable RFC retry window. An early
+run started with the ordinary RFC scheduler active and saw the shared
+coordinator defer Draft staging.
+
+| Concurrent RFC clients | RFC-only successful calls | Mixed successful RFC calls | RFC-only search p95 (ms) | Mixed RFC search p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 55 | 55 | 91.40 | 91.02 |
+| 4 | 220 | 220 | 91.60 | 93.81 |
+| 16 | 777 | 761 | 142.83 | 157.03 |
+| 32 | 1,071 | 1,072 | 186.77 | 199.36 |
+
+Every RFC tool made progress at each tier and the stack recovered after
+the load drained. Both profiles stayed within eight Serve database
+sessions and two regex workers. Peak sampled Serve memory was 10.96 MiB
+for RFC-only and 12.50 MiB for mixed traffic. Mixed staging finished in 0.148–1.919 seconds across
+12 attempts. At 32 clients, the mixed run recorded 422 HTTP 429 responses
+and 266 resource-limit responses from RFC calls. An earlier saturated
+trial also recorded an RFC table availability error and a Draft staging
+deferral while the rights fence was in use. The comparison records both
+outcomes separately from successes.
+
+The local evidence covers synthetic reads, staging, and recovery.
+Concurrent live RFC and Draft acquisition and production capacity remain
+Phase 15 qualification.

@@ -71,7 +71,7 @@ def sample(stack, *, include_companions=True):
             "db_readers": readers, "sync_pending": pending, "sync_running": running}
 
 
-def clients(stack, work, count, mode):
+def clients(stack, work, count, mode, *, draft_revision=None, on_start=None):
     with tempfile.TemporaryDirectory(prefix="capacity-gate-", dir=work) as gate_dir:
         gate = Path(gate_dir)
         gate.chmod(0o755)
@@ -79,7 +79,8 @@ def clients(stack, work, count, mode):
         measurements = []
         try:
             starting = []
-            for index in range(count):
+            total = count + int(draft_revision is not None)
+            for index in range(total):
                 name = f"{stack.name}-load-{index}"
                 command = [*stack.docker, "run", *phase7.phase0.local_image_args(), "--rm", "--name", name,
                            "--network", f"{stack.name}_test_edge", "--read-only",
@@ -88,10 +89,12 @@ def clients(stack, work, count, mode):
                            "-v", f"{HERE / 'load_client.py'}:/client.py:ro",
                            "-v", f"{stack.ca}:/capacity-ca.crt:ro", "-v", f"{gate}:/capacity-gate:ro",
                            f"{stack.prefix}-fixtures", "-B", "/client.py", str(index), str(SECONDS)]
+                if index == count:
+                    command.append(draft_revision)
                 clients[name] = subprocess.Popen(command, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, text=True)
                 starting.append(name)
-                if len(starting) == 4 or index + 1 == count:
+                if len(starting) == 4 or index + 1 == total:
                     for pending in starting:
                         client = clients[pending]
                         assert select.select([client.stdout], [], [], 45)[0], (
@@ -102,17 +105,13 @@ def clients(stack, work, count, mode):
             temporary = gate / "start"
             temporary.write_text(mode)
             temporary.replace(gate / "go")
-            deadline = time.monotonic() + SECONDS + 23
-            while any(client.poll() is None for client in clients.values()):
-                assert time.monotonic() < deadline, "load worker completion timeout"
-                measurements.append(sample(stack, include_companions=mode not in {"comparison", "search", "byte-search"}))
-                time.sleep(0.35)
-            records = []
-            for client in clients.values():
-                stdout, stderr = client.communicate(timeout=4)
-                assert client.returncode == 0, stderr
-                records.extend(json.loads(stdout))
-            return records, measurements
+            if on_start:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(on_start)
+                    records, samples = collect_clients(stack, clients, mode, measurements)
+                    future.result()
+                    return records, samples
+            return collect_clients(stack, clients, mode, measurements)
         finally:
             active = [name for name, client in clients.items() if client.poll() is None]
             if active:
@@ -127,6 +126,20 @@ def clients(stack, work, count, mode):
                     except subprocess.TimeoutExpired:
                         client.kill()
                         client.communicate()
+
+
+def collect_clients(stack, clients, mode, measurements):
+    deadline = time.monotonic() + SECONDS + 23
+    while any(client.poll() is None for client in clients.values()):
+        assert time.monotonic() < deadline, "load worker completion timeout"
+        measurements.append(sample(stack, include_companions=mode not in {"comparison", "search", "byte-search"}))
+        time.sleep(0.35)
+    records = []
+    for client in clients.values():
+        stdout, stderr = client.communicate(timeout=4)
+        assert client.returncode == 0, stderr
+        records.extend(json.loads(stdout))
+    return records, measurements
 
 
 def shared_source(stack):
@@ -437,11 +450,19 @@ def run_profile(root, args, publication_driver, search_driver, size):
                 plans[label] = result["result"]
         if args.byte_index:
             phase4.seal_fixture_index(seed)
+        if args.draft_comparison:
+            import draft_comparison
+            revision, driver = draft_comparison.seed(seed, work, args.image_prefix)
         dump(seed.command(), seed.env, work / "fixture.dump")
         seed.run("stop", "fixtures", "postgres", timeout=50)
         with phase7.deployment(work, seed, args.image_prefix) as stack:
             stack.start()
             stack.sql("-c", "ANALYZE")
+            if args.draft_comparison:
+                import sys
+                return {"rfc_count": size, "draft_comparison": draft_comparison.measure(
+                    stack, work, revision, driver, capacity=sys.modules[__name__],
+                )}
             if args.byte_index:
                 return {"rfc_count": size, "byte_search": byte_capacity(stack, work, args.byte_profile),
                         "query_plans": plans,
@@ -476,6 +497,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-serve-image", help="compare an existing dedicated-session Serve image")
     parser.add_argument("--pool-trials", type=int, default=3)
+    parser.add_argument("--draft-comparison", action="store_true")
     parser.add_argument("--byte-index", action="store_true", help="compare the byte-index search profiles")
     parser.add_argument("--byte-profile", action="append",
                         choices=("legacy_fallback", "legacy_index", "conservative", "expanded", "expanded_fallback"),
@@ -483,6 +505,8 @@ def main():
     parser.add_argument("--native-search-only", action="store_true", help="measure native and hybrid search")
     parser.add_argument("--search-baseline-image", help="pinned pre-change Serve image for the search comparison")
     args = arguments(parser)
+    if args.draft_comparison and (args.byte_index or args.native_search_only or args.baseline_serve_image):
+        parser.error("--draft-comparison selects a separate benchmark")
     if args.byte_index and (args.native_search_only or args.baseline_serve_image):
         parser.error("--byte-index selects a separate benchmark")
     if args.byte_profile and not args.byte_index:
@@ -499,9 +523,9 @@ def main():
         docker = ["docker", "--context", args.context]
         phase3.fixture_driver(docker, args.image_prefix, publication)
         phase4.search_driver(docker, args.image_prefix, search, False)
-        sizes = (10000,) if args.byte_index else (1000,) if args.baseline_serve_image else (1000, 10000)
+        sizes = (10000,) if args.byte_index or args.draft_comparison else (1000,) if args.baseline_serve_image else (1000, 10000)
         reports = [run_profile(root, args, publication, search, size) for size in sizes]
-    filename = ("byte-index-selected-capacity.json" if args.byte_profile else
+    filename = ("draft-capacity.json" if args.draft_comparison else "byte-index-selected-capacity.json" if args.byte_profile else
                 "byte-index-capacity.json" if args.byte_index else "search-capacity.json" if args.native_search_only
                 else "pool-comparison.json" if args.baseline_serve_image else "capacity.json")
     (args.evidence / filename).write_text(json.dumps({

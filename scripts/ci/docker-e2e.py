@@ -45,6 +45,7 @@ CASE_FIXTURES = {
     "phase11": ("draft-fixture",),
     "phase12": ("draft-fixture",),
     "phase13": ("draft-fixture",),
+    "phase14": ("publication-fixture", "draft-fixture"),
 }
 ARCH_NAMES = {"x86_64": "amd64", "aarch64": "arm64", "amd64": "amd64", "arm64": "arm64"}
 

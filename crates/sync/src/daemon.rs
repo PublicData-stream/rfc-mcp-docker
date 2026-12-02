@@ -859,3 +859,29 @@ async fn dispatch_draft(
     });
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preemption_reaps_a_draft_worker_that_ignores_cancellation() {
+        let stop = Shutdown::new();
+        let worker_stop = stop.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (released, owns_resource) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            started.send(()).unwrap();
+            worker_stop.cancelled().await;
+            std::future::pending::<()>().await;
+            let _ = released.send(());
+        });
+        ready.await.unwrap();
+        let mut draft = Some((stop, worker));
+        timeout(Duration::from_secs(7), stop_draft(&mut draft))
+            .await
+            .unwrap();
+        assert!(draft.is_none());
+        assert!(owns_resource.await.is_err());
+    }
+}
