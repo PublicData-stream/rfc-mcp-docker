@@ -2,13 +2,16 @@
 
 use crate::{
     blob::{BlobReader, BlobWriter},
+    draft_policy::{Approval, Operation},
     postgres::{Result, mirror_root},
 };
 use rfc_core::{BlobDigest, ByteRange, DraftFormat, DraftRevisionId, GenerationId};
 use serde_json::Value;
+use std::io::Read;
 use tokio_postgres::{Client, GenericClient};
 
-pub const MANIFEST_FORMAT: i32 = 6;
+pub const LEGACY_MANIFEST_FORMAT: i32 = 6;
+pub const MANIFEST_FORMAT: i32 = 7;
 
 // Format 6 includes a fixed sequence of arrays. The last array is the
 // complete transitive source, metadata, relationship, and rights evidence.
@@ -21,7 +24,7 @@ pub async fn manifest(db: &impl GenericClient, generation: GenerationId) -> Resu
             .await?
             .try_get(0)?,
     )?;
-    if payload[0].as_i64() != Some(i64::from(MANIFEST_FORMAT))
+    if !matches!(payload[0].as_i64(), Some(6 | 7))
         || payload[1].as_str() != Some("internet-draft")
         || payload[2].as_i64() != Some(id)
     {
@@ -51,7 +54,7 @@ impl DraftManifest {
                 &[&i64::try_from(generation.get())?],
             )
             .await?;
-        if stored.try_get::<_, i32>(0)? != MANIFEST_FORMAT
+        if Some(i64::from(stored.try_get::<_, i32>(0)?)) != actual.payload[0].as_i64()
             || stored.try_get::<_, &[u8]>(1)? != actual.bytes
             || stored.try_get::<_, &[u8]>(2)? != actual.digest.as_bytes()
         {
@@ -142,6 +145,7 @@ impl<'a> DraftReadGuard<'a> {
 
     /// Reads a known exact range in a private fixture. This guard never
     /// authorizes public disclosure from the Phase 10 rights receipts.
+    #[cfg(feature = "phase3-fixtures")]
     pub async fn read_range(
         &self,
         revision: &DraftRevisionId,
@@ -171,5 +175,391 @@ impl<'a> DraftReadGuard<'a> {
             return Err("Draft range exceeds original byte length".into());
         }
         Ok(self.mirror.read_range(digest, range, limit)?)
+    }
+}
+
+struct AuthorizedMember {
+    approval: Approval,
+    digest: BlobDigest,
+    denied: i32,
+    indexes: Option<Value>,
+}
+
+pub struct DraftExcerpt {
+    pub bytes: Vec<u8>,
+    pub range: ByteRange,
+    pub notices: Vec<(ByteRange, Vec<u8>)>,
+    pub attribution: String,
+    pub source_url: String,
+    pub license: crate::policy::License,
+}
+
+impl DraftReadGuard<'_> {
+    pub fn worker_fence(&self) -> Result<std::fs::File> {
+        Ok(self._fence.try_clone()?)
+    }
+
+    pub async fn rights_epoch(&self) -> Result<i64> {
+        Ok(self
+            .tx
+            .query_one(
+                "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
+    /// Invoke the buffered response handoff under the common rights fence.
+    pub async fn authorize_response<T>(
+        self,
+        epoch: i64,
+        handoff: impl FnOnce() -> T,
+    ) -> Result<Option<T>> {
+        let allowed = self
+            .tx
+            .query_one("SELECT rfc.draft_response_allowed($1)", &[&epoch])
+            .await?
+            .try_get::<_, bool>(0)?;
+        let response = allowed.then(handoff);
+        self.tx.commit().await?;
+        Ok(response)
+    }
+
+    async fn authorized_member(
+        &self,
+        id: &DraftRevisionId,
+        format: DraftFormat,
+        operation: Operation,
+    ) -> Result<Option<AuthorizedMember>> {
+        let Some(row) = self
+            .tx
+            .query_opt(
+                "SELECT p.decision::text, p.identity::bytea,a.digest::bytea,a.byte_length::bigint,
+                    rfc.draft_denied(m.name,m.revision), m.indexes::text, m.operations
+             FROM rfc.draft_policy_members m
+             JOIN rfc.draft_generations g ON g.id=m.generation_id AND g.manifest_format=7
+             JOIN rfc.draft_generation_artifacts a_member USING (generation_id,name,revision,format)
+             JOIN rfc.draft_artifact_versions a ON a.identity=a_member.artifact
+             JOIN rfc.draft_policy_approvals p ON p.identity=m.approval
+             JOIN rfc.blobs b ON b.digest=a.digest AND b.integrity_state='verified'
+             WHERE (m.generation_id,m.name,m.revision,m.format)=($1,$2,$3,$4)",
+                &[
+                    &i64::try_from(self.generation.get())?,
+                    &id.name().as_str(),
+                    &i16::from(id.revision().get()),
+                    &format.extension(),
+                ],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let approval: Approval = serde_json::from_str(row.try_get(0)?)?;
+        approval.validate()?;
+        let digest = BlobDigest::from_bytes(row.try_get::<_, &[u8]>(2)?.try_into()?);
+        if approval.identity()?.as_bytes().as_slice() != row.try_get::<_, &[u8]>(1)?
+            || approval.digest != digest.to_string()
+            || approval.revision != id.to_string()
+            || approval.format != format.extension()
+            || approval.byte_length != row.try_get::<_, i64>(3)?
+        {
+            return Err("Draft approval differs from its sealed member".into());
+        }
+        let sealed: i32 = row.try_get(6)?;
+        if sealed & approval.mask() != sealed {
+            return Err("Draft sealed operations exceed its approval".into());
+        }
+        let denied = row.try_get::<_, i32>(4)? | !sealed;
+        if !approval.permits(Operation::Retention, denied) || !approval.permits(operation, denied) {
+            return Ok(None);
+        }
+        let indexes = row
+            .try_get::<_, Option<&str>>(5)?
+            .map(serde_json::from_str)
+            .transpose()?;
+        Ok(Some(AuthorizedMember {
+            approval,
+            digest,
+            denied,
+            indexes,
+        }))
+    }
+
+    fn verified_bytes(&self, member: &AuthorizedMember) -> Result<Vec<u8>> {
+        let expected = usize::try_from(member.approval.byte_length)?;
+        let file = self.mirror.open_blob(member.digest)?;
+        let mut bytes = Vec::new();
+        file.take(expected as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() != expected || BlobDigest::hash(&bytes) != member.digest {
+            return Err("Draft original differs from its verified digest".into());
+        }
+        Ok(bytes)
+    }
+
+    pub async fn disclosure(
+        &self,
+        id: &DraftRevisionId,
+        format: DraftFormat,
+        operation: Operation,
+        range: Option<ByteRange>,
+        budget: usize,
+    ) -> Result<Option<DraftExcerpt>> {
+        if !matches!(
+            operation,
+            Operation::FullReproduction | Operation::Pagination | Operation::Excerpt
+        ) {
+            return Err("unsupported Draft text delivery operation".into());
+        }
+        let Some(member) = self.authorized_member(id, format, operation).await? else {
+            return Ok(None);
+        };
+        let whole = operation == Operation::FullReproduction;
+        let complete =
+            ByteRange::new(0, member.approval.byte_length).ok_or("invalid Draft length")?;
+        let range = match (operation, range) {
+            (Operation::FullReproduction, None) => complete,
+            (Operation::Pagination | Operation::Excerpt, Some(range))
+                if range.start() < range.end() && range.fits(complete.end()) =>
+            {
+                range
+            }
+            _ => return Err("invalid Draft delivery range".into()),
+        };
+        let grant = if operation == Operation::Excerpt {
+            let Some(grant) = member.approval.quote(range) else {
+                return Ok(None);
+            };
+            Some(grant)
+        } else {
+            None
+        };
+        let mut spans = std::collections::BTreeSet::new();
+        if !whole {
+            spans.extend(
+                member
+                    .approval
+                    .notices
+                    .iter()
+                    .map(|notice| (notice.start_byte, notice.end_byte)),
+            );
+            if let Some(grant) = grant {
+                spans.extend(
+                    grant
+                        .notices
+                        .iter()
+                        .map(|notice| (notice.start_byte, notice.end_byte)),
+                );
+            }
+        }
+        let filename = id.filename(format);
+        let source_url = format!("https://www.ietf.org/archive/id/{filename}");
+        let raw_cost = (range.end() - range.start())
+            + spans
+                .iter()
+                .map(|(start, end)| (end - start) as u64)
+                .sum::<u64>();
+        let license = grant.map_or_else(
+            || member.approval.license.clone(),
+            |grant| grant.license.clone(),
+        );
+        // JSON can escape a single input byte into six bytes.
+        let upper_bound = raw_cost.saturating_mul(6).saturating_add(
+            (512 * (spans.len() + 1)
+                + 6 * member.approval.attribution.len()
+                + source_url.len()
+                + serde_json::to_vec(&license)?.len()) as u64,
+        );
+        if upper_bound > budget as u64 {
+            return Ok(None);
+        }
+        let bytes = self.verified_bytes(&member)?;
+        let notices = spans
+            .into_iter()
+            .map(|(start, end)| {
+                let range = ByteRange::new(start, end).ok_or("invalid Draft notice range")?;
+                Ok((
+                    range,
+                    range
+                        .select(&bytes)
+                        .ok_or("invalid Draft notice range")?
+                        .to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(DraftExcerpt {
+            bytes: range
+                .select(&bytes)
+                .ok_or("invalid Draft delivery range")?
+                .to_vec(),
+            range,
+            notices,
+            attribution: member.approval.attribution,
+            source_url,
+            license,
+        }))
+    }
+
+    /// Inputs are available only for an authorized body predicate. The caller
+    /// keeps the generation guard through worker cleanup and response handoff.
+    pub async fn search_bytes(&self, id: &DraftRevisionId) -> Result<Option<Vec<u8>>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::InternalSearch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(self.verified_bytes(&member).ok())
+    }
+
+    pub async fn permits_match_coordinates(&self, id: &DraftRevisionId) -> Result<bool> {
+        Ok(self
+            .authorized_member(id, DraftFormat::Txt, Operation::Metadata)
+            .await?
+            .is_some_and(|member| {
+                member
+                    .approval
+                    .permits(Operation::InternalSearch, member.denied)
+            }))
+    }
+
+    pub async fn heading(
+        &self,
+        id: &DraftRevisionId,
+        ordinal: usize,
+        budget: usize,
+    ) -> Result<Option<DraftExcerpt>> {
+        let Some(structure) = self.structure(id).await? else {
+            return Ok(None);
+        };
+        let heading = &structure["sections"][ordinal]["heading"];
+        let Some(range) = heading[0]
+            .as_i64()
+            .zip(heading[1].as_i64())
+            .and_then(|(start, end)| ByteRange::new(start, end))
+        else {
+            return Ok(None);
+        };
+        self.disclosure(
+            id,
+            DraftFormat::Txt,
+            Operation::Excerpt,
+            Some(range),
+            budget,
+        )
+        .await
+    }
+
+    pub async fn exact_contains(
+        &self,
+        id: &DraftRevisionId,
+        needle: &[u8],
+    ) -> Result<Option<bool>> {
+        if needle.is_empty() {
+            return Err("Draft exact search requires a nonempty term".into());
+        }
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::InternalSearch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.verified_bytes(&member).ok() else {
+            return Ok(None);
+        };
+        let grams = member
+            .indexes
+            .as_ref()
+            .filter(|index| index["version"] == 1)
+            .and_then(|index| index["trigrams"].as_array());
+        if let Some(grams) = grams {
+            let missing = needle.windows(3).any(|term| {
+                let gram = crate::byte_index::gram(term.try_into().expect("3 byte window"));
+                grams
+                    .binary_search_by_key(&i64::from(gram), |value| value.as_i64().unwrap_or(-1))
+                    .is_err()
+            });
+            if missing {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(
+            bytes.windows(needle.len()).any(|range| range == needle),
+        ))
+    }
+
+    /// Structure requires metadata disclosure and authorized processing of TXT.
+    pub async fn structure(&self, id: &DraftRevisionId) -> Result<Option<Value>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::Metadata)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !member
+            .approval
+            .permits(Operation::InternalSearch, member.denied)
+            || self.verified_bytes(&member).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(member.indexes.map(|index| serde_json::json!({
+            "coverage": index["structure"], "lines":index["lines"],
+            "sections":index["sections"].as_array().map(|sections| sections.iter()
+                .map(|section| serde_json::json!({
+                    "body":section["body"],"heading":section["heading"],"depth":section["depth"],
+                    "coverage":section["coverage"],
+                })).collect::<Vec<_>>()),
+        })))
+    }
+
+    pub async fn references(&self, id: &DraftRevisionId) -> Result<Option<Value>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::Metadata)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !member
+            .approval
+            .permits(Operation::InternalSearch, member.denied)
+            || self.verified_bytes(&member).is_err()
+        {
+            return Ok(None);
+        }
+        Ok(member.indexes.map(|index| {
+            serde_json::json!({
+                "coverage":index["reference_coverage"], "references":index["references"],
+            })
+        }))
+    }
+
+    pub async fn lexeme_contains(&self, id: &DraftRevisionId, term: &str) -> Result<Option<bool>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::InternalSearch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if self.verified_bytes(&member).is_err() {
+            return Ok(None);
+        }
+        let index = member.indexes.filter(|index| index["version"] == 1);
+        let Some(lexemes) = index.as_ref().and_then(|index| index["lexemes"].as_array()) else {
+            return Ok(None);
+        };
+        let lexemes = lexemes
+            .iter()
+            .map(|value| value.as_str().ok_or("invalid Draft lexeme"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(self
+            .tx
+            .query_one(
+                "SELECT CASE WHEN cardinality(tokens) = 1 THEN tokens[1] = ANY($1::text[]) END
+             FROM (SELECT tsvector_to_array(to_tsvector('pg_catalog.simple',$2)) AS tokens) q",
+                &[&lexemes, &term],
+            )
+            .await?
+            .try_get(0)?)
     }
 }

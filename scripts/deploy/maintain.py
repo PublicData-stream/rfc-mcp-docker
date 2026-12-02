@@ -61,6 +61,11 @@ ACQUISITION_INVENTORY = {
     "draft_correction_approvals": """SELECT to_jsonb(a) FROM rfc.draft_correction_approvals a
                                      ORDER BY name,revision,format,old_digest,new_digest""",
 }
+POLICY_INVENTORY = {
+    "draft_policy_approvals": "SELECT to_jsonb(p) FROM rfc.draft_policy_approvals p ORDER BY identity",
+    "draft_policy_restrictions": "SELECT to_jsonb(r) FROM rfc.draft_policy_restrictions r ORDER BY epoch",
+    "draft_policy_windows": "SELECT to_jsonb(w) FROM rfc.draft_policy_windows w ORDER BY started_us",
+}
 HISTORY = "SELECT version FROM rfc.schema_migrations ORDER BY version"
 PG_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C", "PGCONNECT_TIMEOUT": "5",
           "PGOPTIONS": "-c timezone=UTC -c statement_timeout=0 -c lock_timeout=5000"}
@@ -255,6 +260,8 @@ def inventory(socket, history=None):
         queries |= ACQUISITION_INVENTORY
     elif 13 in history:
         queries |= {name: ACQUISITION_INVENTORY[name] for name in ("rights_epoch", "rfc_restrictions")}
+    if 17 in history:
+        queries |= POLICY_INVENTORY
     files = {name: sql(socket, query) for name, query in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
@@ -431,7 +438,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 3 if 16 in history else 2 if 15 in history else 1,
+            "inventory_version": 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

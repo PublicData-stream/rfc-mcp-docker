@@ -28,8 +28,15 @@ struct Record {
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "corpus", deny_unknown_fields)]
 enum Target {
-    Rfc { number: i32, denied: i32 },
-    Draft { revision: String },
+    Rfc {
+        number: i32,
+        denied: i32,
+    },
+    Draft {
+        revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        denied: Option<i32>,
+    },
 }
 
 async fn read(db: &impl GenericClient) -> Result<Ledger> {
@@ -40,15 +47,30 @@ async fn read(db: &impl GenericClient) -> Result<Ledger> {
         )
         .await?
         .get::<_, i64>(0);
-    let rows = db.query(
+    let has_policy = db
+        .query_one(
+            "SELECT to_regclass('rfc.draft_policy_restrictions') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .try_get::<_, bool>(0)?;
+    let policy_rows = if has_policy {
+        " UNION ALL SELECT epoch,NULL,denied,name || '-' || lpad(revision::text,2,'0'),reason,review_ref FROM rfc.draft_policy_restrictions"
+    } else {
+        ""
+    };
+    let rows = db.query(&format!(
         "SELECT epoch,rfc_id::integer,denied,NULL::text AS draft,reason,review_ref FROM rfc.policy_restrictions
          UNION ALL SELECT epoch,NULL,NULL,name || '-' || lpad(revision::text,2,'0'),reason,review_ref
-         FROM rfc.draft_restrictions ORDER BY epoch LIMIT 8193", &[],
+         FROM rfc.draft_restrictions{policy_rows} ORDER BY epoch LIMIT 8193"), &[],
     ).await?;
     let mut records = Vec::with_capacity(rows.len());
     for row in rows {
         let target = if let Some(revision) = row.try_get::<_, Option<String>>(3)? {
-            Target::Draft { revision }
+            Target::Draft {
+                revision,
+                denied: row.try_get(2)?,
+            }
         } else {
             Target::Rfc {
                 number: row.try_get(1)?,
@@ -133,21 +155,26 @@ pub(super) async fn replay(expected: i64) -> Result<()> {
 async fn apply(tx: &Transaction<'_>, row: &Record) -> Result<i64> {
     let previous = row.epoch - 1;
     let epoch = match &row.target {
-        Target::Draft { revision } => {
+        Target::Draft { revision, denied } => {
             let id = DraftRevisionId::new(revision).ok_or("invalid ledger Draft revision")?;
-            if row.reason != "archive_removed" {
-                return Err("invalid Draft restriction reason".into());
+            let name = id.name().as_str();
+            let rev = i16::from(id.revision().get());
+            if let Some(mask) = denied {
+                tx.query_one(
+                    "SELECT rfc.deny_draft_rights($1,$2,$3,$4,$5,$6)",
+                    &[&name, &rev, mask, &row.reason, &row.reference, &previous],
+                )
+                .await?
+            } else {
+                if row.reason != "archive_removed" {
+                    return Err("invalid Draft restriction reason".into());
+                }
+                tx.query_one(
+                    "SELECT rfc.restrict_draft($1,$2,$3,$4)",
+                    &[&name, &rev, &row.reference, &previous],
+                )
+                .await?
             }
-            tx.query_one(
-                "SELECT rfc.restrict_draft($1,$2,$3,$4)",
-                &[
-                    &id.name().as_str(),
-                    &i16::from(id.revision().get()),
-                    &row.reference,
-                    &previous,
-                ],
-            )
-            .await?
         }
         Target::Rfc { number, denied } => {
             let rfc = RfcNumber::new(*number).ok_or("invalid ledger RFC number")?;

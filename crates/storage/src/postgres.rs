@@ -22,7 +22,7 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const SCHEMA_VERSIONS: [i32; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
 const READ_DEADLINE: Duration = Duration::from_secs(15);
@@ -255,6 +255,25 @@ impl RuntimeRole {
                         .split(',')
                         .map(move |privilege| format!("{name}:{privilege}"))
                 }),
+            );
+        }
+        if schema >= 17 && self == Self::Sync {
+            for relation in [
+                "draft_policy_approvals",
+                "draft_policy_windows",
+                "draft_policy_members",
+            ] {
+                grants.extend([format!("{relation}:SELECT"), format!("{relation}:INSERT")]);
+            }
+            grants.extend(
+                [
+                    "draft_policy_restrictions:SELECT",
+                    "draft_denied(text,smallint):EXECUTE",
+                    "deny_draft_rights(text,smallint,integer,text,text,bigint):EXECUTE",
+                    "draft_response_allowed(bigint):EXECUTE",
+                    "draft_policy_ranges_valid(jsonb,bigint):EXECUTE",
+                ]
+                .map(str::to_owned),
             );
         }
         grants
