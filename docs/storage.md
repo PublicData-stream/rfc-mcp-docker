@@ -133,3 +133,16 @@ Backfill tolerates pending and deferred digests. The index stores at most
 GC retires postings in bounded batches after the corresponding corpus
 references disappear. A deployment seal audit can retire an inconsistent
 derived record for rebuilding from the original. [Online deployment](deployment.md#upgrade-existing-volumes)
+
+### Draft rights and indexes
+
+Schema 17 preserves format-6 Draft manifests and introduces format 7
+for rights-reviewed daily candidates. Format 7 seals the window selection,
+the exact-artifact approval and derived index payload alongside source
+proofs. A member with an original requires a matching retention approval.
+Derived TXT indexes also require internal body search. The reader checks
+current operation denials and validates the original digest before taking
+an indexed predicate result. Index coverage can be unavailable or deferred
+at the original-byte parsing and posting limits. A paired backup checks
+the Draft seals, approvals, restriction records and window associations.
+[Exact Draft approvals](source-policy.md#exact-draft-approvals)

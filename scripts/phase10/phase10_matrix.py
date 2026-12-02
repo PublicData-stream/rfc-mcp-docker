@@ -281,7 +281,7 @@ def seed_rfc(seed, archive):
 
 
 def read_backup(stack, report, target):
-    summary = re.search(r"Verified backup: (pg19-schema(?:15|16)-[0-9TZ]+-[0-9a-f]+)", report)
+    summary = re.search(r"Verified backup: (pg19-schema(?:15|16|17)-[0-9TZ]+-[0-9a-f]+)", report)
     assert summary, report
     target.mkdir()
     with tempfile.TemporaryFile(dir=target) as stream:
@@ -292,7 +292,7 @@ def read_backup(stack, report, target):
         with tarfile.open(fileobj=stream) as backup:
             backup.extractall(target, filter="data")
     receipt = json.loads((target / "receipt.json").read_text())
-    assert receipt["inventory_version"] == (3 if receipt["history"][-1] >= 16 else 2)
+    assert receipt["inventory_version"] == (4 if receipt["history"][-1] >= 17 else 3 if receipt["history"][-1] >= 16 else 2)
 
 
 def clean_restore_mirror(stack):
@@ -371,7 +371,7 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
         mirror.mkdir()
         stack.env["RFC_MIRROR_DIR"] = str(mirror)
         stack.provision()
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 17)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 18)))
         assert stack.sql("-c", DRAFT) == "|0"
     upgraded = work / f"{work.name}-upgraded"
     upgraded.mkdir()

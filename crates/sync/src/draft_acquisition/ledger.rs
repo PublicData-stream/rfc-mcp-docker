@@ -177,10 +177,10 @@ async fn apply(tx: &Transaction<'_>, row: &Record) -> Result<i64> {
             }
         }
         Target::Rfc { number, denied } => {
-            let rfc = RfcNumber::new(*number).ok_or("invalid ledger RFC number")?;
+            RfcNumber::new(*number).ok_or("invalid ledger RFC number")?;
             tx.query_one(
                 "SELECT rfc.deny_source_rights($1,$2,$3,$4,$5)",
-                &[&rfc.get(), denied, &row.reason, &row.reference, &previous],
+                &[number, denied, &row.reason, &row.reference, &previous],
             )
             .await?
         }

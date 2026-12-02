@@ -11,9 +11,10 @@ use rfc_mcp_docker_sync::{
 };
 use rfc_storage::{
     draft::{DraftManifest, DraftReadGuard},
+    draft_policy::Operation,
     postgres::{Result, RuntimeRole, connect},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OLD: &[u8] = b"old test Draft\r\n\x0c\xff\n";
 const NEW: &[u8] = b"corrected test Draft\r\n\x0c\xff\n";
@@ -40,6 +41,68 @@ async fn main() -> Result<()> {
         }
         [command, args @ ..] if command == "acquisition" => {
             rfc_mcp_docker_sync::draft_acquisition::command(args).await?;
+        }
+        [flag, kind, sensitivity, mode, pattern] if flag == "--rg-worker" => {
+            if rfc_search::sandbox_worker(
+                pattern,
+                kind == "literal",
+                sensitivity == "sensitive",
+                mode == "multiline",
+            )
+            .is_err()
+            {
+                std::process::exit(125);
+            }
+        }
+        [command, generation_id, draft_id, length, term] if command == "research" => {
+            research(generation(generation_id)?, draft_id, length.parse()?, term).await?;
+        }
+        [command, generation_id, draft_id, token] if command == "resume" => {
+            let generation = generation(generation_id)?;
+            let revision = DraftRevisionId::new(draft_id).ok_or("invalid Draft revision")?;
+            let mut db = connect(RuntimeRole::Sync).await?;
+            let guard = DraftReadGuard::pinned(&mut db, generation).await?;
+            let epoch = guard.rights_epoch().await?;
+            let _ = rfc_search::draft::DraftCursorKey::new(&[12; 48]).resume_pagination(
+                token,
+                generation,
+                &revision,
+                epoch,
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            )?;
+            println!("continued");
+        }
+        [command, generation_id, draft_id] if command == "draft-token" => {
+            let generation = generation(generation_id)?;
+            let revision = DraftRevisionId::new(draft_id).ok_or("invalid Draft revision")?;
+            let mut db = connect(RuntimeRole::Sync).await?;
+            let guard = DraftReadGuard::pinned(&mut db, generation).await?;
+            let epoch = guard.rights_epoch().await?;
+            let range = ByteRange::new(0, 2);
+            if guard
+                .disclosure(
+                    &revision,
+                    DraftFormat::Txt,
+                    Operation::Pagination,
+                    range,
+                    16384,
+                )
+                .await?
+                .is_none()
+            {
+                return Err("Draft pagination is unavailable".into());
+            }
+            let token = rfc_search::draft::DraftCursorKey::new(&[12; 48]).pagination(
+                generation,
+                &revision,
+                epoch,
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 120,
+                2,
+            )?;
+            guard
+                .authorize_response(epoch, || println!("{token}"))
+                .await?
+                .ok_or("Draft response rights changed")?;
         }
         [command, expected, variant, extra @ ..] if command == "stage" => {
             println!("{}", stage(expected.parse()?, variant, extra).await?.get());
@@ -82,6 +145,83 @@ async fn main() -> Result<()> {
         _ => return Err("invalid phase 10 fixture arguments".into()),
     }
     Ok(())
+}
+
+async fn research(generation: GenerationId, id: &str, length: i64, term: &str) -> Result<()> {
+    use serde_json::json;
+    let revision = DraftRevisionId::new(id).ok_or("invalid Draft revision")?;
+    let mut db = connect(RuntimeRole::Sync).await?;
+    let guard = DraftReadGuard::pinned(&mut db, generation).await?;
+    let epoch = guard.rights_epoch().await?;
+    let range = ByteRange::new(0, length).ok_or("invalid Draft range")?;
+    let whole = guard
+        .disclosure(
+            &revision,
+            DraftFormat::Txt,
+            Operation::FullReproduction,
+            None,
+            65536,
+        )
+        .await?
+        .map(rfc_search::draft::encode);
+    let page = guard
+        .disclosure(
+            &revision,
+            DraftFormat::Txt,
+            Operation::Pagination,
+            Some(range),
+            65536,
+        )
+        .await?
+        .map(rfc_search::draft::encode);
+    let quote = guard
+        .disclosure(
+            &revision,
+            DraftFormat::Txt,
+            Operation::Excerpt,
+            Some(range),
+            65536,
+        )
+        .await?
+        .map(rfc_search::draft::encode);
+    let exact = guard.exact_contains(&revision, term.as_bytes()).await?;
+    let lexeme = guard.lexeme_contains(&revision, term).await?;
+    let structure = guard.structure(&revision).await?;
+    let (_send, mut recv) = tokio::sync::watch::channel(());
+    let matches = rfc_search::draft::regex(
+        &guard,
+        &revision,
+        term,
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        &mut recv,
+    )
+    .await?
+    .map(|ranges| {
+        ranges
+            .iter()
+            .map(|range| [range.start(), range.end()])
+            .collect::<Vec<_>>()
+    });
+    let token = if page.is_some() {
+        Some(
+            rfc_search::draft::DraftCursorKey::new(&[12; 48]).pagination(
+                generation,
+                &revision,
+                epoch,
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 60,
+                range.end(),
+            )?,
+        )
+    } else {
+        None
+    };
+    rfc_storage::fixture_boundary("draft_research_buffered");
+    let result = json!({"whole":whole,"page":page,"excerpt":quote,"exact":exact,"lexeme":lexeme,
+        "structure":structure,"matches":matches,"epoch":epoch,"cursor":token});
+    guard
+        .authorize_response(epoch, || println!("{result}"))
+        .await?
+        .ok_or_else(|| "Draft response rights changed".into())
 }
 
 async fn stage(expected: i64, variant: &str, extra: &[String]) -> Result<GenerationId> {

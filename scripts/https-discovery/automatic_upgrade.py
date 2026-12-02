@@ -83,9 +83,13 @@ def automatic_schema(stack, version, digest, original):
     stack.sql("-c", "INSERT INTO rfc.generations(parser_version,index_version) VALUES ('fixture','fixture')")
     stack.sql("-c", f"INSERT INTO rfc.blobs(digest,byte_length) VALUES (decode('{digest}','hex'),{len(original)})")
     draft_id = None
-    if version == 15:
+    if version >= 15:
         draft_id = int(stack.sql("-c", "SELECT pg_advisory_xact_lock(-1::bigint); "
                                  "SELECT rfc.draft_begin(0)").splitlines()[-1])
+    if version >= 16:
+        stack.sql("-c", "BEGIN; SELECT pg_advisory_xact_lock(-4::bigint); "
+                  "SELECT rfc.restrict_draft('draft-test-populated-upgrade',0::smallint,'fixture review',0); "
+                  "INSERT INTO rfc.draft_acquisition_windows VALUES (1,'{\"fixture\":true}'); COMMIT")
     expected = tables(stack)
     if version == 11:
         rejected(stack.command("up", "-d", "--wait", SERVE), stack.env, "db-maintenance")
@@ -161,6 +165,10 @@ else:
         assert stack.sql("-c", "SELECT g.id,g.state,j.state FROM rfc.draft_generations g "
                          "JOIN rfc.draft_jobs j ON j.generation_id=g.id") == f"{draft_id}|building|building"
         assert stack.sql("-c", "SELECT generation_id,publication_sequence FROM rfc.draft_active_generation") == "|0"
+    if version >= 16:
+        assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "1"
+        assert stack.sql("-c", "SELECT rfc.draft_denied('draft-test-populated-upgrade',0::smallint)") == "127"
+        assert stack.sql("-c", "SELECT state->>'fixture' FROM rfc.draft_acquisition_windows") == "true"
     backups = completed_backup(stack)
     assert backups
     postgres = stack.capture("ps", "-q", "postgres")

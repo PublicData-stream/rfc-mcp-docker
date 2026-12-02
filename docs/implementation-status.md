@@ -2653,3 +2653,37 @@ the second startup.
 Disposable rootless Minikube 1.39.0 on Kubernetes 1.37.0 verified the
 schema 12 to 16 backup and repeated startup. The historical schema 13
 to 14 check preserved the live PostgreSQL server and its reader.
+
+## Internet-Draft Phase 12
+
+Schema 17 adds exact revision-and-artifact approvals, operation-specific
+Draft denials under the existing rights epoch, and sealed format-7 Draft
+generations. The daily sampler can stage named, rights-approved originals
+privately after a stable verification window. Format-6 manifests remain
+readable as historical evidence. The five RFC tools retain their public
+contract. [Rights and operation matrix](source-policy.md#exact-draft-approvals) ·
+[Private staging](ingestion.md#daily-private-draft-staging) ·
+[Storage and indexing](storage.md#draft-rights-and-indexes)
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and MCP wire gate, all-feature Clippy and tests | Passed. The Draft cursor fixtures cover expiry, generation, exact revision, and rights epoch. The historical classifier tests cover a date boundary and require review for recognized legends. |
+| Native amd64 rootless Compose Phase 0 and Phase 5 | Passed MCP discovery and wire contracts, PostgreSQL TLS and roles, audited RFC exact-byte reads, buffered revocation, stale cursors, and worker confinement with Landlock ABI 11. |
+| PostgreSQL 19 fresh and repeated installation | Reached schema 17 on both runs. Sync accepted a valid notice span, rejected an out-of-bounds span, advanced an exact-revision denial, and rejected the earlier response epoch. |
+| Automatic Compose upgrade from populated schema 16 | Passed. Maintenance verified a paired backup, preserved the building Draft generation, checkpoint and existing restriction, then reopened Serve and repeated startup without another migration. |
+| Phase 12 rootless Compose | Passed a populated-schema-16 migration, a committed-checkpoint restart, repeated daily staging, exact CRLF/form-feed/non-UTF-8 and Unicode reads, notice-bearing pages and snippets, SQL and confined regex checks, response suppression during revocation, retained reads, denied rollback, and ordered ledger replay. |
+| Phase 10 rootless Compose | Passed legacy manifest and private Draft lifecycle checks, shared CAS reachability, paired mixed-corpus backup and restore, and RFC MCP parity on schema 17. |
+| Phase 11 rootless Compose | Passed restart, disagreement, removal, cooldown, correction, and ledger checks. The first replay injected metadata drift after the tracker had already sealed its facts. The corrected fixture injects drift in a separate window before the tracker recheck. |
+| Official two-revision replay | Both TXT/XML pairs agreed byte for byte, with stable closing inventory and revision-specific Datatracker evidence. The replay made 18 HTTPS starts and two metadata-only listings and compared 1,427,403 artifact bytes per transport. Each artifact produced a TLP 5.0 proposal awaiting review. The sampler left no originals in CAS or Draft indexes. |
+| Rootless Minikube | Passed fresh and populated upgrades, private format-7 staging and publication, RFC-to-Draft and Draft-to-RFC cursor invalidation, verified paired backup and restore, and newer mixed ledger replay before reopening Serve. |
+
+The first native Docker build reused an incompatible application cache and
+failed at Draft type imports. An isolated BuildKit builder compiled the
+pinned images together. The first Minikube pass restored the format-7
+pair and exposed an unsigned RFC identifier bound to a PostgreSQL integer
+during mixed ledger replay. The binding now uses the validated signed
+identifier, and the Compose case replays both kinds of entries.
+The deterministic Phase 12 Compose case is wired
+into the native CI matrix. Local qualification applies to the named sample
+scope. The source-policy matrix requires separate recorded approval for
+any official durable retention and each disclosure operation.

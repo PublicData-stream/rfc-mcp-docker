@@ -26,6 +26,14 @@ pub(super) struct Tracker {
     pub incomplete: bool,
 }
 
+#[derive(Serialize)]
+pub(super) struct Submission<'a> {
+    pub document: &'a str,
+    pub event: Option<&'a str>,
+    pub time: &'a str,
+    pub stream: Option<&'a str>,
+}
+
 impl Tracker {
     pub fn url(&self, revisions: &[DraftRevisionId]) -> Result<Option<Url>> {
         let Some(facet) = FACETS.get(self.facet) else {
@@ -194,47 +202,49 @@ impl Tracker {
     }
 
     pub fn has_submission(&self, id: &DraftRevisionId) -> bool {
-        let docs = self.facts_for("document");
-        let name = id.name().as_str();
-        let mut matches = docs.iter().filter(|doc| doc["name"] == name);
-        let Some(document) = matches.next() else {
-            return false;
-        };
-        if matches.next().is_some() || !document["resource_uri"].is_string() {
-            return false;
+        self.submission(id).is_some()
+    }
+
+    pub fn submission(&self, id: &DraftRevisionId) -> Option<Submission<'_>> {
+        let mut docs = self
+            .facts_for("document")
+            .iter()
+            .filter(|doc| doc["name"] == id.name().as_str());
+        let document = docs.next()?;
+        let document_uri = document["resource_uri"].as_str()?;
+        if docs.next().is_some() {
+            return None;
         }
         let revision = id.revision().to_string();
-        let events = self.facts_for("docevent");
-        let matching: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["doc"] == document["resource_uri"]
-                    && event["rev"] == revision
-                    && event["type"] == "new_revision"
-            })
-            .collect();
-        matching.len() == 1
-            && matching[0]["time"].as_str().is_some_and(|time| {
-                let Some(date) = time.get(..10) else {
-                    return false;
-                };
-                let Some(clock) = time.get(11..19) else {
-                    return false;
-                };
-                time.as_bytes().get(10) == Some(&b'T')
-                    && time
-                        .strip_suffix('Z')
-                        .and_then(|utc| utc.get(19..))
-                        .is_some_and(|tail| {
-                            tail.is_empty()
-                                || tail.strip_prefix('.').is_some_and(|fraction| {
-                                    !fraction.is_empty()
-                                        && fraction.len() <= 6
-                                        && fraction.bytes().all(|b| b.is_ascii_digit())
-                                })
-                        })
-                    && crate::inventory::valid_timestamp(&date.replace('-', "/"), clock)
-            })
+        let mut events = self.facts_for("docevent").iter().filter(|event| {
+            event["doc"] == document_uri
+                && event["rev"] == revision
+                && event["type"] == "new_revision"
+        });
+        let event = events.next()?;
+        let time = event["time"].as_str()?;
+        let date = time.get(..10)?;
+        let clock = time.get(11..19)?;
+        let utc = time.strip_suffix('Z')?;
+        let tail = utc.get(19..)?;
+        if events.next().is_some()
+            || time.as_bytes().get(10) != Some(&b'T')
+            || !(tail.is_empty()
+                || tail.strip_prefix('.').is_some_and(|fraction| {
+                    !fraction.is_empty()
+                        && fraction.len() <= 6
+                        && fraction.bytes().all(|b| b.is_ascii_digit())
+                }))
+            || !crate::inventory::valid_timestamp(&date.replace('-', "/"), clock)
+        {
+            return None;
+        }
+        Some(Submission {
+            document: document_uri,
+            event: event["resource_uri"].as_str(),
+            time,
+            stream: document["stream"].as_str(),
+        })
     }
 
     fn facts_for(&self, facet: &str) -> &[Value] {

@@ -304,3 +304,23 @@ release applies synthetic tombstones automatically in fixtures. Live
 marker recognition requires a corroborated official marker template.
 Suspected markers and source disagreement remain held for review.
 [Paired backup and rights replay](publication.md#backup-and-restore)
+
+### Daily private Draft staging
+
+Set `[ingestion.draft].stage_approved = true` to stage from successful
+daily windows, and record the sample’s transient-inspection basis in
+`inspection_review_ref`. Without staging, the sampler records only
+observations. Sync carries forward durable request and byte budgets.
+It verifies the named inventory, Datatracker submission evidence, and
+fresh HTTPS and rsync agreement before staging exact approved originals.
+A covered revision with no current exact retention approval can remain
+in the candidate with metadata and no original. Stale approvals and
+corrected bytes require fresh review.
+
+Use `draft status --json` for the current window and the candidate
+generation. Use `draft publish GENERATION --expect-sequence SEQUENCE`
+to promote a ready private Draft generation and
+`draft rollback GENERATION --expect-sequence SEQUENCE` to select a
+retained one. Both give effect to current denials and advance the Draft
+sequence. A successful later window replaces an unpromoted daily
+candidate through guarded discard. [Rights review](source-policy.md#exact-draft-approvals)

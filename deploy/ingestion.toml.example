@@ -41,3 +41,5 @@ batch_size = 32
 [ingestion.draft]
 enabled = false
 sample_revisions = []
+stage_approved = false
+# inspection_review_ref = "maintainer review reference for transient inspection of this sample"

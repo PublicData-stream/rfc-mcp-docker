@@ -93,6 +93,8 @@ pub(crate) struct Database {
 pub(crate) struct Draft {
     pub enabled: bool,
     pub sample_revisions: Vec<String>,
+    pub stage_approved: bool,
+    pub inspection_review_ref: Option<String>,
 }
 
 impl Default for SyncConfig {
@@ -283,6 +285,17 @@ impl SyncConfig {
     fn validate(&self) -> Result<()> {
         let i = &self.ingestion;
         let sample = &i.draft.sample_revisions;
+        if (i.draft.enabled && i.draft.inspection_review_ref.is_none())
+            || i.draft
+                .inspection_review_ref
+                .as_ref()
+                .is_some_and(|value| value.trim().is_empty() || value.len() > 1024)
+        {
+            return Err("official Draft sampling requires a bounded inspection_review_ref".into());
+        }
+        if i.draft.stage_approved && !i.draft.enabled {
+            return Err("approved Draft staging requires enabled sampling".into());
+        }
         if (i.draft.enabled && sample.is_empty())
             || sample.len() > 8
             || sample

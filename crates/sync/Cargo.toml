@@ -14,6 +14,7 @@ blake3.workspace = true
 rfc-core = { path = "../core" }
 rfc-mcp-docker = { path = "../../apps" }
 rfc-storage = { path = "../storage" }
+rfc-search = { path = "../search", optional = true }
 tokio-postgres.workspace = true
 reqwest.workspace = true
 httpdate = "1"
@@ -29,7 +30,7 @@ quick-xml = "=0.42.0"
 phase1-fixtures = []
 phase3-fixtures = ["rfc-storage/phase3-fixtures"]
 phase6-fixtures = ["phase3-fixtures"]
-phase10-fixtures = ["phase3-fixtures"]
+phase10-fixtures = ["phase3-fixtures", "dep:rfc-search"]
 
 [[bin]]
 name = "rfc-phase1-fixture"

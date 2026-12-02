@@ -102,12 +102,19 @@ def replay(project, driver, volume):
     assert waiting["cooldown_us"] > 0 and waiting["result"] is None, waiting
     invoke("acquire-drafts", *REVISIONS)
     assert window() == waiting
-    (project.source / "draft-mode").write_text("drift")
+    (project.source / "draft-mode").write_text("normal")
     time.sleep(8)
     invoke("acquire-drafts", *REVISIONS)
     updated = window()
     assert updated["artifacts"][f"{REVISIONS[0]}.txt"]["outcome"] == "correction_review", updated
-    assert any(row["observation"]["coverage"] == "incomplete" for row in updated["tracker"]["outcomes"]), updated
+    # The tracker is sealed before body transfer so a staging decision
+    # already has submission evidence when the original arrives.
+    mature_window()
+    (project.source / "draft-mode").write_text("drift")
+    invoke("acquire-drafts", *REVISIONS)
+    drifting = window()
+    assert any(row["observation"]["coverage"] == "incomplete"
+               for row in drifting["tracker"]["outcomes"]), drifting
     filename = f"{REVISIONS[0]}.txt"
     old = scanned["artifacts"][filename]["https_digest"]
     new = updated["artifacts"][filename]["https_digest"]
@@ -147,7 +154,10 @@ def main():
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", required=True)
     parser.add_argument("--live", action="store_true", help="compare two official revisions in disposable storage")
+    parser.add_argument("--inspection-review-ref", help="documented basis for transient official inspection")
     args = parser.parse_args()
+    if args.live and not args.inspection_review_ref:
+        parser.error("--live requires --inspection-review-ref")
     docker = ["docker", "--context", args.context]
     with tempfile.TemporaryDirectory(prefix="rfc-phase11-", dir="/tmp") as directory:
         work = Path(directory)
@@ -163,7 +173,7 @@ def main():
             project.sql("BEGIN; SELECT pg_advisory_xact_lock(-4); "
                         "SELECT rfc.deny_source_rights(101,8,'rights_revoked','Phase 11 fixture',0); COMMIT")
             project.migrate()
-            assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "16"
+            assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "17"
             assert project.sql("SELECT rights_epoch FROM rfc.policy_state") == "1"
             project.run("up", "-d", "--wait", "fixtures", timeout=70)
             subprocess.run([*docker, "volume", "create", volume], check=True, stdout=subprocess.DEVNULL)
@@ -173,6 +183,7 @@ def main():
             if args.live:
                 command = project.app("sync", "-T", "-v", f"{driver}:/draft-driver:ro",
                                       "-v", f"{volume}:/rfc-https-spool", "--entrypoint", "/draft-driver",
+                                      "-e", f"RFC_DRAFT_INSPECTION_REVIEW_REF={args.inspection_review_ref}",
                                       args=("qualify-official-drafts",))
                 subprocess.run(command, check=True, env=project.env, timeout=450)
                 command[-1:] = ["acquisition", "status", "--json"]
@@ -184,6 +195,9 @@ def main():
                     "official TXT or XML gate incomplete"
                 )
                 assert not report["result"]["incomplete"], "official XML or Datatracker gate incomplete"
+                assert project.sql("SELECT count(*) FROM rfc.blobs") == "0"
+                assert project.sql("SELECT count(*) FROM rfc.draft_artifact_versions") == "0"
+                assert project.sql("SELECT count(*) FROM rfc.draft_policy_members") == "0"
             else:
                 replay(project, driver, volume)
         finally:

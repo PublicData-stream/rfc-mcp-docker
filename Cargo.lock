@@ -1228,6 +1228,7 @@ dependencies = [
  "reqwest",
  "rfc-core",
  "rfc-mcp-docker",
+ "rfc-search",
  "rfc-storage",
  "roxmltree",
  "serde",

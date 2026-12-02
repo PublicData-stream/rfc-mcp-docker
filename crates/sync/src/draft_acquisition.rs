@@ -2,6 +2,7 @@
 
 mod ledger;
 mod source;
+mod staging;
 mod tracker;
 mod xml;
 
@@ -19,7 +20,13 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_postgres::GenericClient;
 
-pub(crate) use source::sweep;
+pub(crate) fn sweep(staging_enabled: bool) -> Result<()> {
+    source::sweep()?;
+    if !staging_enabled {
+        staging::clear_disabled()?;
+    }
+    Ok(())
+}
 const DAY_US: i64 = 86_400_000_000;
 const TRANSPORT_BUDGET: u64 = 32 * 1024 * 1024;
 const FILE_FORMATS: [DraftFormat; 2] = [DraftFormat::Txt, DraftFormat::Xml];
@@ -42,6 +49,10 @@ struct Window {
     artifacts: BTreeMap<String, Artifact>,
     tracker: tracker::Tracker,
     result: Option<Value>,
+    #[serde(default)]
+    stage_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspection_basis: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +63,10 @@ struct Artifact {
     rsync_digest: Option<String>,
     observed_us: i64,
     bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    staged: bool,
 }
 
 impl Artifact {
@@ -63,6 +78,8 @@ impl Artifact {
             rsync_digest: None,
             observed_us: now_us()?,
             bytes: 0,
+            policy: None,
+            staged: false,
         })
     }
 }
@@ -84,6 +101,8 @@ impl Window {
             artifacts: BTreeMap::new(),
             tracker: tracker::Tracker::default(),
             result: None,
+            stage_approved: false,
+            inspection_basis: None,
         }
     }
 
@@ -111,6 +130,9 @@ async fn latest(db: &impl GenericClient) -> Result<Option<(i64, Window)>> {
 }
 
 pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) -> Result<()> {
+    if !upstream.is_fixture() && config.inspection_review_ref.is_none() {
+        return Err("official Draft inspection requires a documented review reference".into());
+    }
     let mut writer = Writer::connect().await?;
     writer
         .client
@@ -125,17 +147,30 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
         .map(|id| exact(id))
         .collect::<Result<Vec<_>>>()?;
     let scope = filenames(&revisions);
+    let inspection_basis = config
+        .inspection_review_ref
+        .as_ref()
+        .map(|reference| {
+            rfc_storage::manifest::identity(
+                "internet-draft-inspection-basis-v1",
+                &(&names, reference),
+            )
+            .map(|digest| digest.to_string())
+        })
+        .transpose()?;
     let previous = latest(&writer.client).await?;
     let now = now_us()?;
     let (started, mut window) = match previous {
         Some((started, window)) if now < started.saturating_add(DAY_US) => {
-            if window.result.is_some() || window.revisions != names {
+            if window.revisions != names || window.inspection_basis != inspection_basis {
                 return Ok(());
             }
             (started, window)
         }
         old => {
-            let window = Window::new(names, old.map_or(0, |(_, window)| window.cooldown_us));
+            let mut window = Window::new(names, old.map_or(0, |(_, window)| window.cooldown_us));
+            window.stage_approved = config.stage_approved;
+            window.inspection_basis = inspection_basis;
             writer
                 .client
                 .execute(
@@ -153,13 +188,20 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
             (now, window)
         }
     };
+    let spool = if config.stage_approved && window.stage_approved {
+        Some(staging::Spool::open(started)?)
+    } else {
+        staging::clear_disabled()?;
+        None
+    };
     while window.result.is_none() && now_us()? < started.saturating_add(DAY_US) {
         stop.check()?;
         if now_us()? < window.cooldown_us {
             break;
         }
         if let Some(reason) = window.closing.clone() {
-            return finish(&mut writer, started, &mut window, &revisions, &reason).await;
+            finish(&mut writer, started, &mut window, &revisions, &reason).await?;
+            break;
         }
         if window.opening.is_none() {
             if window.lists != 0 {
@@ -192,36 +234,6 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
                     .await;
                 }
             }
-        } else if let Some((id, format)) = revisions
-            .iter()
-            .flat_map(|id| FILE_FORMATS.into_iter().map(move |format| (id, format)))
-            .find(|(id, format)| !window.artifacts.contains_key(&id.filename(*format)))
-        {
-            let artifact = acquire(
-                &writer.client,
-                started,
-                &mut window,
-                id,
-                format,
-                upstream,
-                stop,
-            )
-            .await?;
-            if let Some(mut artifact) = artifact {
-                if restricted(&writer.client, id).await? {
-                    artifact = Artifact::new("restricted")?;
-                }
-                #[cfg(feature = "phase3-fixtures")]
-                if artifact.outcome == "confirmed_fixture_tombstone" {
-                    record_fixture_removal(&mut writer, id, &artifact).await?;
-                }
-                window.artifacts.insert(id.filename(format), artifact);
-                save(&writer.client, started, &window).await?;
-                #[cfg(feature = "phase3-fixtures")]
-                if upstream.is_fixture() {
-                    rfc_storage::fixture_boundary("draft_acquisition_artifact_committed");
-                }
-            }
         } else if let Some(url) = window.tracker.url(&revisions)? {
             if window.https_starts >= 48 {
                 window.tracker.fail("https_request_budget");
@@ -240,6 +252,36 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
                     Ok(_) => window.tracker.fail("tracker_status_or_media"),
                     Err(error) if stop.check().is_err() => return Err(error),
                     Err(_) => window.tracker.fail("tracker_transport"),
+                }
+            }
+        } else if let Some((id, format)) = revisions
+            .iter()
+            .flat_map(|id| FILE_FORMATS.into_iter().map(move |format| (id, format)))
+            .find(|(id, format)| !window.artifacts.contains_key(&id.filename(*format)))
+        {
+            let artifact = acquire(
+                &mut writer.client,
+                (started, spool.as_ref()),
+                &mut window,
+                id,
+                format,
+                upstream,
+                stop,
+            )
+            .await?;
+            if let Some(mut artifact) = artifact {
+                if inspection_denied(&writer.client, id).await? {
+                    artifact = Artifact::new("restricted")?;
+                }
+                #[cfg(feature = "phase3-fixtures")]
+                if artifact.outcome == "confirmed_fixture_tombstone" {
+                    record_fixture_removal(&mut writer, id, &artifact).await?;
+                }
+                window.artifacts.insert(id.filename(format), artifact);
+                save(&writer.client, started, &window).await?;
+                #[cfg(feature = "phase3-fixtures")]
+                if upstream.is_fixture() {
+                    rfc_storage::fixture_boundary("draft_acquisition_artifact_committed");
                 }
             }
         } else {
@@ -271,6 +313,14 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
         }
         save(&writer.client, started, &window).await?;
     }
+    if let Some(spool) = spool.filter(|_| window.result.is_some()) {
+        if let Some(generation) =
+            staging::complete(&writer, started, &window, &revisions, &spool, stop).await?
+        {
+            staging::discard_superseded(&writer, generation).await?;
+        }
+        spool.clear()?;
+    }
     Ok(())
 }
 
@@ -287,17 +337,18 @@ fn filenames(revisions: &[DraftRevisionId]) -> BTreeMap<String, String> {
 }
 
 async fn acquire(
-    db: &impl GenericClient,
-    started: i64,
+    db: &mut tokio_postgres::Client,
+    staging: (i64, Option<&staging::Spool>),
     window: &mut Window,
     id: &DraftRevisionId,
     format: DraftFormat,
     upstream: &Upstream,
     stop: &Shutdown,
 ) -> Result<Option<Artifact>> {
+    let (started, spool) = staging;
     let filename = id.filename(format);
     let mut artifact = Artifact::new("transport_error")?;
-    if restricted(db, id).await? {
+    if inspection_denied(db, id).await? {
         artifact.outcome = "restricted".into();
         return Ok(Some(artifact));
     }
@@ -345,7 +396,7 @@ async fn acquire(
         return Ok(Some(artifact));
     }
     artifact.https_digest = Some(digest(&capture.body));
-    if restricted(db, id).await? {
+    if inspection_denied(db, id).await? {
         return Ok(Some(Artifact::new("restricted")?));
     }
     window.rsync_bytes += bound;
@@ -377,6 +428,40 @@ async fn acquire(
         "unexpected_format"
     }
     .into();
+    if artifact.outcome == "verified" {
+        artifact.policy = window
+            .tracker
+            .submission(id)
+            .map(|submission| {
+                crate::draft_policy::proposal(submission.time, submission.stream, format, &peer)
+            })
+            .transpose()?;
+        if let Some(spool) = spool {
+            let tx = db.transaction().await?;
+            let epoch: i64 = tx
+                .query_one(
+                    "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            let current: bool = tx
+                .query_one("SELECT rfc.draft_response_allowed($1)", &[&epoch])
+                .await?
+                .try_get(0)?;
+            // The window is still provisional. This is private, retention-approved staging.
+            if current
+                && !inspection_denied(&tx, id).await?
+                && staging::approved(&tx, window, id, format, &artifact)
+                    .await?
+                    .is_some()
+            {
+                spool.save(id, format, &peer)?;
+                artifact.staged = true;
+            }
+            tx.commit().await?;
+        }
+    }
     Ok(Some(artifact))
 }
 
@@ -435,7 +520,7 @@ async fn finish(
                     .artifacts
                     .get_mut(&filename)
                     .ok_or("missing selected Draft outcome")?;
-                if restricted(&tx, id).await? {
+                if inspection_denied(&tx, id).await? {
                     artifact.outcome = "restricted".into();
                 } else if artifact.outcome == "verified" {
                     let digest = artifact
@@ -470,6 +555,7 @@ async fn finish(
             window.closing_us,
             &window.artifacts,
             &window.tracker.outcomes,
+            &window.inspection_basis,
             &coverage,
             inventory,
             incomplete,
@@ -516,6 +602,45 @@ async fn accept_digest(
     Ok(true)
 }
 
+async fn inspection_denied(db: &impl GenericClient, id: &DraftRevisionId) -> Result<bool> {
+    if db
+        .query_one(
+            "SELECT to_regclass('rfc.draft_policy_restrictions') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .try_get::<_, bool>(0)?
+    {
+        return Ok(crate::draft_policy::denied(db, id).await?
+            & rfc_storage::draft_policy::Operation::Inspection.mask()
+            != 0);
+    }
+    restricted(db, id).await
+}
+
+pub(crate) async fn policy_observation(
+    db: &impl GenericClient,
+    id: &DraftRevisionId,
+) -> Result<Value> {
+    let Some((started, window)) = latest(db).await? else {
+        return Ok(Value::Null);
+    };
+    let Some(submission) = window.tracker.submission(id) else {
+        return Ok(Value::Null);
+    };
+    let artifacts: BTreeMap<_, _> = FILE_FORMATS
+        .into_iter()
+        .filter_map(|format| {
+            window
+                .artifacts
+                .get(&id.filename(format))
+                .map(|value| (format.extension(), value))
+        })
+        .collect();
+    Ok(json!({"window":started,"submission":submission,
+        "evidence":staging::evidence(id,&submission)?.to_string(),"artifacts":artifacts}))
+}
+
 pub(crate) async fn restricted(db: &impl GenericClient, id: &DraftRevisionId) -> Result<bool> {
     Ok(db.query_one(
         "SELECT CASE WHEN to_regclass('rfc.draft_restrictions') IS NULL THEN false ELSE true END", &[],
@@ -549,6 +674,8 @@ pub async fn fixture(revisions: &[String], official: bool) -> Result<()> {
         &Draft {
             enabled: true,
             sample_revisions: revisions.to_vec(),
+            stage_approved: !official && std::env::var_os("RFC_DRAFT_FIXTURE_STAGE").is_some(),
+            inspection_review_ref: std::env::var("RFC_DRAFT_INSPECTION_REVIEW_REF").ok(),
         },
         &upstream,
         &Shutdown::new(),
@@ -594,11 +721,34 @@ async fn record_fixture_removal(
 
 pub async fn command(args: &[String]) -> Result<()> {
     match args {
+        [verb, generation, flag, expected]
+            if matches!(verb.as_str(), "publish" | "rollback") && flag == "--expect-sequence" =>
+        {
+            let generation = rfc_core::GenerationId::new(generation.parse()?)
+                .ok_or("invalid Draft generation ID")?;
+            let sequence = crate::draft::promote_reviewed(generation, expected.parse()?, verb == "rollback").await?;
+            println!("{}", json!({"generation_id":generation.get(),"publication_sequence":sequence}));
+        }
+        [verb, generation] if verb == "discard" => {
+            let generation = rfc_core::GenerationId::new(generation.parse()?)
+                .ok_or("invalid Draft generation ID")?;
+            crate::maintain_drafts(crate::Maintenance::Discard(generation)).await?;
+        }
+        [verb] if verb == "gc" => crate::maintain_drafts(crate::Maintenance::Collect).await?,
         [status, json] if status == "status" && json == "--json" => {
             let writer = Writer::connect().await?;
             let result = latest(&writer.client).await?;
             println!("{}", match result {
-                Some((started, window)) => json!({"started_us":started,"window":window}),
+                Some((started, window)) => {
+                    let generation = if window.stage_approved {
+                        writer.client.query_opt(
+                            "SELECT w.generation_id,g.state FROM rfc.draft_policy_windows w
+                             JOIN rfc.draft_generations g ON g.id=w.generation_id WHERE w.started_us=$1",
+                            &[&started],
+                        ).await?.map(|row| json!({"id":row.get::<_,i64>(0),"state":row.get::<_,String>(1)}))
+                    } else { None };
+                    json!({"started_us":started,"window":window,"staging":generation})
+                }
                 None => json!({"window":null}),
             });
         }
@@ -633,7 +783,7 @@ pub async fn command(args: &[String]) -> Result<()> {
         }
         [verb] if verb == "export-ledger" => ledger::export().await?,
         [verb, epoch] if verb == "replay-ledger" => ledger::replay(epoch.parse()?).await?,
-        _ => return Err("expected draft status --json, draft confirm-removal REVISION OFFICIAL-REF EXPECTED-EPOCH, or draft approve-correction REVISION FORMAT OLD-DIGEST NEW-DIGEST REVIEW-REF, draft export-ledger, or draft replay-ledger FINAL-EPOCH".into()),
+        _ => return Err("expected draft status --json, publish or rollback GENERATION --expect-sequence SEQUENCE, discard GENERATION, gc, confirm-removal REVISION OFFICIAL-REF EXPECTED-EPOCH, approve-correction REVISION FORMAT OLD-DIGEST NEW-DIGEST REVIEW-REF, export-ledger, or replay-ledger FINAL-EPOCH".into()),
     }
     Ok(())
 }

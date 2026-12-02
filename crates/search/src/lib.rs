@@ -1,6 +1,7 @@
 //! Generation-scoped RFC search.
 
 mod cursor;
+pub mod draft;
 mod engine;
 pub mod query;
 mod reads;

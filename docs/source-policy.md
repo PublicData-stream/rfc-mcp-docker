@@ -107,4 +107,69 @@ image and database. The command verifies the restored prefix and applies
 only the missing suffix in epoch order in one transaction. Compare a new
 export with the supplied ledger before resuming service. Handle retained
 Draft originals under the documented removal disposition. Phase 12 adds
-the Draft public-read enforcement path.
+the guarded Draft read primitives used for private qualification.
+
+### Exact Draft approvals
+
+Schema 17 ties every approval to one revision, representation, BLAKE3
+digest, byte length, normalized submission and stream evidence, classifier,
+and legal registry. Inspect the named sample with
+`policy explain --draft REVISION`. Use `policy audit --draft REVISION
+[--generation ID]` to inspect recorded decisions and effective denials.
+Both commands print private evidence without original text.
+
+Import a reviewer-supplied JSON decision on stdin with
+`policy approve --draft REVISION`. The decision contains `revision`,
+`format` (`txt` or `xml`), `digest`, `byte_length`, `evidence`,
+`registry`, `classifier`, `review_ref`, `operations`, `license`,
+`attribution`, `notices`, and `quotes`. The diagnostic report supplies
+the observed digest, length, evidence, registry, and classifier. A license
+records `family`, `version`, `section`, and `url`. A notice records
+`category`, `start_byte`, and `end_byte`. Each quotation grant has
+`start`, `end`, `license`, `legend` (nullable), and optional
+`notices`. Ranges are zero-based and half-open. List the granted
+operations in the order shown below. Record exact source and authority
+in the review, including any applicable authorship or third-party notices.
+
+| Operation | Evidence to review |
+| --- | --- |
+| `full_reproduction` | Authority for a complete, unmodified copy in the original format. Check TLP §3.c(i) where applicable and any separate third-party restrictions. |
+| `pagination` | Authority for sequential whole-file delivery in this service, with attribution and applicable notices on each page. |
+| `excerpt` | Authority for exact unmodified byte ranges, with source identification, attribution and applicable notices. Check TLP §3.c(iii) where applicable. |
+| `internal_search` | Authority to parse and index the original TXT internally and send eligible inputs to the confined worker. |
+| `retention` | Authority for durable private copying, including staged bytes, CAS and their paired recovery copies. |
+| `inspection` | Authority for temporary inspection copies. Fill `inspection_review_ref` for the configured sample before enabling its official transfers. |
+| `metadata` | Authority for disclosure of the specific metadata and derivations. Body match coordinates also require internal search rights. |
+
+Review each operation independently. Use original notices and corroborated
+contribution and stream evidence for the submission date. RFC 5378
+describes inbound rights. Use the applicable outbound provisions or an
+independent license for service permissions. Review historical
+contributions under the historical provisions. Check date-boundary
+ambiguity and any final TLP 6.0 transition directly with the IPMC.
+Record no-derivatives, Internet-Draft-only and Pre-5378 legends
+independently. Review any separate BSD Code Component grant for the exact
+component, governing terms, source and license notice. A classifier
+proposal or successful byte comparison leaves the decision awaiting
+review. [Historical provisions](https://trustee.ietf.org/documents/trust-legal-provisions/) ·
+[Corrected TLP 5.0](https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/) ·
+[IPMC TLP status](https://www.ietf-ipm.org/tlp/)
+
+Use `policy restrict --draft REVISION --deny OPERATION --reason CODE
+--review-ref REF --expect-epoch EPOCH` for current, revision-wide denials.
+Supply comma-separated operations when one decision applies to several.
+Use `rights_revoked`, `legal_takedown`, or `evidence_conflict` as the
+reason. Use `draft confirm-removal` for corroborated exceptional archive
+removal. Both changes advance the common epoch. Export and independently
+verify the latest ledger after the change. For schema 17 recovery use the
+matching Sync image to replay the suffix from a verified ledger, including
+operation-specific Draft records, before reopening ingress. Schema-16
+exports can supply the prefix.
+
+For physical disposition, document the lawful handling of already retained
+copies. Publish a clean replacement if the restriction affects a live
+generation. Use `draft discard GENERATION` to retire a ready candidate
+and `draft gc` for eligible retained generations and unreferenced files.
+Check retention floors, shared RFC and Draft CAS references and separately
+managed backup copies before claiming erasure. A documented takedown applies
+immediately at query and response boundaries while that review proceeds.

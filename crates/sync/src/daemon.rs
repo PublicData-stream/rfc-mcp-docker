@@ -99,7 +99,7 @@ async fn daemon() -> Result<()> {
     let config = SyncConfig::load()?;
     let lease = Lease::acquire()?;
     Spool::sweep().await?;
-    if crate::draft_acquisition::sweep().is_err() {
+    if crate::draft_acquisition::sweep(config.ingestion.draft.stage_approved).is_err() {
         diagnostics::event(Level::Warn, "draft_staging_cleanup_failed", || json!({}));
     }
     config.preflight()?;

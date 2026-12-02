@@ -19,6 +19,8 @@ use tokio_postgres::{GenericClient, Row};
 
 const USAGE: &str = "policy audit [--generation ID] [--format text|json] [--status unresolved]\n\
     policy explain --rfc ID [--generation ID]\n\
+    policy (explain|audit|approve) --draft REVISION\n\
+    policy restrict --draft REVISION --deny OPERATION --reason CODE --review-ref REF --expect-epoch EPOCH\n\
     policy refresh\n\
     policy restrict --rfc ID (--ceiling POLICY | --deny OPERATION) --reason CODE --review-ref REF --expect-epoch EPOCH";
 
@@ -61,6 +63,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     }
     let take = |flags: &mut BTreeMap<_, _>, key| flags.remove(key).ok_or(USAGE);
     let generation = flags.remove("--generation").map(str::parse).transpose()?;
+    if let Some(revision) = flags.remove("--draft") {
+        let id = rfc_core::DraftRevisionId::new(revision).ok_or(USAGE)?;
+        return crate::draft_policy::run(command, id, generation, flags).await;
+    }
     let id = flags.remove("--rfc").map(str::parse).transpose()?;
     match command {
         "refresh" if flags.is_empty() && generation.is_none() && id.is_none() => {

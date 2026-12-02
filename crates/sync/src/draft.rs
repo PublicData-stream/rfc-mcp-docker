@@ -10,7 +10,7 @@ use rfc_storage::{
     manifest::identity,
     postgres::{Result, mirror_root},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::GenericClient;
 
 const DURABLE_WRITE: &str =
@@ -123,6 +123,26 @@ pub struct Candidate<'a> {
 /// Stage a bounded, privately authorized batch. The callers own upstream
 /// observation and rights assessment. Phase 10 calls this only from fixtures.
 pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
+    stage_inner(candidate, None).await
+}
+
+pub(crate) struct ReviewedWindow {
+    pub started: i64,
+    pub selection: BlobDigest,
+    pub approvals: BTreeMap<String, (BlobDigest, Option<serde_json::Value>)>,
+}
+
+pub(crate) async fn stage_reviewed(
+    candidate: Candidate<'_>,
+    window: ReviewedWindow,
+) -> Result<GenerationId> {
+    stage_inner(candidate, Some(window)).await
+}
+
+async fn stage_inner(
+    candidate: Candidate<'_>,
+    reviewed: Option<ReviewedWindow>,
+) -> Result<GenerationId> {
     if !(1..=MAX_BATCH_REVISIONS).contains(&candidate.revisions.len())
         || candidate
             .revisions
@@ -159,6 +179,14 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
     {
         crate::policy_cli::fence(&tx).await?;
     }
+    if let Some(window) = &reviewed
+        && let Some(row) = tx.query_opt(
+            "SELECT generation_id FROM rfc.draft_policy_windows WHERE started_us=$1 AND selection_seal=$2::bytea",
+            &[&window.started, &window.selection.as_bytes().as_slice()],
+        ).await?
+    {
+        return GenerationId::new(row.try_get(0)?).ok_or_else(|| "invalid ready Draft generation ID".into());
+    }
     for revision in &candidate.revisions {
         if !revision.artifacts.is_empty()
             && crate::draft_acquisition::restricted(&tx, &revision.id).await?
@@ -173,6 +201,17 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
         )
         .await?
         .try_get(0)?;
+    if let Some(window) = &reviewed {
+        tx.execute(
+            "INSERT INTO rfc.draft_policy_windows VALUES ($1,$2,$3::bytea)",
+            &[
+                &generation,
+                &window.started,
+                &window.selection.as_bytes().as_slice(),
+            ],
+        )
+        .await?;
+    }
     let inventory = record_observation(&tx, "archive", &candidate.inventory, None).await?;
     tx.execute(
         "INSERT INTO rfc.draft_coverage (generation_id, facet, coverage, evidence)
@@ -193,8 +232,58 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
         }
         write_revision(&tx, generation, &revision).await?;
         for artifact in revision.artifacts {
-            if !write_artifact(&tx, &mirror, generation, &revision.id, artifact).await? {
+            let format = artifact.format.extension();
+            let member = reviewed
+                .as_ref()
+                .map(|window| {
+                    window
+                        .approvals
+                        .get(&revision.id.filename(artifact.format))
+                        .ok_or("missing reviewed Draft member")
+                })
+                .transpose()?;
+            let reviewed_member = if let Some((approval, indexes)) = member {
+                use rfc_storage::draft_policy::Operation;
+                let deny = crate::draft_policy::denied(&tx, &revision.id).await?;
+                let operations = Operation::Retention.mask()
+                    | if indexes.is_some() {
+                        Operation::InternalSearch.mask()
+                    } else {
+                        0
+                    };
+                if deny & operations != 0 || artifact.https != artifact.rsync {
+                    return Err("reviewed Draft member is restricted or disagrees".into());
+                }
+                let digest = BlobDigest::hash(artifact.https);
+                let approved: i32 = tx.query_opt("SELECT operations FROM rfc.draft_policy_approvals
+                    WHERE identity=$1::bytea AND name=$2 AND revision=$3 AND format=$4 AND digest=$5::bytea
+                    AND (operations & $6)=$6",
+                    &[&approval.as_bytes().as_slice(), &revision.id.name().as_str(),
+                      &i16::from(revision.id.revision().get()), &format, &digest.as_bytes().as_slice(),
+                      &operations]).await?.ok_or("reviewed Draft member approval was not verified")?.try_get(0)?;
+                Some((approval, indexes, approved & !deny))
+            } else {
+                None
+            };
+            if !write_artifact(
+                &tx,
+                &mirror,
+                generation,
+                &revision.id,
+                artifact,
+                reviewed.is_some(),
+            )
+            .await?
+            {
+                if reviewed.is_some() {
+                    return Err("reviewed Draft source unexpectedly needs correction review".into());
+                }
                 incomplete = true;
+            } else if let Some((approval, indexes, operations)) = reviewed_member {
+                let indexes = indexes.as_ref().map(serde_json::to_string).transpose()?;
+                tx.execute("INSERT INTO rfc.draft_policy_members VALUES ($1,$2,$3,$4,$5::bytea,$6,$7::text::jsonb)",
+                    &[&generation, &revision.id.name().as_str(), &i16::from(revision.id.revision().get()),
+                      &format, &approval.as_bytes().as_slice(), &operations, &indexes]).await?;
             }
         }
     }
@@ -324,6 +413,7 @@ async fn write_artifact(
     generation: i64,
     revision: &DraftRevisionId,
     artifact: Artifact<'_>,
+    require_review: bool,
 ) -> Result<bool> {
     let name = revision.name().as_str();
     let number = i16::from(revision.revision().get());
@@ -348,6 +438,18 @@ async fn write_artifact(
             &[&name, &number, &format],
         )
         .await?;
+    let old_digest = prior.as_ref().map(|row| read_digest(row, 1)).transpose()?;
+    let digest = BlobDigest::hash(artifact.https);
+    let changed = old_digest.is_some_and(|previous| previous != digest);
+    let needs_review = artifact.https != artifact.rsync
+        || (changed
+            && !artifact
+                .correction
+                .as_ref()
+                .is_some_and(|(prior, _)| Some(*prior) == old_digest));
+    if require_review && needs_review {
+        return Ok(false);
+    }
     let https_blob = mirror.install(artifact.https, max_bytes)?.blob();
     let rsync_blob = if artifact.https == artifact.rsync {
         https_blob
@@ -379,16 +481,7 @@ async fn write_artifact(
         Some(rsync_blob),
     )
     .await?;
-    let digest = https_blob.digest();
-    let old_digest = prior.as_ref().map(|row| read_digest(row, 1)).transpose()?;
-    let changed = old_digest.is_some_and(|previous| previous != digest);
-    if artifact.https != artifact.rsync
-        || (changed
-            && !artifact
-                .correction
-                .as_ref()
-                .is_some_and(|(prior, _)| Some(*prior) == old_digest))
-    {
+    if needs_review {
         for observation in [https, rsync] {
             let pin = identity(
                 "internet-draft-quarantine-v1",
@@ -537,6 +630,23 @@ fn read_digest(row: &tokio_postgres::Row, column: usize) -> Result<BlobDigest> {
 }
 
 pub async fn promote(generation: GenerationId, expected: i64, rollback: bool) -> Result<i64> {
+    promote_inner(generation, expected, rollback, false).await
+}
+
+pub(crate) async fn promote_reviewed(
+    generation: GenerationId,
+    expected: i64,
+    rollback: bool,
+) -> Result<i64> {
+    promote_inner(generation, expected, rollback, true).await
+}
+
+async fn promote_inner(
+    generation: GenerationId,
+    expected: i64,
+    rollback: bool,
+    reviewed: bool,
+) -> Result<i64> {
     let sequence = expected
         .checked_add(1)
         .filter(|_| expected >= 0)
@@ -567,6 +677,17 @@ pub async fn promote(generation: GenerationId, expected: i64, rollback: bool) ->
             .ok_or_else(|| "Draft publication sequence conflict".into());
     }
     let mirror = BlobWriter::open(&mirror_root())?;
+    if reviewed
+        && !tx
+            .query_one(
+                "SELECT EXISTS (SELECT FROM rfc.draft_policy_windows WHERE generation_id=$1)",
+                &[&id],
+            )
+            .await?
+            .try_get::<_, bool>(0)?
+    {
+        return Err("Draft generation lacks a reviewed staging window".into());
+    }
     let stored = DraftManifest::verify_stored(&tx, generation).await?;
     stored.verify_originals(&tx, &mirror).await?;
     mirror.verify_generation_fence(generation)?;

@@ -1,0 +1,22 @@
+{
+  "revision": "internet-draft-terms-1",
+  "regimes": [
+    ["1994-03-01", "RFC 1602"],
+    ["1996-10-01", "RFC 2026 section 10"],
+    ["2004-02-01", "RFC 3667"],
+    ["2005-03-01", "RFC 3978"],
+    ["2006-10-01", "RFC 4748"],
+    ["2008-11-10", "TLP 1.0"],
+    ["2009-02-15", "TLP 2.0"],
+    ["2009-09-12", "TLP 3.0"],
+    ["2009-12-28", "TLP 4.0"],
+    ["2015-03-25", "TLP 5.0"]
+  ],
+  "official_references": [
+    "https://trustee.ietf.org/documents/trust-legal-provisions/",
+    "https://trustee.ietf.org/documents/trust-legal-provisions/tlp-5/",
+    "https://www.ietf-ipm.org/tlp/",
+    "https://www.rfc-editor.org/rfc/rfc5378.html",
+    "https://www.ietf-ipm.org/faq/"
+  ]
+}

@@ -125,7 +125,7 @@ Use the [operating checks](#operate-and-recover) to match the active PostgreSQL 
 
 ### Upgrade existing volumes
 
-Use matching schema 16 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
+Use matching schema 17 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
 private spool and audit filesystems, and the independent backup storage.
 Preserve the leases and cooldown recorded in the old spool. Remove legacy
 bulk and HTTPS shadow overrides from the target command.
@@ -229,7 +229,7 @@ schema 11 and release `2.6.0` expects schema 12.
      -c 'SELECT generation_id, publication_sequence FROM rfc.active_generation'
    ~~~
 
-2. For a complete schema 9–15 history and a schema 16 target, use the
+2. For a complete schema 9–16 history and a schema 17 target, use the
    [upgrade procedure](#upgrade-existing-volumes). For a recovery that
    stays on `2.6.0`, use its pinned checkout and matching image set. Verify
    the independent backup and apply its manual peer-socket migration below
