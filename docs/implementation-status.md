@@ -223,6 +223,24 @@ exited, the interrupted candidate remained ready, and a fresh discard
 retired it. Unlink recovery, restore, and checkpoint recovery also passed.
 The offline Rust gate and Markdown link check passed.
 
+### Schema 17 CI regression
+
+The amd64 Phase 3 probe at `ab3ec3c` applied schema 17 and then failed
+because its migration-history assertion stopped at schema 16. The exact CI
+image bundle reproduced the failure on rootful Docker. The affected Compose
+probes now use the service image's `--storage-schema-version` output to check
+the complete ordered database history. Phase 10 verifies the mixed-corpus
+backup directory and receipt against the same image target.
+[Failed Phase 3 job](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/46837896244/job/143318363480)
+
+On 2026-12-02, the exact amd64 CI archive and its image IDs were verified
+on Docker `29.10.1` with Compose `v5.8.1` on both engines. Full Phase 3
+passed on rootful and rootless Docker. Phase 0 and Phases 4, 5, 7, 8, 10,
+11, and 12 passed on rootful Docker. A synthetic schema 18 history passed
+the shared check, which rejected truncated, gapped, and extended histories.
+The offline Rust and MCP gate, Markdown link check, and `git diff --check`
+passed.
+
 ## Phase 4
 
 The search gate passed locally on 2026-11-22 with rootless Docker Engine 29.10.0, Compose v5.8.0, Linux 7.0.0-44-generic amd64, Rust 1.99.1, and the Phase 0 PostgreSQL 19.0 Alpine image. Cargo used `/tmp/rust/target`. Test inputs, bind mounts, credentials, and cursor keys were under `/tmp`. The search library is available for Phase 5 MCP integration. [DSL reference](search.md)

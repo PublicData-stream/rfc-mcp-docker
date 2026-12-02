@@ -131,6 +131,10 @@ class Deployment:
         return self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS,
                             "-U", "postgres", "-d", "rfc", *args)
 
+    def storage_schema_version(self):
+        version = self.capture("run", "--rm", "--no-deps", "-T", "serve-db-preflight", "--storage-schema-version")
+        return int(version)
+
     def admin(self, path):
         return self.capture("exec", "-T", SERVE, "wget", "-qO-", "http://127.0.0.1:8781" + path)
 
@@ -207,7 +211,8 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
         self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
         if migrate:
             self.run("up", "-d", "--wait", "postgres", timeout=180)
-            assert self.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "17"
+            history = list(map(int, self.sql("-c", phase1.MIGRATION_HISTORY).splitlines()))
+            phase1.assert_migration_history(history, self.storage_schema_version())
         else:
             # Seed a pre-automation cluster for the manual recovery rehearsal.
             self.run("run", "--rm", "--no-deps", "--entrypoint", "initdb", "db-maintenance",

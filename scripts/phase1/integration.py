@@ -30,12 +30,18 @@ def capture(command, **kwargs):
 
 SERVE = "rfc_serve"
 SYNC = "rfc_sync"
+MIGRATION_HISTORY = "SELECT version FROM rfc.schema_migrations ORDER BY version"
 SQL_OPTIONS = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"]
 VOLUME_INIT = "chmod 0755 /mirror; chmod 0750 /pgdata; chown 10002:10002 /mirror; chown 70:70 /pgdata"
 VOLUME_CLEANUP = (
     "find /mirror /pgdata -mindepth 1 -maxdepth 1 -exec rm -rf {} +; "
     "chown 0:0 /mirror /pgdata; chmod 0755 /mirror /pgdata"
 )
+
+
+def assert_migration_history(history, schema_target):
+    expected = list(range(1, schema_target + 1))
+    assert history == expected, f"expected migration history {expected}, got {history}"
 
 
 class Project:
@@ -123,6 +129,11 @@ class Project:
 
     def app(self, service, *options, args=("--phase1-check-storage",)):
         return self.command("run", "--rm", "--no-deps", *options, service, *args)
+
+    def assert_current_schema(self, service):
+        target = int(capture(self.app(service, "-T", args=("--storage-schema-version",)), env=self.env))
+        history = list(map(int, self.sql(MIGRATION_HISTORY).splitlines()))
+        assert_migration_history(history, target)
 
     def check(self, service, *options, expected=None):
         command = self.app(service, *options)

@@ -173,7 +173,7 @@ def main():
             project.sql("BEGIN; SELECT pg_advisory_xact_lock(-4); "
                         "SELECT rfc.deny_source_rights(101,8,'rights_revoked','Phase 11 fixture',0); COMMIT")
             project.migrate()
-            assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "17"
+            project.assert_current_schema("sync")
             assert project.sql("SELECT rights_epoch FROM rfc.policy_state") == "1"
             project.run("up", "-d", "--wait", "fixtures", timeout=70)
             subprocess.run([*docker, "volume", "create", volume], check=True, stdout=subprocess.DEVNULL)

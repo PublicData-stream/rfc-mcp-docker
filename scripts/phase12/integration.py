@@ -42,7 +42,7 @@ def main():
                         "SELECT rfc.deny_source_rights(101,8,'rights_revoked','Phase 12 fixture',0); COMMIT")
             project.migrate()
             project.migrate()
-            assert project.sql("SELECT max(version) FROM rfc.schema_migrations") == "17"
+            project.assert_current_schema("sync")
             assert project.sql("SELECT rights_epoch FROM rfc.policy_state") == "1"
             assert project.sql("SELECT has_table_privilege('rfc_serve','rfc.draft_policy_members','SELECT')") == "f"
             project.run("up", "-d", "--wait", "fixtures", timeout=70)

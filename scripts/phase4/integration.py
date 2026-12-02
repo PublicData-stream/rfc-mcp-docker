@@ -143,13 +143,9 @@ def upgrade(project):
     row = f"SELECT to_jsonb(g) FROM rfc.generations g WHERE id={legacy}"
     before = project.sql(row)
     project.check("serve", expected="unsupported storage schema version")
-    schema_target = int(phase1.capture(
-        project.app("serve", "-T", args=("--storage-schema-version",)), env=project.env))
     project.migrate()
     project.migrate()
-    expected = list(range(1, schema_target + 1))
-    history = list(map(int, project.sql("SELECT version FROM rfc.schema_migrations ORDER BY version").splitlines()))
-    assert history == expected, f"expected migration history {expected}, got {history}"
+    project.assert_current_schema("serve")
     assert project.sql(row) == before
     project.denied_sql("DELETE FROM rfc.generation_documents", phase1.SERVE)
 
