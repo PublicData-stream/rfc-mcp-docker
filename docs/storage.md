@@ -146,3 +146,19 @@ an indexed predicate result. Index coverage can be unavailable or deferred
 at the original-byte parsing and posting limits. A paired backup checks
 the Draft seals, approvals, restriction records and window associations.
 [Exact Draft approvals](source-policy.md#exact-draft-approvals)
+
+## Draft archive seals
+
+Schema 20 keeps the private archive inventory, pending window, daily
+reservations, coverage reviews, and ordered batch receipts in PostgreSQL.
+Building archive generations pin their admitted members in the shared
+CAS. Sync verifies receipts and canonical bytes in bounded pages before
+sealing. The format-9 manifest binds the archive generation, expected
+publication sequence, inventory identity, classified coverage, closing
+inventory time, rights epoch, and ordered batch receipts.
+
+Paired backup inventory version 6 records the archive queue, reviews,
+and verification progress. Maintenance checks batch receipts for
+building, ready, published, and retained archives. Restore the database
+and mirror together and replay the current rights ledger before
+reopening Serve. [Backup and restore](publication.md#backup-and-restore)

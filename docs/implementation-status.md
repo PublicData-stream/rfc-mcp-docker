@@ -2809,6 +2809,8 @@ require an explicit `allow_sample` setting.
 | Rootless Minikube | A populated schema 19 deployment advanced to schema 20. The maintenance probe verified its paired backup, preserved the RFC and building Draft rows, and passed repeated startup. |
 | Rootless Phase 15 Compose | Passed the populated upgrade, pause and resume, interrupted-batch recovery, exact review and retry, inventory drift, shared GC pin, sequence-checked format-9 publication, TLS MCP original-byte read, and paired restore with newer ledger replay. An earlier replay exposed a mismatch between the Sync preflight allowlist and PostgreSQL's individual privilege rows. |
 | Rootful Phase 15 Compose | The same native image bundle passed the archive replay, TLS MCP read, and paired restore with newer ledger replay. Fixture GC took 0.595 seconds and paired restore with replay took 9.708 seconds. |
+| Rootless Phase 15 coverage follow-up | Replay on the updated Sync image passed with a Datatracker-known revision absent from both artifact formats and a vanished unmapped filename. Both required explicit coverage review before sealing. Fixture GC took 0.657 seconds and paired restore with ledger replay took 14.854 seconds. |
+| Existing regression probes | Passed the Phase 4 search and independent graph evaluator, Phase 6 acquisition and authenticated control, Phase 8 paired RFC restore and original-byte MCP reads, and the Phase 13 reviewed sample tool contracts. Phase 9 passed all eight offline source probes. |
 | Official two-revision sample | Both TXT/XML pairs matched byte for byte with stable inventory and complete sample-scoped Datatracker evidence. The replay made 18 HTTPS starts and two metadata-only listings and compared 1,427,403 artifact bytes per transport. Canonical blob and Draft index counts stayed at zero. |
 | Native amd64 image audit | Generated SBOMs and dependency, license, vulnerability, and redacted secret reports. The Cargo locks and secret scans had zero matches. Each candidate service image had seven high package matches. The separately pinned PostgreSQL image had one critical and 39 high matches. Release triage remains open. |
 | Codex Security | The diff opened. The managed output parent permissions blocked the first canonical artifact, leaving the persisted diff review incomplete. |
@@ -2824,3 +2826,30 @@ coverage, release-host recovery and capacity evidence, and explicit
 operator authorization. The Phase 15 fixtures use synthetic originals
 and synthetic approval references. The exact-commit hosted image and
 publication gates follow the release checklist.
+
+### Archive backfill capacity
+
+The native amd64 rootless run used the `afddf29` runtime image set, a
+10,000-RFC fixture, the fixture-enabled Sync daemon, and 60-second
+measurement windows. Each mixed tier added a Draft client. The archive
+worker classified 22 of 49 entries and reserved 384 HTTPS starts across
+eight batches. The reservation count is the daily budget charge. The
+official sample above records actual upstream starts and payload bytes.
+
+| Concurrent RFC clients | RFC-only search p95 (ms) | Mixed RFC search p95 (ms) | RFC-only errors | Mixed RFC errors |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 83.97 | 83.42 | 0 | 0 |
+| 4 | 91.68 | 99.63 | 0 | 0 |
+| 16 | 151.98 | 158.89 | 471 | 428 |
+| 32 | 181.77 | 187.49 | 2,771 | 2,804 |
+
+The 16-client p95 gate failed for `list` (73.84 → 90.42 ms), `get`
+(72.28 → 93.31 ms), and `table` (78.29 → 90.97 ms). These increases
+exceeded 10%. Both profiles stayed within eight sampled Serve database
+sessions. Peak PostgreSQL memory was 273.86 MiB for RFC-only and
+315.38 MiB for mixed traffic. The two profiles wrote 346,608 and
+2,358,024 WAL bytes respectively. The mixed fixture grew the database
+by 638,976 bytes and the measured Draft index data by 643 bytes. CAS
+size was steady. Each profile observed one terminal RFC job and no
+successful RFC job, leaving freshness unqualified. The observed
+performance keeps production backfill and public activation gated.
