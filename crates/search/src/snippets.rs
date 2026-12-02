@@ -247,6 +247,26 @@ pub(crate) fn fulltext_witnesses<'a>(plan: &'a Plan, witnesses: &[usize]) -> Vec
     literals
 }
 
+pub(crate) async fn token_ranges(
+    tx: &Transaction<'_>,
+    bytes: &[u8],
+    query: &str,
+    eligible: impl Fn(&Range<usize>) -> bool,
+) -> Result<Option<Vec<Range<usize>>>, SearchError> {
+    if bytes.len() > MAX_TOKEN_SOURCE_BYTES || bytes.contains(&START) || bytes.contains(&STOP) {
+        return Ok(None);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let row = tx.query_one(HEADLINE, &[&text, &query]).await?;
+    Ok(marked_ranges(
+        bytes,
+        row.get::<_, &str>(0).as_bytes(),
+        eligible,
+    ))
+}
+
 pub(crate) async fn collect(
     tx: &Transaction<'_>,
     source: &Source,
@@ -257,8 +277,6 @@ pub(crate) async fn collect(
         return Ok(None);
     };
     let group_id = format!("rfc-{}-notices", source.rfc.get());
-    let allow_markers =
-        bytes.len() <= MAX_TOKEN_SOURCE_BYTES && !bytes.contains(&START) && !bytes.contains(&STOP);
     let mut ranges = Vec::new();
     for &(mode, literal) in witnesses {
         match mode {
@@ -269,17 +287,13 @@ pub(crate) async fn collect(
                     ranges.push(start..start + literal.len());
                 }
             }
-            Match::Token if allow_markers => {
-                let row = tx.query_one(HEADLINE, &[&text, &literal]).await?;
+            Match::Token => {
                 if let Some(mut marked) =
-                    marked_ranges(bytes, row.get::<_, &str>(0).as_bytes(), |range| {
-                        source.cover(range).is_some()
-                    })
+                    token_ranges(tx, bytes, literal, |range| source.cover(range).is_some()).await?
                 {
                     ranges.append(&mut marked);
                 }
             }
-            Match::Token => {}
         }
     }
     ranges.sort_unstable_by_key(|range| (range.start, range.end));

@@ -2,6 +2,8 @@
 
 A read-only RFC research MCP service under development. Sync builds and publishes indexed snapshots of original RFC Editor TXT and metadata with recorded source evidence. Feed and publication hints use private authenticated HTTP. Operators can roll back retained generations, and readers hold a generation guard while accessing corpus data. The MCP endpoint exposes generation-scoped list, search, retrieval, section, and sandboxed ripgrep tools.
 
+Reviewed Internet-Draft revisions can be exposed through six opt-in tools on the same endpoint. They support original-byte research, revision history, and typed links to RFCs. [Internet-Draft research](docs/mcp.md#internet-draft-research)
+
 Sync acquires original TXT and RFCXML over HTTPS and requires an rsync checksum audit or a fresh dual-source byte match for each required TXT before publication. The standard Compose deployment uses the same engine for automatic and manual reconciliation. [Source evidence and operator commands](docs/ingestion.md)
 
 Use the Sync CLI's `status`, `watch`, and `diagnose` commands to inspect reconciliation, retry deadlines, and publication delivery. [Monitoring commands](docs/ingestion.md#monitor-sync)

@@ -60,11 +60,19 @@ impl CursorKey {
     }
 
     pub(crate) fn seal(&self, cursor: &impl Serialize) -> Result<String, SearchError> {
+        self.seal_bounded(cursor, MAX_CURSOR_BYTES)
+    }
+
+    pub(crate) fn seal_bounded(
+        &self,
+        cursor: &impl Serialize,
+        limit: usize,
+    ) -> Result<String, SearchError> {
         let mut bytes = serde_json::to_vec(cursor).map_err(|_| SearchError::Unavailable)?;
         let tag = hmac::sign(&self.0, &bytes);
         bytes.extend_from_slice(tag.as_ref());
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
-        if encoded.len() > MAX_CURSOR_BYTES {
+        if encoded.len() > limit {
             return Err(SearchError::Unavailable);
         }
         Ok(encoded)
@@ -88,7 +96,15 @@ impl CursorKey {
     }
 
     pub(crate) fn open<T: DeserializeOwned>(&self, encoded: &str) -> Result<T, SearchError> {
-        if encoded.len() > MAX_CURSOR_BYTES {
+        self.open_bounded(encoded, MAX_CURSOR_BYTES)
+    }
+
+    pub(crate) fn open_bounded<T: DeserializeOwned>(
+        &self,
+        encoded: &str,
+        limit: usize,
+    ) -> Result<T, SearchError> {
+        if encoded.len() > limit {
             return Err(SearchError::CursorInvalid);
         }
         let bytes = URL_SAFE_NO_PAD

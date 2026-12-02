@@ -289,6 +289,10 @@ impl<'a> DraftReadGuard<'a> {
             .transpose()
     }
 
+    pub fn transaction(&self) -> &tokio_postgres::Transaction<'_> {
+        &self.tx
+    }
+
     pub async fn tokens(&self, text: &str) -> Result<Vec<String>> {
         Ok(self
             .tx
@@ -458,6 +462,13 @@ impl DraftReadGuard<'_> {
             return Err("Draft original differs from its verified digest".into());
         }
         Ok(bytes)
+    }
+
+    pub async fn permits_excerpt(&self, id: &DraftRevisionId, range: ByteRange) -> Result<bool> {
+        Ok(self
+            .authorized_member(id, DraftFormat::Txt, Operation::Excerpt)
+            .await?
+            .is_some_and(|member| member.approval.quote(range).is_some()))
     }
 
     pub async fn disclosure(

@@ -13,6 +13,7 @@ import subprocess
 
 from phase10_matrix import DRAFT, HISTORY, INVENTORY, OLD, failed, lifecycle, paused, phase7
 from minikube import POSTGRES, Probe
+from automatic_upgrade import SCHEMA_TARGET
 
 
 class KubeBackend:
@@ -95,7 +96,7 @@ class Matrix(Probe):
         if self.legacy_image:
             shutil.copytree(directory / "mirror", directory / "legacy-mirror")
         for name in ("pgdata", "clean-pgdata", "pgsocket", "backups", "restore-pgdata", "downgrade-pgdata",
-                     "policy-pgdata"):
+                     "policy-pgdata", "metadata-pgdata"):
             (directory / name).mkdir(mode=0o700)
         self.passwords = {role: secrets.token_hex(32) for role in ("postgres", "rfc_serve", "rfc_sync")}
         for role, secret in self.passwords.items():
@@ -115,7 +116,7 @@ class Matrix(Probe):
         self.node_command("sh", "-ec", """
             cd "$1"
             mount -t tmpfs -o mode=0700,size=256m tmpfs backups
-            chown -R 70:70 pgdata clean-pgdata pgsocket backups restore-pgdata downgrade-pgdata policy-pgdata db postgres
+            chown -R 70:70 pgdata clean-pgdata pgsocket backups restore-pgdata downgrade-pgdata policy-pgdata metadata-pgdata db postgres
             chmod 0400 db/postgres.key
             chown -R 10002:10002 mirror rfc_sync draft-spool
             if test -d legacy-mirror; then chown -R 10002:10002 legacy-mirror; fi
@@ -153,7 +154,7 @@ class Matrix(Probe):
     def maintenance(self, name, *args, expect_failure=False, data="pgdata"):
         self.pod(name, f"{self.prefix}-maintenance", 70,
                  ["python3", "-B", "/usr/local/libexec/rfc-maintain.py", *args],
-                 env={"RFC_STORAGE_SCHEMA_TARGET": "17"}, mounts=(
+                 env={"RFC_STORAGE_SCHEMA_TARGET": str(SCHEMA_TARGET)}, mounts=(
                     self.host("db", "/var/lib/postgresql", data, False),
                     self.host("backups", "/backups", "backups", False),
                     self.host("mirror", "/mirror", self.mirror),
@@ -169,20 +170,26 @@ class Matrix(Probe):
                             "--exit-on-error", "--single-transaction", "-U", "postgres", "-d", "rfc"],
                            stdin=stream, check=True, timeout=60)
 
-    def applications(self, image=None):
+    def applications(self, image=None, expose_drafts=False):
         database = {"RFC_DB_HOST": "postgres", "RFC_DB_CA_FILE": "/ca.crt",
                     "RFC_DB_PASSWORD_FILE": "/role-password"}
         ca = self.host("ca", "/ca.crt", "ca.crt")
+        draft_env, draft_mounts = {}, ()
+        if expose_drafts:
+            self.node_command("sh", "-ec", 'printf "[draft]\\nexpose = true\\n" >"$1/draft-serve.toml"; chmod 0444 "$1/draft-serve.toml"',
+                              "sh", self.node_work)
+            draft_env = {"RFC_SERVE_CONFIG_FILE": "/draft-serve.toml"}
+            draft_mounts = (self.host("draft-config", "/draft-serve.toml", "draft-serve.toml"),)
         self.pod("serve", image or f"{self.prefix}-serve", 10001,
                  ["/usr/local/bin/rfc-mcp-docker-serve"], env={
-                    **database, "RFC_MCP_BIND": "$(POD_IP):8780", "RFC_MCP_HOSTS": "rfc.test",
+                    **database, **draft_env, "RFC_MCP_BIND": "$(POD_IP):8780", "RFC_MCP_HOSTS": "rfc.test",
                     "RFC_SERVE_NOTIFY_BIND": "$(POD_IP):8782",
                     "RFC_SYNC_SERVE_KEY_ID": "fixture-notify", "RFC_SYNC_SERVE_KEY_FILE": "/notify-key",
                     "RFC_MCP_CURSOR_KEY_FILE": "/cursor-key",
                  }, mounts=(ca, self.host("mirror", "/mirror", self.mirror),
                             self.host("reader", "/role-password", "rfc_serve"),
                             self.host("cursor", "/cursor-key", "cursor-key"),
-                            self.host("notify", "/notify-key", "notify-key")), readiness=8780, bind_ip=True)
+                            self.host("notify", "/notify-key", "notify-key"), *draft_mounts), readiness=8780, bind_ip=True)
         self.kubectl("wait", "--for=condition=Ready", "pod/serve", "--timeout=85s", timeout=95)
 
     def open_driver(self):
@@ -241,7 +248,7 @@ print(response.read().decode())
         self.postgres("clean-pgdata")
         self.bootstrap()
         self.database("-f", "/migrations/migrate.sql")
-        assert self.database("-c", HISTORY).splitlines() == list(map(str, range(1, 18)))
+        assert self.database("-c", HISTORY).splitlines() == list(map(str, range(1, SCHEMA_TARGET + 1)))
         assert self.database("-c", DRAFT) == "|0"
         print("Minikube fresh Draft storage install passed", flush=True)
         self.stop("postgres")
@@ -267,7 +274,7 @@ print(response.read().decode())
         self.applications()
         tools, document, cursor = self.parity_snapshot()
         self.stop("serve", "postgres")
-        assert "application schema 14 to 17" in self.maintenance("upgrade")
+        assert f"application schema 14 to {SCHEMA_TARGET}" in self.maintenance("upgrade")
         self.postgres("pgdata")
         self.applications()
         assert self.parity_snapshot()[:2] == (tools, document)
@@ -287,7 +294,7 @@ print(response.read().decode())
         assert self.parity_snapshot()[:2] == (tools, document)
         self.stop("draft-fixture", "serve", "postgres")
         report = self.maintenance("backup", "--backup-only")
-        backup = re.search(r"Verified backup: (pg19-schema(?:15|16|17)-[0-9TZ]+-[0-9a-f]+)", report)
+        backup = re.search(r"Verified backup: (pg19-schema[0-9]+-[0-9TZ]+-[0-9a-f]+)", report)
         assert backup, report
         self.mirror = "restored-mirror"
         self.node_command("sh", "-ec", """
@@ -360,7 +367,7 @@ print(response.read().decode())
         sync("draft", "publish", generation, "--expect-sequence", "16")
         self.stop("draft-fixture", "serve", "postgres")
         report = self.maintenance("policy-backup", "--backup-only", data="restore-pgdata")
-        backup = re.search(r"Verified backup: (pg19-schema17-[0-9TZ]+-[0-9a-f]+)", report)
+        backup = re.search(r"Verified backup: (pg19-schema[0-9]+-[0-9TZ]+-[0-9a-f]+)", report)
         assert backup, report
         self.postgres("restore-pgdata")
         self.applications()
@@ -402,6 +409,57 @@ print(response.read().decode())
         self.parity_snapshot()
         print("Minikube staged a reviewed Draft and invalidated cursors in both corpora", flush=True)
         print("Minikube restored a format-7 pair and replayed newer denials before ingress", flush=True)
+        self.phase13(revision, second, generation, sync)
+
+    def phase13(self, revision, second, legacy_generation, sync):
+        for target in (revision, second):
+            report = json.loads(sync("policy", "explain", "--draft", target))
+            sync("policy", "approve-metadata", "--draft", target, "--evidence", report["metadata_evidence"],
+                 "--review-ref", "Phase 13 synthetic metadata review")
+        self.database("-c", "UPDATE rfc.draft_acquisition_windows SET started_us=started_us-86400000001 "
+                      "WHERE started_us=(SELECT max(started_us) FROM rfc.draft_acquisition_windows)")
+        self.kubectl("exec", "draft-fixture", "--", "env", "RFC_DRAFT_FIXTURE_STAGE=1",
+                     "/rfc-phase10-fixture", "acquire-drafts", revision, second, timeout=120)
+        ready = json.loads(sync("draft", "status", "--json"))["staging"]
+        sync("draft", "publish", str(ready["id"]), "--expect-sequence", "17")
+        assert self.database("-c", "SELECT manifest_format FROM rfc.draft_generations WHERE id="
+                             + str(ready["id"])) == "8"
+        assert self.database("-c", "SELECT manifest_format FROM rfc.draft_generations WHERE id="
+                             + legacy_generation) == "7"
+        tools, rfc, rfc_cursor = self.parity_snapshot()
+        self.stop("serve")
+        self.applications(expose_drafts=True)
+        enabled = self.rpc("tools/list")
+        assert enabled["tools"][:5] == tools["tools"] and len(enabled["tools"]) == 11
+        assert self.rpc("tools/call", name="get", arguments={"id": 2119, "format": "base64"}) == rfc
+        listing = self.rpc("tools/call", name="draft_list", arguments={})
+        assert [entry["id"] for entry in listing["structuredContent"]["items"]] == sorted([revision, second])
+        draft_page = self.rpc("tools/call", name="draft_list", arguments={"limit": 1})
+        draft_cursor = draft_page["structuredContent"]["next_cursor"]
+        assert draft_cursor
+        for tool, cursor in (("list", draft_cursor), ("draft_list", rfc_cursor)):
+            result = self.rpc("tools/call", name=tool, arguments={"limit": 1, "cursor": cursor})
+            assert result["isError"] and result["structuredContent"]["code"] == "cursor_invalid", result
+        assert self.database("-c", "SELECT has_table_privilege('rfc_serve','rfc.draft_metadata_approvals','SELECT')") == "f"
+        self.stop("draft-fixture", "serve", "postgres")
+        report = self.maintenance("metadata-backup", "--backup-only", data="policy-pgdata")
+        backup = re.search(r"Verified backup: (pg19-schema[0-9]+-[0-9TZ]+-[0-9a-f]+)", report)
+        assert backup, report
+        self.mirror = "metadata-mirror"
+        self.node_command("sh", "-ec", """
+            cp -R "$1/backups/$2/mirror" "$1/metadata-mirror"
+            find "$1/metadata-mirror" -type d -exec chmod 0755 {} +
+            find "$1/metadata-mirror" -type f -exec chmod 0444 {} +
+            chown -R 10002:10002 "$1/metadata-mirror"
+        """, "sh", self.node_work, backup[1])
+        self.postgres("metadata-pgdata")
+        self.bootstrap()
+        self.kubectl("exec", "postgres", "--", "pg_restore", "--exit-on-error", "--single-transaction",
+                     "-U", "postgres", "-d", "rfc", f"/backups/{backup[1]}/corpus.dump")
+        self.database("-f", "/migrations/restore-drafts.sql")
+        self.applications(expose_drafts=True)
+        assert self.rpc("tools/call", name="draft_list", arguments={}) == listing
+        print("Minikube verified scoped Draft exposure, RFC parity and a restored format-8 pair", flush=True)
 
     def close_matrix(self):
         self.kubectl("delete", "namespace", self.namespace, "--ignore-not-found", "--timeout=120s", timeout=130)

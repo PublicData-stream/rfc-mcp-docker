@@ -197,7 +197,7 @@ def wire_tests(client):
     assert discovery["supportedVersions"] == [VERSION]
     assert set(discovery["capabilities"]) == {"tools"}
     tools = client.rpc("tools/list")[0]["tools"]
-    snapshots = json.loads(TOOL_SCHEMA.read_text())
+    snapshots = [tool for tool in json.loads(TOOL_SCHEMA.read_text()) if not tool["name"].startswith("draft_")]
     assert [tool["name"] for tool in tools] == ["rg", "list", "search", "get", "table"]
     examples = [{"pattern": "TLS"}, {}, {"query": 'in::title:"TLS"'}, {"id": 2119}, {"id": 102}]
     for tool, snapshot, example in zip(tools, snapshots, examples, strict=True):

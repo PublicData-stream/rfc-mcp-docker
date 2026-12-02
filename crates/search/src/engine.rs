@@ -111,6 +111,7 @@ struct FixtureSearch {
 pub enum SearchError {
     InvalidArguments,
     RfcNotFound,
+    DraftNotFound,
     SectionNotFound,
     AmbiguousSection(Vec<String>),
     InvalidByteRange,
@@ -137,6 +138,7 @@ impl SearchError {
         match self {
             Self::InvalidArguments => "invalid_arguments",
             Self::RfcNotFound => "rfc_not_found",
+            Self::DraftNotFound => "draft_not_found",
             Self::SectionNotFound => "section_not_found",
             Self::AmbiguousSection(_) => "ambiguous_section",
             Self::InvalidByteRange => "invalid_byte_range",
@@ -168,6 +170,7 @@ impl fmt::Display for SearchError {
         let message = match self {
             Self::InvalidArguments => "Check the tool schema and send a single valid selection",
             Self::RfcNotFound => "Choose an RFC with original TXT in this generation",
+            Self::DraftNotFound => "Choose an exact revision from draft_list or draft_history",
             Self::SectionNotFound => {
                 "Use table to find an indexed section or try an explicit range"
             }

@@ -161,8 +161,8 @@ Supply comma-separated operations when one decision applies to several.
 Use `rights_revoked`, `legal_takedown`, or `evidence_conflict` as the
 reason. Use `draft confirm-removal` for corroborated exceptional archive
 removal. Both changes advance the common epoch. Export and independently
-verify the latest ledger after the change. For schema 17 recovery use the
-matching Sync image to replay the suffix from a verified ledger, including
+verify the latest ledger after the change. For schema 17 and later, use the matching
+Sync image during recovery to replay the suffix from a verified ledger, including
 operation-specific Draft records, before reopening ingress. Schema-16
 exports can supply the prefix.
 

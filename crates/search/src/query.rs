@@ -43,11 +43,11 @@ pub enum Predicate {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Expr {
-    Predicate(Predicate, Range<usize>),
-    Not(Box<Expr>),
-    And(Vec<Expr>),
-    Or(Vec<Expr>),
+pub enum Expr<P = Predicate> {
+    Predicate(P, Range<usize>),
+    Not(Box<Expr<P>>),
+    And(Vec<Expr<P>>),
+    Or(Vec<Expr<P>>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,6 +190,13 @@ fn lex(input: &str) -> Result<Vec<(Token<'_>, Range<usize>)>, QueryError> {
 
 /// Parse one complete search expression.
 pub fn parse(input: &str) -> Result<Expr, QueryError> {
+    parse_with(input, Parser::rfc_predicate)
+}
+
+fn parse_with<'a, P>(
+    input: &'a str,
+    leaf: fn(&mut Parser<'a, P>) -> Result<Expr<P>, QueryError>,
+) -> Result<Expr<P>, QueryError> {
     if input.len() > QUERY_BYTES {
         return Err(QueryError::new(
             COMPLEX,
@@ -207,6 +214,7 @@ pub fn parse(input: &str) -> Result<Expr, QueryError> {
     let mut parser = Parser {
         tokens: lex(input)?.into_iter().peekable(),
         nodes: 0,
+        leaf,
     };
     let expr = parser.or(0)?;
     parser.expect(Token::End, "Expected AND, OR, or end of query")?;
@@ -233,12 +241,13 @@ pub fn parse_bytes(input: &[u8]) -> Result<Expr, QueryError> {
     parse(input)
 }
 
-struct Parser<'a> {
+struct Parser<'a, P> {
     tokens: std::iter::Peekable<std::vec::IntoIter<(Token<'a>, Range<usize>)>>,
     nodes: usize,
+    leaf: fn(&mut Self) -> Result<Expr<P>, QueryError>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, P> Parser<'a, P> {
     fn peek(&mut self) -> &(Token<'a>, Range<usize>) {
         self.tokens.peek().expect("the lexer emits EOF")
     }
@@ -272,7 +281,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn or(&mut self, depth: usize) -> Result<Expr, QueryError> {
+    fn or(&mut self, depth: usize) -> Result<Expr<P>, QueryError> {
         let first = self.and(depth)?;
         if self.peek().0 != Token::Word("OR") {
             return Ok(first);
@@ -286,7 +295,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Or(children))
     }
 
-    fn and(&mut self, depth: usize) -> Result<Expr, QueryError> {
+    fn and(&mut self, depth: usize) -> Result<Expr<P>, QueryError> {
         let first = self.unary(depth)?;
         if self.peek().0 != Token::Word("AND") {
             return Ok(first);
@@ -300,7 +309,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::And(children))
     }
 
-    fn unary(&mut self, depth: usize) -> Result<Expr, QueryError> {
+    fn unary(&mut self, depth: usize) -> Result<Expr<P>, QueryError> {
         if depth > DEPTH {
             return Err(QueryError::new(
                 COMPLEX,
@@ -324,17 +333,19 @@ impl<'a> Parser<'a> {
                 self.take();
                 self.group(depth)
             }
-            _ => self.predicate(),
+            _ => (self.leaf)(self),
         }
     }
 
-    fn group(&mut self, depth: usize) -> Result<Expr, QueryError> {
+    fn group(&mut self, depth: usize) -> Result<Expr<P>, QueryError> {
         let inner = self.or(depth + 1)?;
         self.expect(Token::Close, "Expected a closing parenthesis")?;
         Ok(inner)
     }
+}
 
-    fn predicate(&mut self) -> Result<Expr, QueryError> {
+impl Parser<'_, Predicate> {
+    fn rfc_predicate(&mut self) -> Result<Expr, QueryError> {
         let (prefix, start) = self.take();
         match prefix {
             Token::Word("in" | "relation" | "is" | "depend") => {}
@@ -427,6 +438,89 @@ impl<'a> Parser<'a> {
                 Token::Word("false") => Predicate::Obsoleted(false),
                 _ => return Err(QueryError::new(SYNTAX, "Expected true or false", span)),
             },
+        };
+        Ok(Expr::Predicate(leaf, start.start..span.end))
+    }
+}
+
+pub(crate) enum DraftLeaf {
+    Text(Field, Match, String),
+    Id(bool, String),
+    Status(String, bool),
+    Link(String, String, serde_json::Value),
+}
+
+pub(crate) fn parse_draft(input: &str) -> Result<Expr<DraftLeaf>, QueryError> {
+    parse_with(input, Parser::draft_predicate)
+}
+
+impl Parser<'_, DraftLeaf> {
+    fn draft_predicate(&mut self) -> Result<Expr<DraftLeaf>, QueryError> {
+        use rfc_core::{DraftName, DraftRevisionId};
+        let (namespace, start) = self.take();
+        self.node(start.clone())?;
+        self.expect(
+            Token::DoubleColon,
+            "Expected :: after the predicate namespace",
+        )?;
+        let (name, name_span) = self.take();
+        let invalid = |span| QueryError::new(SYNTAX, "Invalid Draft predicate", span);
+        let Token::Word(name) = name else {
+            return Err(invalid(name_span));
+        };
+        self.expect(Token::Colon, "Expected : before the predicate value")?;
+        let (value, mut span) = self.take();
+        let leaf = match (namespace, name, value) {
+            (Token::Word("in"), "title" | "fulltext", Token::Literal(mode, text)) => {
+                DraftLeaf::Text(
+                    if name == "title" {
+                        Field::Title
+                    } else {
+                        Field::Fulltext
+                    },
+                    mode,
+                    text,
+                )
+            }
+            (Token::Word("id"), "draft" | "series", Token::Literal(Match::Exact, id))
+                if (name == "draft" && DraftRevisionId::new(&id).is_some())
+                    || (name == "series" && DraftName::new(&id).is_some()) =>
+            {
+                DraftLeaf::Id(name == "draft", id)
+            }
+            (
+                Token::Word("is"),
+                "active" | "expired" | "withdrawn" | "superseded" | "replaced" | "published_as_rfc",
+                Token::Word(value @ ("true" | "false")),
+            ) => DraftLeaf::Status(name.into(), value == "true"),
+            (
+                Token::Word("relation"),
+                "published_as" | "replaces" | "replaced_by",
+                Token::Word(kind),
+            ) => {
+                self.expect(Token::Colon, "Expected : before the typed target")?;
+                let (target, target_span) = self.take();
+                span = target_span;
+                match (name, kind, target) {
+                    ("published_as", "rfc", Token::Word(number)) => {
+                        let rfc = number
+                            .parse::<i32>()
+                            .ok()
+                            .and_then(RfcNumber::new)
+                            .ok_or_else(|| invalid(span.clone()))?;
+                        DraftLeaf::Link(name.into(), kind.into(), serde_json::json!(rfc.get()))
+                    }
+                    (
+                        "replaces" | "replaced_by",
+                        "series",
+                        Token::Literal(Match::Exact, series),
+                    ) if DraftName::new(&series).is_some() => {
+                        DraftLeaf::Link(name.into(), kind.into(), serde_json::json!(series))
+                    }
+                    _ => return Err(invalid(span)),
+                }
+            }
+            _ => return Err(invalid(span)),
         };
         Ok(Expr::Predicate(leaf, start.start..span.end))
     }

@@ -138,3 +138,35 @@ attribution and applicable original legal ranges. The `policy` object
 retains its existing summary fields for clients. Use private policy
 diagnostics for the precise grant and operation. A rights change expires
 earlier cursors. [Source policy](source-policy.md)
+
+## Internet-Draft research
+
+Enable `[draft].expose` in the Serve TOML after publishing a readable,
+reviewed format-8 Draft generation. The tool catalog exposes the six
+Draft tools when approved metadata is available. The switch defaults to
+false. RFC readiness and the RFC tool catalog continue through Draft
+publication, outages, and disablement.
+
+| Tool | Arguments and behavior |
+| --- | --- |
+| `draft_list` | Page known approved revisions. Optional filters include `series`, `active_only`, `related_rfc`, and `revision_scope`. Use `related_rfc: 9000` to navigate from RFC 9000 to the associated Draft series. |
+| `draft_history` | Require an exact `series` and page its known approved revisions, dates, lifecycle evidence and typed links. |
+| `draft_search` | Require `query`, with the same scope filters as `draft_list`. Use `include_snippets` to request an authorized original-byte match with the applicable notices. |
+| `draft_get` | Require an exact `id` such as `draft-example-04`. Retrieve verified original TXT using whole-file delivery, `range`, `section_id`, or a continuation. Supports `max_bytes` and `format`. |
+| `draft_table` | Require an exact revision `id`. Page section byte ranges and approved original headings. An optional `max_depth` filters the table. |
+| `draft_rg` | Require `pattern`. Use the same matching options as RFC `rg`, with exact Draft IDs in `ids` and the Draft scope filters. Results carry original match coordinates and an authorized excerpt when it fits. |
+
+Discovery defaults to `revision_scope: "all"`. Use `"latest_known"` to
+select the highest known revision before checking rights and availability.
+A later unapproved or unstaged revision can therefore leave a series
+absent from those results. `active_only` uses explicit revision evidence.
+A Draft linked to a published RFC is still identified as a work in
+progress. Named samples return partial coverage.
+
+Send the same arguments with the returned `next_cursor`. Continuations
+pin the generation, publication sequence, operation and rights epoch.
+For `cursor_expired` or `generation_unavailable`, start again without
+the cursor. Use the official source links to navigate from metadata-only
+results or when a relationship target is outside the local sample.
+[Draft search syntax](search.md#internet-draft-search) ·
+[Metadata review](source-policy.md#draft-metadata-approval)

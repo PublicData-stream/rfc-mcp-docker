@@ -1,5 +1,9 @@
 //! Rights-aware private Draft research primitives.
 
+mod public;
+
+pub use public::{DraftSearch, TOOLS};
+
 use crate::{
     cursor::CursorKey,
     snippets,

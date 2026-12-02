@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-RFC MCP Docker is a Rust service for researching official RFCs. Sync verifies
-source material and publishes indexed generations. Serve exposes anonymous,
+RFC MCP Docker is a Rust service for researching official RFCs and reviewed
+Internet-Drafts. Sync verifies source material and publishes indexed generations. Serve exposes anonymous,
 read-only MCP only at revision `2026-07-28` over Streamable HTTP. Feed and
 publication hints use authenticated private HTTP.
 
-Preserve official RFC TXT as original bytes and use zero-based half-open
-byte offsets. Use Docker Compose for deployment and keep runtime permissions
+Preserve official RFC and Internet-Draft TXT as original bytes and use zero-based
+half-open byte offsets. Use Docker Compose for deployment and keep runtime permissions
 scoped to each service.
 
 ## Repository Structure

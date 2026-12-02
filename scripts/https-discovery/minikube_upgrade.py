@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--profile", required=True)
     parser.add_argument("--image", required=True)
     parser.add_argument("--context", default="rootless")
+    parser.add_argument("--source-schema", type=int, choices=range(12, SCHEMA_TARGET), default=12)
     args = parser.parse_args()
     for name in ("MINIKUBE_HOME", "KUBECONFIG"):
         if Path("/tmp") not in Path(os.environ.get(name, "")).resolve().parents:
@@ -63,17 +64,21 @@ m.TARGET.parent.mkdir()
 m.init(m.TARGET)
 with tempfile.TemporaryDirectory(dir="/tmp") as scratch, m.cluster(m.TARGET, 19, Path(scratch) / "peer") as db:
     m.bootstrap(db)
-    m.sql(db, args=("-f", "-"), secret={source_sql(12)!r})
+    m.sql(db, args=("-f", "-"), secret={source_sql(args.source_schema)!r})
     m.sql(db, "INSERT INTO rfc.generations(parser_version,index_version) VALUES ('minikube','fixture')")
-    assert m.get_history(db) == list(range(1, 13))
+    if {args.source_schema} >= 15:
+        m.sql(db, "BEGIN; SELECT pg_advisory_xact_lock(-1); SELECT rfc.draft_begin(0); COMMIT")
+    assert m.get_history(db) == list(range(1, {args.source_schema + 1}))
 """
     check = load + f"""
 with tempfile.TemporaryDirectory(dir="/tmp") as scratch, m.cluster(m.TARGET, 19, Path(scratch) / "peer") as db:
     assert m.get_history(db) == list(range(1, {SCHEMA_TARGET} + 1))
     assert m.sql(db, "SELECT parser_version FROM rfc.generations").strip() == "minikube"
     assert m.inventory(db)["pointer"] == "|0\\n"
+    if {args.source_schema} >= 15:
+        assert m.sql(db, "SELECT state FROM rfc.draft_generations").strip() == "building"
 assert len(list(m.BACKUPS.glob("*/receipt.json"))) == 1
-print("Minikube schema 12 to {SCHEMA_TARGET}, restore verification and repeated startup passed")
+print("Minikube schema {args.source_schema} to {SCHEMA_TARGET}, restore verification and repeated startup passed")
 """
     live = load + f"""
 import select

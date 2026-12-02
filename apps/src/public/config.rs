@@ -21,6 +21,14 @@ pub(super) struct FileSettings {
     #[serde(default)]
     pub(super) search: SearchSettings,
     database: Option<DatabaseSettings>,
+    #[serde(default)]
+    pub(super) draft: DraftSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct DraftSettings {
+    pub(super) expose: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]

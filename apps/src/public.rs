@@ -27,7 +27,10 @@ use rfc_mcp_docker::{
     ProbeResult,
     control::{self, Command, Keys, Link, Outcome, Rejection},
 };
-use rfc_search::{Rg, Search, SearchError};
+use rfc_search::{
+    Rg, Search, SearchError,
+    draft::{DraftSearch, TOOLS as DRAFT_TOOLS},
+};
 use rfc_storage::postgres::{
     GenerationSelection, PoolClass, ReadOutcome, ServePool, observe_rights,
 };
@@ -83,6 +86,7 @@ struct Mcp {
     search: Arc<Search>,
     rg: Arc<Rg>,
     tools: Arc<Vec<Tool>>,
+    drafts: Option<Arc<DraftSearch>>,
 }
 
 impl Mcp {
@@ -91,11 +95,13 @@ impl Mcp {
         rg: Arc<Rg>,
         pool: ServePool,
         settings: config::SearchSettings,
+        expose_drafts: bool,
     ) -> Result<Self, serde_json::Error> {
         let definitions: Vec<ToolSchema> =
             serde_json::from_str(include_str!("../schemas/tools.json"))?;
         let tools = definitions
             .into_iter()
+            .filter(|tool| expose_drafts || !DRAFT_TOOLS.contains(&tool.name.as_str()))
             .map(|definition| {
                 Tool::new(
                     definition.name,
@@ -112,7 +118,10 @@ impl Mcp {
                 )
             })
             .collect();
+        let drafts =
+            expose_drafts.then(|| Arc::new(DraftSearch::new(key, pool.clone(), rg.clone())));
         Ok(Self {
+            drafts,
             search: Arc::new(Search::with_exact_profile(
                 key,
                 pool,
@@ -155,6 +164,10 @@ impl Mcp {
                     })
                     .await?;
                 Ok(json!(page))
+            }
+            name if DRAFT_TOOLS.contains(&name) => {
+                let drafts = self.drafts.as_ref().ok_or(SearchError::CorpusNotReady)?;
+                drafts.call(name, args, deadline, fits).await
             }
             _ => unreachable!("only implemented tools reach corpus dispatch"),
         }
@@ -207,7 +220,20 @@ impl ServerHandler for Mcp {
                 None,
             ));
         }
-        Ok(ListToolsResult::with_all_items(self.tools.as_ref().clone()))
+        let expose_drafts = if let Some(drafts) = &self.drafts {
+            drafts
+                .available(Instant::now() + Duration::from_secs(1))
+                .await
+        } else {
+            false
+        };
+        let tools = self
+            .tools
+            .iter()
+            .filter(|tool| expose_drafts || !DRAFT_TOOLS.contains(&tool.name.as_ref()))
+            .cloned()
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -650,6 +676,7 @@ pub async fn run() -> ProbeResult {
         .collect::<io::Result<Vec<_>>>()?;
     let (settings, pool_config) = config::load()?;
     let search_settings = settings.search;
+    let expose_drafts = settings.draft.expose;
     let client_ip = ClientIp::load(proxies, settings)?;
     let key_path = setting("RFC_MCP_CURSOR_KEY_FILE", "/run/secrets/rfc_cursor_key")?;
     let key: [u8; 48] = fs::read(key_path)
@@ -680,7 +707,13 @@ pub async fn run() -> ProbeResult {
         origins.clone(),
     ));
     let public = super::mcp::transport(
-        Mcp::new(&key, rg.clone(), pool.clone(), search_settings)?,
+        Mcp::new(
+            &key,
+            rg.clone(),
+            pool.clone(),
+            search_settings,
+            expose_drafts,
+        )?,
         Some(hosts),
         origins,
     )

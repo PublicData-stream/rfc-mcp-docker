@@ -225,6 +225,14 @@ async fn stage_inner(
     )
     .await?;
 
+    let metadata_supported = reviewed.is_some()
+        && tx
+            .query_one(
+                "SELECT to_regclass('rfc.draft_metadata_approvals') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .try_get::<_, bool>(0)?;
     let mut admitted = BTreeSet::new();
     let mut incomplete = false;
     for revision in candidate.revisions {
@@ -232,9 +240,10 @@ async fn stage_inner(
             return Err("Draft candidate contains a duplicate revision".into());
         }
         write_revision(&tx, generation, &revision).await?;
-        if let Some(facts) = reviewed
-            .as_ref()
-            .and_then(|window| window.metadata.get(&revision.id))
+        if metadata_supported
+            && let Some(facts) = reviewed
+                .as_ref()
+                .and_then(|window| window.metadata.get(&revision.id))
         {
             let identity = crate::draft_policy::metadata_identity(&revision.id, facts)?;
             tx.execute(

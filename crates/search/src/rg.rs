@@ -181,6 +181,14 @@ impl Rg {
         self.available.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn draft_permit(&self) -> Result<Arc<OwnedSemaphorePermit>, SearchError> {
+        self.workers
+            .clone()
+            .try_acquire_owned()
+            .map(Arc::new)
+            .map_err(|_| SearchError::ResourceLimit)
+    }
+
     pub async fn reap(&self) {
         let _ = self.workers.acquire_many(2).await;
     }
@@ -560,7 +568,7 @@ async fn bound<T>(
     }
 }
 
-fn worker_error(error: WorkerError) -> SearchError {
+pub(crate) fn worker_error(error: WorkerError) -> SearchError {
     match error {
         WorkerError::Sandbox => SearchError::SandboxUnavailable,
         WorkerError::InvalidRegex => SearchError::InvalidRegex,

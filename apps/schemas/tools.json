@@ -875,5 +875,405 @@
         }
       }
     }
+  },
+  {
+    "name": "draft_list",
+    "description": "List approved Internet-Draft revisions with lifecycle and coverage. Use related_rfc to navigate from an RFC.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        },
+        "revision_scope": {
+          "enum": [
+            "all",
+            "latest_known"
+          ],
+          "default": "all"
+        },
+        "active_only": {
+          "type": "boolean",
+          "default": false
+        },
+        "related_rfc": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "items": {"type": "array", "items": {"$ref": "#/$defs/document"}, "maxItems": 100}, "coverage": {"enum": ["partial"]}, "unknown": {"type": "integer", "minimum": 0}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "items", "coverage", "unknown"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
+  },
+  {
+    "name": "draft_search",
+    "description": "Search approved Internet-Draft metadata and verified original TXT.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        },
+        "revision_scope": {
+          "enum": [
+            "all",
+            "latest_known"
+          ],
+          "default": "all"
+        },
+        "active_only": {
+          "type": "boolean",
+          "default": false
+        },
+        "related_rfc": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "include_snippets": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "items": {"type": "array", "items": {"$ref": "#/$defs/document"}, "maxItems": 100}, "coverage": {"enum": ["partial"]}, "unknown": {"type": "integer", "minimum": 0}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "items", "coverage", "unknown"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
+  },
+  {
+    "name": "draft_get",
+    "description": "Read verified original TXT from an exact Internet-Draft revision.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "range": {
+          "type": "object",
+          "properties": {
+            "start_byte": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end_byte": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "start_byte",
+            "end_byte"
+          ],
+          "additionalProperties": false
+        },
+        "section_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "format": {
+          "enum": [
+            "text",
+            "base64"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "range",
+          "section_id"
+        ]
+      }
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "document": {"$ref": "#/$defs/document"}, "byte_length": {"type": "integer", "minimum": 1}, "delivery": {"$ref": "#/$defs/delivery"}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "document", "byte_length", "delivery"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
+  },
+  {
+    "name": "draft_table",
+    "description": "List indexed sections from an exact Internet-Draft revision.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "document": {"$ref": "#/$defs/document"}, "sections": {"type": "array", "items": {"$ref": "#/$defs/section"}, "maxItems": 100}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "document", "sections", "coverage"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
+  },
+  {
+    "name": "draft_rg",
+    "description": "Scan verified Internet-Draft TXT for original-byte regex or literal matches.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        },
+        "revision_scope": {
+          "enum": [
+            "all",
+            "latest_known"
+          ],
+          "default": "all"
+        },
+        "active_only": {
+          "type": "boolean",
+          "default": false
+        },
+        "related_rfc": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 251
+          },
+          "maxItems": 100,
+          "minItems": 1
+        },
+        "mode": {
+          "enum": [
+            "regex",
+            "literal"
+          ],
+          "default": "regex"
+        },
+        "case_sensitive": {
+          "type": "boolean",
+          "default": true
+        },
+        "multiline": {
+          "type": "boolean",
+          "default": false
+        },
+        "context_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 0
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "matches": {"type": "array", "items": {"$ref": "#/$defs/match"}, "maxItems": 100}, "coverage": {"enum": ["partial"]}, "omitted": {"type": "integer", "minimum": 0}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "matches", "coverage", "omitted"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
+  },
+  {
+    "name": "draft_history",
+    "description": "Show known approved revisions and typed relationships for an Internet-Draft series.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 20
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "series": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 251
+        }
+      },
+      "required": [
+        "series"
+      ],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "oneOf": [{"$ref": "#/$defs/page"}, {"$ref": "#/$defs/error"}],
+      "$defs": {
+        "page": {"type": "object", "properties": {"schema_version": {"const": 1}, "generation_id": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "publication_sequence": {"type": "string", "pattern": "^[1-9][0-9]*$"}, "next_cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "items": {"type": "array", "items": {"$ref": "#/$defs/document"}, "maxItems": 100}, "coverage": {"enum": ["partial"]}, "unknown": {"type": "integer", "minimum": 0}}, "required": ["schema_version", "generation_id", "publication_sequence", "next_cursor", "items", "coverage", "unknown"], "additionalProperties": false},
+        "original": {"type": "object", "properties": {"start_byte": {"type": "integer", "minimum": 0}, "end_byte": {"type": "integer", "minimum": 0}, "content": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["start_byte", "end_byte"], "additionalProperties": false, "oneOf": [{"required": ["content"]}, {"required": ["content_base64"]}]},
+        "document": {"type": "object", "properties": {"kind": {"enum": ["internet-draft"]}, "work_in_progress": {"const": true}, "id": {"type": "string", "minLength": 1, "maxLength": 251}, "series": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "archive_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]}, "submitted_at": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 128}, {"type": "null"}]}, "submission_evidence_url": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]}, "archive_state": {"enum": ["available", "absent", "unknown", "removed"]}, "txt_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "xml_coverage": {"type": "string", "minLength": 1, "maxLength": 64}, "relationship_coverage": {"enum": ["partial"]}, "relationships": {"type": "array", "items": {"$ref": "#/$defs/link"}}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "active": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "expired": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "withdrawn": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "superseded": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "replaced": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "published_as_rfc": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "latest_known": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}, "required": ["kind", "work_in_progress", "id", "series", "source_url", "relationships"], "additionalProperties": false},
+        "delivery": {"type": "object", "properties": {"original": {"$ref": "#/$defs/original"}, "notices": {"type": "array", "items": {"$ref": "#/$defs/original"}}, "attribution": {"type": "string", "minLength": 1, "maxLength": 4096}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "license": {"type": "object"}}, "required": ["original", "notices", "attribution", "source_url", "license"], "additionalProperties": false},
+        "link": {"type": "object", "properties": {"kind": {"enum": ["replaces", "published_as"]}, "scope": {"enum": ["series"]}, "direction": {"enum": ["incoming", "outgoing"]}, "target_kind": {"enum": ["series", "rfc"]}, "target_series": {"type": "string", "minLength": 1, "maxLength": 251}, "target_rfc": {"type": "integer", "minimum": 1, "maximum": 2147483647}, "target_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "local_availability": {"enum": ["unknown", "available", "unavailable"]}, "evidence_url": {"type": "string", "minLength": 1, "maxLength": 1024}}, "required": ["kind", "scope", "direction", "target_kind", "local_availability", "evidence_url"], "additionalProperties": false},
+        "section": {"type": "object", "properties": {"number": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 256}, {"type": "null"}]}, "coverage": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 64}, {"type": "null"}]}, "depth": {"type": "integer", "minimum": 0}, "body": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "heading": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "section_id": {"type": "string", "minLength": 1, "maxLength": 256}, "original_heading": {"$ref": "#/$defs/delivery"}}, "required": ["body", "heading", "depth", "section_id"], "additionalProperties": false},
+        "match": {"type": "object", "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 251}, "source_url": {"type": "string", "minLength": 1, "maxLength": 1024}, "match_range": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}, "snippet": {"$ref": "#/$defs/delivery"}, "line_number": {"type": "integer", "minimum": 1}, "end_line_number": {"type": "integer", "minimum": 1}}, "required": ["id", "source_url", "match_range"], "additionalProperties": false},
+        "error": {"type": "object", "properties": {"code": {"enum": ["invalid_arguments", "draft_not_found", "section_not_found", "invalid_byte_range", "invalid_utf8_boundary", "unsupported_source_encoding", "source_policy_restricted", "source_unavailable", "invalid_query_syntax", "query_too_complex", "cursor_invalid", "cursor_expired", "generation_unavailable", "corpus_not_ready", "invalid_regex", "sandbox_unavailable", "deadline_exceeded", "resource_limit_exceeded", "search_unavailable"]}, "message": {"type": "string", "minLength": 1, "maxLength": 1024}, "span": {"type": "array", "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0}], "minItems": 2, "maxItems": 2}}, "required": ["code", "message"], "additionalProperties": false}
+      }
+    }
   }
 ]

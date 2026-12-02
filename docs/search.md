@@ -84,3 +84,26 @@ covering the actual returned bytes and their required notices. Ripgrep scans
 the verified whole original when internal search is authorized. A hit with
 unresolved excerpt rights reports coordinates and the official URL.
 [Source policy](source-policy.md)
+
+## Internet-Draft search
+
+`draft_search` uses the same quoting, escaping, Boolean precedence,
+and limits described above. Its `in::title` and `in::fulltext`
+predicates operate on reviewed Draft metadata and eligible verified TXT.
+A missing or denied original leaves a body predicate unknown. A
+relationship with incomplete coverage can establish a positive match,
+while an absent edge leaves the predicate unknown.
+
+```text
+id::series:"draft-ietf-quic-transport" AND relation::published_as:rfc:9000
+id::draft:"draft-example-04" AND in::fulltext:"literal bytes"
+is::active:true AND in::title:'transport security'
+relation::replaced_by:series:"draft-example-next"
+```
+
+Identity predicates take a double-quoted canonical revision or series.
+Lifecycle fields are `active`, `expired`, `withdrawn`, `superseded`,
+`replaced`, and `published_as_rfc`. Use `replaces` and `replaced_by`
+with a typed series target. A positive full-text predicate can
+supply a snippet when its coordinates and original bytes are authorized.
+[Internet-Draft tool arguments](mcp.md#internet-draft-research)

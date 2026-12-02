@@ -13,3 +13,6 @@ shutdown_timeout_ms = 2000
 [search]
 exact_profile = "legacy"
 disable_byte_index = false
+
+[draft]
+expose = false

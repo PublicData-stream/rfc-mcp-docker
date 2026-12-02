@@ -2705,3 +2705,36 @@ The deterministic Phase 12 Compose case is wired
 into the native CI matrix. Local qualification applies to the named sample
 scope. The source-policy matrix requires separate recorded approval for
 any official durable retention and each disclosure operation.
+
+## Internet-Draft Phase 13
+
+Schema 18 seals reviewed metadata and typed relationship facts in format-8
+Draft manifests. Metadata receipts also cover known revisions without
+TXT. The six opt-in tools share the existing MCP transport and current
+rights fence. Format 6 and 7 remain readable through the private tools.
+[Public contract](mcp.md#internet-draft-research) ·
+[Metadata review](source-policy.md#draft-metadata-approval)
+
+| Check | Observed result |
+| --- | --- |
+| Offline workspace and all features | Passed the Rust gate, Clippy, workspace and documentation tests, and the MCP wire probe. The HTTP mutation suite completed 258 cases. The five RFC schema definitions equal the baseline, and all eleven tool schemas validate. |
+| PostgreSQL 19 and rootful Phase 0 | A disposable fresh installation reached schema 18 and the three public Draft views were readable by Serve. Phase 0 passed the service images, database credentials and grants, confinement, and MCP transport. |
+| Rootful Compose Phase 5 | Passed RFC exact-byte reads, retained cursors, retirement, buffered revocation, and database restart recovery. |
+| Rootful and rootless Compose Phase 13 | Passed discovery, all six tools, metadata-only history, latest-known and active-only selection, exact and token search, typed RFC links, original-byte paging, regex coordinates, current denials, and cursor substitution checks. A rootful replay also suppressed exact and regex matches from a corrupt canonical original. |
+| Rootless Compose Phases 10 and 12 | Passed private publication and rollback, shared CAS and reader fencing, paired mixed-corpus backup and restore, legacy format-7 reads, and current restriction ledger replay. |
+| Minikube schema 17 to 18 | Passed the maintenance upgrade with a populated RFC table and an in-progress Draft generation. The verified backup and the second startup preserved the building generation. |
+| Rootless Minikube mixed-corpus matrix | Passed fresh and populated installations, preserved RFC responses and cursors, restored format-7 and format-8 pairs, and replayed newer denials. Checked default and enabled discovery, read-only grants, and cursor substitution in both directions. |
+| Official Datatracker metadata | Eight paced requests returned HTTP 200. Rechecks were stable for the three named series, the six basic states, and the outgoing and incoming relationship queries. The replay observed active-state evidence, a replacement link, and the series-level RFC 9000 publication link. It used metadata requests only. |
+
+The local gates used `scripts/phase0/check-rust.sh`, the frozen all-feature
+Cargo checks, `scripts/phase8/http-smoke.py`, and the native Compose
+runner. The populated Minikube upgrade used
+`scripts/https-discovery/minikube_upgrade.py --source-schema 17`.
+
+The sample establishes the observed relationship and state wire forms.
+Production activation and full-archive qualification remain later gates.
+
+The first format-8 Minikube restore stopped before PostgreSQL initialization.
+The fixture now creates and assigns the restore directory to the database
+user before mounting it. The full replay then restored the format-8 pair
+and reopened the same Draft catalog.
