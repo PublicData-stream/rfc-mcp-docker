@@ -324,3 +324,24 @@ to promote a ready private Draft generation and
 retained one. Both give effect to current denials and advance the Draft
 sequence. A successful later window replaces an unpromoted daily
 candidate through guarded discard. [Rights review](source-policy.md#exact-draft-approvals)
+
+### Draft operational status
+
+The private Sync monitor reports Draft worker state alongside RFC jobs.
+`status` shows the Draft pointer, sequence, latest window and staged job,
+and the pending notification count. `watch` follows the live worker and
+`diagnose` warns when the latest refresh is incomplete or when an enabled
+sampler has gone 24 hours without a verified refresh. Publication time
+is tracked separately. Events recorded before schema 19 may have unknown
+publication times.
+
+RFC jobs can preempt Draft transport and staging. Interrupted transfers
+keep their reserved request and byte charges. A window whose listing
+was interrupted can report incomplete coverage. Draft work defers when
+the next write would consume RFC spool or mirror reserves, including when
+the two directories share an underlying filesystem. The check reserves
+an additional peer capture and, when staging is enabled, one bounded
+window in each writable store.
+
+Run `draft status --json` for per-revision evidence and use `status --json`
+for the compact operational view. [Enable or withdraw Draft tools](deployment.md#internet-draft-exposure)

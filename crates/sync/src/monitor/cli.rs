@@ -64,6 +64,7 @@ impl Report {
                     date(wait.next_attempt_ms)
                 )?;
             }
+            writeln!(output, "Draft Sync {}", live.draft.label())?;
             if let Some(run) = &live.last {
                 write_run(output, "Last run", run)?;
             }
@@ -85,6 +86,16 @@ impl Report {
                 )?,
             }
             writeln!(output, "Source rights epoch {}", db.rights_epoch)?;
+            if let Some(draft) = &db.draft {
+                writeln!(
+                    output,
+                    "Draft generation {:?}, publication sequence {}, refresh {}",
+                    draft.generation_id, draft.publication_sequence, draft.refresh
+                )?;
+                if let Some(pending) = draft.pending_notifications {
+                    writeln!(output, "Draft notifications pending {pending}")?;
+                }
+            }
             for (decision, count) in &db.policy_documents {
                 writeln!(output, "Source policy {decision} {count} documents")?;
             }

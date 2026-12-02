@@ -16,6 +16,14 @@ pub(crate) const ROOT: &str = "/rfc-https-spool";
 pub(crate) const MANUAL_SOCKET: &str = "/rfc-https-spool/operator.sock";
 
 pub(crate) fn preflight(accepted: u64) -> Result<(u64, u64)> {
+    preflight_with(accepted, 0, 0)
+}
+
+pub(crate) fn preflight_with(
+    accepted: u64,
+    extra_bytes: u64,
+    extra_inodes: u64,
+) -> Result<(u64, u64)> {
     private_root()?;
     let root = c"/rfc-https-spool";
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -30,8 +38,9 @@ pub(crate) fn preflight(accepted: u64) -> Result<(u64, u64)> {
     if available
         < accepted
             .checked_add(640 * 1024 * 1024)
+            .and_then(|reserve| reserve.checked_add(extra_bytes))
             .ok_or("spool size overflow")?
-        || stats.f_favail < 40_016
+        || stats.f_favail < 40_016 + extra_inodes
         || stats.f_frsize > 4096
     {
         return Err(crate::diagnostics::CapacityPressure(

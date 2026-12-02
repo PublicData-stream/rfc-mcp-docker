@@ -8,13 +8,13 @@ use crate::{
     feed_broker::Broker,
     inventory,
     manual::{Manual, Reply},
-    monitor::{Live, RetryWait, Socket},
+    monitor::{DraftWork, Live, RetryWait, Socket},
     shutdown::Shutdown,
     upstream::Upstream,
 };
 use rfc_mcp_docker::control::{
-    self, Client, Command, GenerationCommitted, Keys, Link, Outcome, Rejection, SyncRequested,
-    jitter,
+    self, Client, Command, DraftGenerationCommitted, GenerationCommitted, Keys, Link, Outcome,
+    Rejection, SyncRequested, jitter,
 };
 use rfc_storage::{fixture_boundary, postgres::Result};
 use serde_json::json;
@@ -230,7 +230,14 @@ pub(crate) async fn watch_leader(leader: &Writer) -> Result<()> {
 }
 
 async fn heartbeat(leader: &Writer) -> Result<()> {
-    timeout(HEARTBEAT, leader.client.simple_query("SELECT 1")).await??;
+    let locked: bool = timeout(HEARTBEAT, leader.client.query_one(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid()
+          AND locktype='advisory' AND classid=4294967295::oid AND objid=4294967293::oid AND objsubid=1 AND granted)",
+        &[],
+    )).await??.try_get(0)?;
+    if !locked {
+        return Err("Sync leader no longer owns the egress advisory lock".into());
+    }
     Ok(())
 }
 
@@ -238,7 +245,7 @@ async fn accept(command: Command, broker: &Broker) -> std::result::Result<Outcom
     let event = match command {
         Command::FeedPoll(poll) => return Ok(Outcome::Feed(broker.poll(&poll))),
         Command::Sync(event) => event,
-        Command::Generation(_) => return Err(Rejection::Conflict),
+        Command::Generation(_) | Command::DraftGeneration(..) => return Err(Rejection::Conflict),
     };
     let mut writer = Writer::connect()
         .await
@@ -531,6 +538,9 @@ async fn worker(
     let mut daily = Instant::now() + jitter(schedule.daily);
     let mut hourly = Instant::now() + jitter(schedule.hourly);
     let mut draft = None;
+    if config.ingestion.draft.enabled {
+        live.draft(DraftWork::Idle);
+    }
     let mut draft_due = Instant::now();
     while shutdown.check().is_ok() {
         if let Some(scope) = manual.claim() {
@@ -602,21 +612,36 @@ async fn worker(
                 {
                     stop_draft(&mut draft).await;
                     let draft_config = config.ingestion.draft.clone();
+                    let accepted = config.ingestion.max_accepted_bytes;
                     let upstream = upstream.clone();
+                    let live = live.clone();
                     let stop = Shutdown::new();
                     let child = stop.clone();
+                    live.draft(DraftWork::Running);
                     draft = Some((
                         stop,
                         tokio::spawn(async move {
-                            if crate::draft_acquisition::run(&draft_config, &upstream, &child)
-                                .await
-                                .is_err()
-                                && child.check().is_ok()
-                            {
+                            let result = crate::draft_acquisition::run(
+                                &draft_config,
+                                &upstream,
+                                &child,
+                                Some(accepted),
+                            )
+                            .await;
+                            let state = match result {
+                                Ok(()) => DraftWork::Idle,
+                                Err(_) if child.check().is_err() => DraftWork::Preempted,
+                                Err(ref error) if error.is::<diagnostics::CapacityPressure>() => {
+                                    DraftWork::CapacityDeferred
+                                }
+                                Err(_) => DraftWork::Failed,
+                            };
+                            live.draft(state);
+                            if !matches!(state, DraftWork::Idle) {
                                 diagnostics::event(
                                     Level::Warn,
-                                    "draft_acquisition_deferred",
-                                    || json!({}),
+                                    "draft_work_deferred",
+                                    || json!({"state": state}),
                                 );
                             }
                         }),
@@ -640,9 +665,16 @@ async fn worker(
 }
 
 async fn stop_draft(task: &mut Option<(Shutdown, tokio::task::JoinHandle<()>)>) {
-    if let Some((stop, job)) = task.take() {
+    if let Some((stop, mut job)) = task.take() {
         stop.stop();
-        if job.await.is_err() {
+        let result = match timeout(Duration::from_secs(5), &mut job).await {
+            Ok(result) => result,
+            Err(_) => {
+                job.abort();
+                job.await
+            }
+        };
+        if result.is_err() {
             diagnostics::event(Level::Warn, "draft_acquisition_worker_failed", || json!({}));
         }
     }
@@ -709,7 +741,9 @@ async fn dispatch(mut client: Client, base_retry: Duration) -> Result<()> {
             &[],
         ).await?;
         let Some(row) = row else {
-            sleep(LOOP_TICK).await;
+            if !dispatch_draft(&writer, &mut client, base_retry).await? {
+                sleep(LOOP_TICK).await;
+            }
             continue;
         };
         let event = GenerationCommitted {
@@ -757,5 +791,71 @@ async fn dispatch(mut client: Client, base_retry: Duration) -> Result<()> {
                 })
             });
         }
+        dispatch_draft(&writer, &mut client, base_retry).await?;
     }
+}
+
+async fn dispatch_draft(
+    writer: &Writer,
+    client: &mut Client,
+    base_retry: Duration,
+) -> Result<bool> {
+    let Some(row) = writer.client.query_opt(
+        "SELECT publication_sequence, generation_id, encode(event_identity,'hex'), action, attempts
+         FROM rfc.draft_outbox WHERE delivered_at IS NULL AND next_attempt_at <= clock_timestamp()
+         ORDER BY next_attempt_at, publication_sequence LIMIT 1", &[],
+    ).await? else {
+        return Ok(false);
+    };
+    let event = DraftGenerationCommitted {
+        publication_sequence: row.try_get(0)?,
+        generation_id: row.try_get(1)?,
+        event_identity: row.try_get(2)?,
+        rollback: row.try_get::<_, &str>(3)? == "rollback",
+    };
+    let attempts: i32 = row.try_get(4)?;
+    let retry = jitter((base_retry * (1 << attempts.min(10))).min(Duration::from_secs(3600)))
+        .as_secs() as i64;
+    let Some(claim) = writer.client.query_opt(
+        "UPDATE rfc.draft_outbox SET attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END,
+             next_attempt_at = clock_timestamp() + make_interval(secs => $3::bigint)
+         WHERE publication_sequence=$1 AND attempts=$2 AND delivered_at IS NULL
+             AND next_attempt_at <= clock_timestamp()
+         RETURNING attempts,next_attempt_at::text",
+        &[&event.publication_sequence, &attempts, &retry],
+    ).await? else {
+        return Ok(false);
+    };
+    let attempt: i32 = claim.try_get(0)?;
+    let reserved: &str = claim.try_get(1)?;
+    let outcome = match client.notify_draft(&event).await {
+        Ok(Outcome::Observed) => "observed",
+        Ok(Outcome::Superseded) => "superseded",
+        _ => {
+            diagnostics::event(Level::Warn, "draft_notification_retry", || {
+                json!({
+                    "publication_sequence":event.publication_sequence,"attempt":attempt,
+                    "retry_reserved_until":reserved,
+                })
+            });
+            return Ok(true);
+        }
+    };
+    fixture_boundary("before_draft_outbox_ack");
+    writer
+        .client
+        .execute(
+            "UPDATE rfc.draft_outbox SET delivered_at=clock_timestamp(),outcome=$4
+         WHERE publication_sequence=$1 AND attempts=$2 AND next_attempt_at=$3::text::timestamptz
+            AND delivered_at IS NULL",
+            &[&event.publication_sequence, &attempt, &reserved, &outcome],
+        )
+        .await?;
+    fixture_boundary("after_draft_outbox_ack");
+    diagnostics::event(Level::Info, "draft_notification_delivered", || {
+        json!({
+            "publication_sequence":event.publication_sequence,"attempt":attempt,"outcome":outcome,
+        })
+    });
+    Ok(true)
 }

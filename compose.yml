@@ -16,7 +16,7 @@ x-db-client: &db-client
   RFC_DB_PASSWORD_FILE: /run/secrets/db_password
 
 x-schema-target: &schema-target
-  RFC_STORAGE_SCHEMA_TARGET: "18"
+  RFC_STORAGE_SCHEMA_TARGET: "19"
 
 x-sync-staging: &sync-staging
   volumes:

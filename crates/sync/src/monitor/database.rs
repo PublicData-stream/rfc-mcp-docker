@@ -83,6 +83,86 @@ pub(super) struct Notification {
 }
 
 #[derive(Serialize)]
+pub(super) struct DraftSnapshot {
+    pub generation_id: Option<i64>,
+    pub publication_sequence: i64,
+    pub public_format_ready: bool,
+    pub published_ms: Option<i64>,
+    pub latest_window_ms: Option<i64>,
+    pub first_window_ms: Option<i64>,
+    pub refresh: &'static str,
+    pub last_verified_ms: Option<i64>,
+    pub next_attempt_ms: Option<i64>,
+    pub staged_job: Option<serde_json::Value>,
+    pub pending_notifications: Option<i64>,
+}
+
+impl DraftSnapshot {
+    pub fn stale(&self, sampled_at_ms: i64) -> bool {
+        self.last_verified_ms
+            .or(self.first_window_ms)
+            .is_some_and(|last| sampled_at_ms.saturating_sub(last) >= 86_400_000)
+    }
+}
+
+async fn draft_snapshot(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<DraftSnapshot>> {
+    let schema: i32 = tx
+        .query_one("SELECT max(version) FROM rfc.schema_migrations", &[])
+        .await?
+        .try_get(0)?;
+    if schema < 19 {
+        return Ok(None);
+    }
+    let row = tx.query_one(
+        "SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format=8,false),
+                (extract(epoch FROM published.committed_at)*1000)::bigint,
+                w.started_us/1000,
+                CASE WHEN w.started_us IS NULL THEN 'pending'
+                     WHEN w.state->'result'->>'incomplete' = 'true' THEN 'incomplete'
+                     WHEN w.state->'result'->>'incomplete' = 'false' THEN 'verified'
+                     ELSE 'in_progress' END,
+                (SELECT coalesce((state->>'closing_us')::bigint,started_us)/1000
+                 FROM rfc.draft_acquisition_windows
+                 WHERE state->'result'->>'incomplete'='false'
+                 ORDER BY started_us DESC LIMIT 1),
+                CASE WHEN (w.state->>'cooldown_us')::bigint > 0
+                     THEN (w.state->>'cooldown_us')::bigint/1000 END,
+                (SELECT jsonb_build_object('generation_id',j.generation_id,'state',j.state)::text
+                 FROM rfc.draft_jobs j ORDER BY j.generation_id DESC LIMIT 1),
+                (SELECT count(*) FROM rfc.draft_outbox WHERE delivered_at IS NULL),
+                (SELECT min(started_us)/1000 FROM rfc.draft_acquisition_windows)
+         FROM rfc.draft_active_generation a
+         LEFT JOIN rfc.draft_generations g ON g.id=a.generation_id
+         LEFT JOIN rfc.draft_outbox published ON published.publication_sequence=a.publication_sequence
+         LEFT JOIN LATERAL (
+             SELECT started_us,state FROM rfc.draft_acquisition_windows
+             ORDER BY started_us DESC LIMIT 1
+         ) w ON true", &[],
+    ).await?;
+    Ok(Some(DraftSnapshot {
+        generation_id: row.try_get(0)?,
+        publication_sequence: row.try_get(1)?,
+        public_format_ready: row.try_get(2)?,
+        published_ms: row.try_get(3)?,
+        latest_window_ms: row.try_get(4)?,
+        first_window_ms: row.try_get(10)?,
+        refresh: match row.try_get::<_, &str>(5)? {
+            "verified" => "verified",
+            "incomplete" => "incomplete",
+            "in_progress" => "in_progress",
+            _ => "pending",
+        },
+        last_verified_ms: row.try_get(6)?,
+        next_attempt_ms: row.try_get(7)?,
+        staged_job: row
+            .try_get::<_, Option<&str>>(8)?
+            .map(serde_json::from_str)
+            .transpose()?,
+        pending_notifications: row.try_get(9)?,
+    }))
+}
+
+#[derive(Serialize)]
 pub(super) struct Snapshot {
     pub sampled_at_ms: i64,
     pub active_generation_id: Option<i64>,
@@ -93,6 +173,7 @@ pub(super) struct Snapshot {
     pub oldest_pending_notification: Option<Notification>,
     pub rights_epoch: i64,
     pub policy_documents: BTreeMap<String, i64>,
+    pub draft: Option<DraftSnapshot>,
 }
 
 pub(super) async fn read() -> std::result::Result<Snapshot, Availability> {
@@ -155,6 +236,7 @@ async fn snapshot() -> Result<Snapshot> {
         ) counted GROUP BY effective", &[&active],
     ).await?.into_iter().map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<_>>()?;
+    let draft = draft_snapshot(&tx).await?;
     tx.commit().await?;
 
     let mut snapshot = Snapshot {
@@ -167,6 +249,7 @@ async fn snapshot() -> Result<Snapshot> {
         oldest_pending_notification: None,
         rights_epoch: epoch,
         policy_documents,
+        draft,
     };
     for row in rows {
         let job = Job::read(row)?;

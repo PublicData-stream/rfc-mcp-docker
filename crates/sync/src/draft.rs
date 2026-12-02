@@ -1,6 +1,6 @@
 //! Private candidate construction and sequence-checked Draft publication.
 
-use crate::{Writer, register_blob};
+use crate::{Writer, register_blob, shutdown::Shutdown};
 use rfc_core::{
     BlobDigest, Coverage, DraftFormat, DraftName, DraftRevisionId, GenerationId, RfcNumber,
 };
@@ -123,7 +123,7 @@ pub struct Candidate<'a> {
 /// Stage a bounded, privately authorized batch. The callers own upstream
 /// observation and rights assessment. Phase 10 calls this only from fixtures.
 pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
-    stage_inner(candidate, None).await
+    stage_inner(candidate, None, &Shutdown::new()).await
 }
 
 pub(crate) struct ReviewedWindow {
@@ -136,13 +136,25 @@ pub(crate) struct ReviewedWindow {
 pub(crate) async fn stage_reviewed(
     candidate: Candidate<'_>,
     window: ReviewedWindow,
+    stop: &Shutdown,
+    accepted: Option<u64>,
 ) -> Result<GenerationId> {
-    stage_inner(candidate, Some(window)).await
+    stop.until(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        async {
+            if let Some(accepted) = accepted {
+                crate::draft_acquisition::check_capacity(accepted, true)?;
+            }
+            stage_inner(candidate, Some(window), stop).await
+        },
+    )
+    .await
 }
 
 async fn stage_inner(
     candidate: Candidate<'_>,
     reviewed: Option<ReviewedWindow>,
+    stop: &Shutdown,
 ) -> Result<GenerationId> {
     if !(1..=MAX_BATCH_REVISIONS).contains(&candidate.revisions.len())
         || candidate
@@ -169,7 +181,11 @@ async fn stage_inner(
     let _coordinator = writer.acquire_coordinator().await?;
     let mirror = BlobWriter::open(&mirror_root())?;
     let tx = writer.client.transaction().await?;
-    tx.batch_execute(DURABLE_WRITE).await?;
+    tx.batch_execute(if reviewed.is_some() {
+        "SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '2s'"
+    } else {
+        DURABLE_WRITE
+    }).await?;
     if tx
         .query_one(
             "SELECT to_regclass('rfc.draft_restrictions') IS NOT NULL",
@@ -236,6 +252,7 @@ async fn stage_inner(
     let mut admitted = BTreeSet::new();
     let mut incomplete = false;
     for revision in candidate.revisions {
+        stop.check()?;
         if !admitted.insert(revision.id.clone()) {
             return Err("Draft candidate contains a duplicate revision".into());
         }
@@ -260,6 +277,7 @@ async fn stage_inner(
             .await?;
         }
         for artifact in revision.artifacts {
+            stop.check()?;
             let format = artifact.format.extension();
             let member = reviewed
                 .as_ref()
@@ -324,6 +342,7 @@ async fn stage_inner(
     for link in candidate.links {
         write_link(&tx, generation, link).await?;
     }
+    stop.check()?;
     let generation_id = GenerationId::new(generation).ok_or("invalid Draft generation ID")?;
     mirror.prepare_generation_fence(generation_id)?;
     let seal = manifest(&tx, generation_id).await?;

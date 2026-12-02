@@ -22,8 +22,8 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 18] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+const SCHEMA_VERSIONS: [i32; 19] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
 ];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
@@ -292,6 +292,18 @@ impl RuntimeRole {
                     "draft_metadata_approvals:INSERT",
                     "draft_metadata_members:SELECT",
                     "draft_metadata_members:INSERT",
+                ],
+            };
+            grants.extend(extra.iter().map(|entry| (*entry).to_owned()));
+        }
+        if schema >= 19 {
+            let extra: &[&str] = match self {
+                Self::Serve => &["observe_draft_publication(bigint,bigint,bytea,text):EXECUTE"],
+                Self::Sync => &[
+                    "draft_outbox.attempts:UPDATE",
+                    "draft_outbox.next_attempt_at:UPDATE",
+                    "draft_outbox.delivered_at:UPDATE",
+                    "draft_outbox.outcome:UPDATE",
                 ],
             };
             grants.extend(extra.iter().map(|entry| (*entry).to_owned()));

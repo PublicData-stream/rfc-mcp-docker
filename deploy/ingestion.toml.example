@@ -38,6 +38,7 @@ retry_backoff_seconds = [5, 30]
 batch_size = 32
 
 # Optional private observation of exact public Internet-Draft revisions.
+# Sync uses spare capacity and preserves the RFC spool and mirror reserves.
 [ingestion.draft]
 enabled = false
 sample_revisions = []

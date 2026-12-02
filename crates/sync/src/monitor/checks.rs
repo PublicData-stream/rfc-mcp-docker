@@ -64,6 +64,44 @@ fn finding(
 pub(super) fn diagnose(live: &Source<Snapshot>, db: &Source<database::Snapshot>) -> Vec<Finding> {
     let mut findings = Vec::new();
     let live_data = live.data.as_ref();
+    if let Some(snapshot) = &db.data
+        && let Some(draft) = &snapshot.draft
+        && live_data.map_or_else(
+            || SyncConfig::load().is_ok_and(|config| config.ingestion.draft.enabled),
+            |live| live.draft != super::DraftWork::Disabled,
+        )
+    {
+        let action = "Inspect draft status --json and the Sync logs.";
+        if draft.refresh == "incomplete"
+            || live_data.is_some_and(|d| d.draft == super::DraftWork::Failed)
+        {
+            findings.push(finding(
+                "draft_refresh_incomplete",
+                Severity::Warning,
+                "Draft refresh failed or has incomplete coverage.",
+                action,
+                json!({}),
+            ));
+        }
+        if draft.stale(snapshot.sampled_at_ms) {
+            findings.push(finding(
+                "draft_refresh_stale",
+                Severity::Warning,
+                "Draft refresh has no verified result in the last 24 hours.",
+                action,
+                json!({"last_verified_ms": draft.last_verified_ms}),
+            ));
+        }
+        if live_data.is_some_and(|d| d.draft == super::DraftWork::CapacityDeferred) {
+            findings.push(finding(
+                "draft_capacity_deferred",
+                Severity::Warning,
+                "Draft acquisition or staging is waiting for disk capacity.",
+                action,
+                json!({}),
+            ));
+        }
+    }
     let active = live_data.is_some_and(|data| data.active.is_some());
     if live_data.is_none() {
         let severity = match live.state {

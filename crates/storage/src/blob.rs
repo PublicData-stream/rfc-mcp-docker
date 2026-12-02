@@ -257,6 +257,17 @@ impl BlobWriter {
         Self::writable_root(path).map(drop)
     }
 
+    /// Returns free bytes, free inodes, and the backing device for the verified mount.
+    pub fn available(path: &Path) -> io::Result<(u64, u64, u64)> {
+        let root = Self::writable_root(path)?;
+        let stats = fs::fstatvfs(&root)?;
+        let bytes = stats
+            .f_bavail
+            .checked_mul(stats.f_frsize)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((bytes, stats.f_favail, fs::fstat(&root)?.st_dev))
+    }
+
     /// Opens a writable mirror and durably prepares its private directories.
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = Self::writable_root(path)?;

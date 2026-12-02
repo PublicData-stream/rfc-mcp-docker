@@ -228,7 +228,7 @@ pub(super) async fn complete(
     window: &Window,
     revisions: &[DraftRevisionId],
     spool: &Spool,
-    stop: &Shutdown,
+    (stop, accepted): (&Shutdown, Option<u64>),
 ) -> Result<Option<GenerationId>> {
     let Some(result) = &window.result else {
         return Ok(None);
@@ -399,7 +399,9 @@ pub(super) async fn complete(
             .filter_map(|id| window.metadata(id).map(|facts| (id.clone(), facts)))
             .collect(),
     };
-    Ok(Some(draft::stage_reviewed(candidate, reviewed).await?))
+    Ok(Some(
+        draft::stage_reviewed(candidate, reviewed, stop, accepted).await?,
+    ))
 }
 
 async fn prior_correction(
@@ -447,7 +449,11 @@ pub(super) fn clear_disabled() -> Result<()> {
     }
 }
 
-pub(super) async fn discard_superseded(writer: &Writer, current: GenerationId) -> Result<()> {
+pub(super) async fn discard_superseded(
+    writer: &Writer,
+    current: GenerationId,
+    stop: &Shutdown,
+) -> Result<()> {
     let id = i64::try_from(current.get())?;
     let rows = writer
         .client
@@ -461,6 +467,7 @@ pub(super) async fn discard_superseded(writer: &Writer, current: GenerationId) -
         )
         .await?;
     for row in rows {
+        stop.check()?;
         if let Some(id) = GenerationId::new(row.try_get(0)?) {
             crate::maintain_drafts(crate::Maintenance::Discard(id)).await?;
         }

@@ -14,5 +14,6 @@ shutdown_timeout_ms = 2000
 exact_profile = "legacy"
 disable_byte_index = false
 
+# Expose reviewed Drafts after publishing a format-8 generation.
 [draft]
 expose = false

@@ -1,6 +1,6 @@
 use super::{
-    Ack, Command, FeedPoll, FeedReply, GenerationCommitted, Keys, Link, Outcome, Rejection, Result,
-    Route, SyncRequested,
+    Ack, Command, DraftGenerationCommitted, FeedPoll, FeedReply, GenerationCommitted, Keys, Link,
+    Outcome, Rejection, Result, Route, SyncRequested,
     auth::{Authentication, Envelope, Receiver, decimal, decode, encode, random},
     invalid, unix_seconds,
 };
@@ -313,6 +313,7 @@ impl Client {
         }
         self.deliver(Route::Sync, event.event_id, serde_json::to_vec(event)?)
             .await
+            .map(drop)
     }
 
     pub async fn notify_generation(&mut self, event: &GenerationCommitted) -> Result<()> {
@@ -322,6 +323,19 @@ impl Client {
         self.deliver(
             Route::Generation,
             event.event_id,
+            serde_json::to_vec(event)?,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn notify_draft(&mut self, event: &DraftGenerationCommitted) -> Result<Outcome> {
+        if self.link != Link::SyncServe {
+            return Err(invalid("wrong control link").into());
+        }
+        self.deliver(
+            Route::DraftGeneration,
+            event.ack_id()?,
             serde_json::to_vec(event)?,
         )
         .await
@@ -358,19 +372,27 @@ impl Client {
         Ok(response)
     }
 
-    async fn deliver(&mut self, route: Route, event_id: uuid::Uuid, body: Vec<u8>) -> Result<()> {
+    async fn deliver(
+        &mut self,
+        route: Route,
+        event_id: uuid::Uuid,
+        body: Vec<u8>,
+    ) -> Result<Outcome> {
         let response = self.request(route, &body).await?;
         let ack: Ack = serde_json::from_slice(&response)?;
         if ack.event_id != event_id
             || !matches!(
-                (route, ack.outcome),
+                (route, &ack.outcome),
                 (Route::Sync, Outcome::Accepted)
-                    | (Route::Generation, Outcome::Observed | Outcome::Superseded)
+                    | (
+                        Route::Generation | Route::DraftGeneration,
+                        Outcome::Observed | Outcome::Superseded
+                    )
             )
         {
             return Err(invalid("invalid control acknowledgment").into());
         }
-        Ok(())
+        Ok(ack.outcome)
     }
 
     async fn exchange(&self, route: Route, epoch: &str, body: &[u8]) -> Result<Vec<u8>> {

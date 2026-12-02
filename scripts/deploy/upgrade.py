@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+from maintain import read_inventory
+
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = ROOT / "migrations"
 SERVE, SYNC, FEED = ("rfc-mcp-docker-" + role for role in ("serve", "sync", "feed"))
@@ -211,6 +213,15 @@ def verify_backup(stack, backup, inventory):
         if capture(["b3sum", "--", str(blob)]).split()[0] != digest:
             raise ValueError(f"backup blob {digest} has the wrong BLAKE3 digest")
 
+    for key in ("readable", "draft_readable", "draft_ready"):
+        for generation in inventory.get(key, "").splitlines():
+            if not re.fullmatch(r"[1-9][0-9]*", generation):
+                raise ValueError("invalid generation in the backup inventory")
+            if "draft_pointer" in inventory:
+                fence = backup_file(backup, Path("mirror", "generation-locks", generation))
+                if fence.stat().st_size:
+                    raise ValueError("backup generation fence is not empty")
+
 
 def upgrade(args):
     versions = sorted(int(path.name[:4]) for path in MIGRATIONS.glob("[0-9][0-9][0-9][0-9]-*.sql"))
@@ -239,8 +250,16 @@ def upgrade(args):
                 raise ValueError(f"unsupported source migration history {history}")
             if args.backup_dir is None:
                 raise ValueError("--backup-dir is required before applying migrations")
-            inventory = {name: query(sql + ";") for name, sql in INVENTORY.items()}
-            verify_backup(stack, args.backup_dir.resolve(strict=True), inventory)
+            backup = args.backup_dir.resolve(strict=True)
+            if source >= 15:
+                receipt = json.loads(backup_file(backup, "receipt.json").read_text())
+                if receipt.get("history") != history or receipt.get("postgres_major") != 19:
+                    raise ValueError("paired backup history does not match the source")
+                inventory = read_inventory(lambda statement: query(statement.strip() + ";"), history,
+                                           include_draft_jobs=receipt["inventory_version"] >= 5)
+            else:
+                inventory = {name: query(sql + ";") for name, sql in INVENTORY.items()}
+            verify_backup(stack, backup, inventory)
             pointer = inventory["pointer"].strip()
             readable = ",".join(inventory["readable"].splitlines())
             if not re.fullmatch(r"[0-9]*\|[0-9]+", pointer) or not re.fullmatch(r"(?:[0-9]+(?:,[0-9]+)*)?", readable):
@@ -418,6 +437,31 @@ ORDER BY b.byte_length, d.rfc_id LIMIT 1
             raise ValueError("Serve MCP original differs from the stored byte length or digest")
         print(f"Serve MCP verified byte-exact RFC {rfc}", flush=True)
     print(f"Serve MCP verified generation {generation} at sequence {sequence}", flush=True)
+
+
+def verify_draft_serve(stack):
+    pointer = capture(stack.exec(*PSQL, "-c", """
+        SELECT a.generation_id,a.publication_sequence,coalesce(g.manifest_format=8,false)
+        FROM rfc.draft_active_generation a
+        LEFT JOIN rfc.draft_generations g ON g.id=a.generation_id
+    """)).strip().split("|")
+    generation, sequence, public_format = pointer
+    metrics = capture([*stack.compose, "exec", "-T", SERVE, "wget", "-qO-", "-T", "4",
+                       "http://127.0.0.1:8781/metrics"])
+    exposed = re.search(r"(?m)^rfc_mcp_draft_exposure_enabled ([01])$", metrics)
+    if exposed is None:
+        raise ValueError("Serve did not report Draft exposure configuration")
+    expected = exposed[1] == "1" and public_format == "t"
+    tools = serve_rpc(stack, "tools/list")["tools"]
+    catalog = {tool["name"] for tool in tools if tool["name"].startswith("draft_")}
+    public_tools = {"draft_list", "draft_search", "draft_get", "draft_table", "draft_rg", "draft_history"}
+    if catalog != (public_tools if expected else set()):
+        raise ValueError("Serve Draft discovery does not match the restored Draft pointer and configuration")
+    if expected:
+        page = serve_rpc(stack, "tools/call", "draft_list", {"limit": 1})["structuredContent"]
+        if (page["generation_id"], page["publication_sequence"], page["coverage"]) != (generation, sequence, "partial"):
+            raise ValueError("Serve Draft list returned unexpected generation, sequence, or coverage")
+    print(f"Serve verified Draft pointer {generation or 'empty'} at sequence {sequence}", flush=True)
 
 
 @contextmanager
@@ -999,6 +1043,8 @@ def automatic(args):
         run_compose(stack, "up", "-d", "--wait", "--wait-timeout", "60", "--pull", "never", SERVE)
         try:
             verify_serve(stack, pointer)
+            if int(target) >= 19:
+                verify_draft_serve(stack)
         except (KeyError, OSError, ValueError, subprocess.SubprocessError):
             run_compose(stack, "stop", "-t", "30", SERVE, timeout=55)
             raise

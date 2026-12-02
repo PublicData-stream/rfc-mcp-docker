@@ -90,11 +90,38 @@ pub(crate) struct RetryWait {
     pub next_attempt_ms: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DraftWork {
+    #[default]
+    Disabled,
+    Idle,
+    Running,
+    Preempted,
+    CapacityDeferred,
+    Failed,
+}
+
+impl DraftWork {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Preempted => "preempted",
+            Self::CapacityDeferred => "deferred for capacity",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Snapshot {
     active: Option<RunSnapshot>,
     last: Option<RunSnapshot>,
     retry_wait: Option<RetryWait>,
+    #[serde(default)]
+    draft: DraftWork,
 }
 
 #[derive(Default)]
@@ -102,6 +129,7 @@ struct State {
     active: Option<Run>,
     last: Option<Run>,
     retry_wait: Option<RetryWait>,
+    draft: DraftWork,
 }
 
 #[derive(Clone, Default)]
@@ -123,12 +151,17 @@ impl Live {
         self.0.lock().unwrap().retry_wait = retry_wait;
     }
 
+    pub fn draft(&self, work: DraftWork) {
+        self.0.lock().unwrap().draft = work;
+    }
+
     fn snapshot(&self) -> Snapshot {
         let state = self.0.lock().unwrap();
         Snapshot {
             active: state.active.as_ref().map(Run::snapshot),
             last: state.last.as_ref().map(Run::snapshot),
             retry_wait: state.retry_wait,
+            draft: state.draft,
         }
     }
 }

@@ -43,7 +43,7 @@ Sync runs recovery before each reconciliation and sweeps abandoned spool and CAS
 
 ## Backup and restore
 
-For schema 15 or 16, stop Feed, Sync, one-shot writers, Serve, and PostgreSQL.
+For schema 15 and later, stop Feed, Sync, one-shot writers, Serve, and PostgreSQL.
 Run `compose run --rm --no-deps db-maintenance --backup-only` using the
 same project, context, and environment as deployment. Maintenance restores
 the database into an isolated cluster and verifies the paired canonical
@@ -89,13 +89,15 @@ this archive and inventory layout in a new private directory on
 restores the archive in an isolated PostgreSQL cluster, and publishes a
 receipt only after the restored data matches the source. The previous
 supplied-backup command remains available for manual recovery on a
-quiescent deployment.
+quiescent deployment. For schema 15 and later, use a verified
+maintenance backup with the matching receipt and both corpora's inventory
+files. The RFC-only manual backup commands above apply to older schemas.
 
 Restore into fresh volumes with the proxy route closed and all three application processes stopped. Provision PostgreSQL and the scoped roles as in the [deployment guide](deployment.md). Provision fresh secrets for the restored instance, or securely supply the prior cursor key when outstanding cursors must survive.
 
 1. Verify the backup inventory, then restore the schema and data over the peer socket using `pg_restore --clean --if-exists --exit-on-error -U postgres -d rfc` with `corpus.dump` on stdin.
-2. For schema 15 or 16, apply `psql -X -U postgres -d rfc -f /migrations/restore-drafts.sql` over the peer socket. This restores the owner-only lock grant and repairs an allocator watermark behind either corpus.
-3. Install the verified canonical tree on the fresh mirror. Restore stable fences for the IDs in `readable` and, for schema 15 or 16, `draft_readable` and `draft_ready`. Canonical files and fences belong to Sync UID/GID 10002 and use mode 0444. Flush the files and directories before starting Serve. [Storage layout](storage.md)
+2. For schema 15 and later, apply `psql -X -U postgres -d rfc -f /migrations/restore-drafts.sql` over the peer socket. This restores the owner-only lock grant and repairs an allocator watermark behind either corpus.
+3. Install the verified canonical tree on the fresh mirror. Restore stable fences for the IDs in `readable` and, for schema 15 and later, `draft_readable` and `draft_ready`. Canonical files and fences belong to Sync UID/GID 10002 and use mode 0444. Flush the files and directories before starting Serve. [Storage layout](storage.md)
 4. Compare pointers, sequences, manifests, original ranges, runtime privileges, and the read-only Serve mount. Restore and verify the latest rights ledger. Start Serve and check readiness and the pinned MCP reads used before backup. Start Sync and Feed after those checks pass, then reopen the proxy route.
 
 For a corrupt canonical original, close the proxy route, quiesce the stack, and retain the suspect file for investigation. Restore from a matching verified backup or roll back to a complete retained generation with an expected sequence. A rollback cannot recover shared bytes if the rollback target references the same corrupt digest. Recheck readiness, manifests, and original-byte reads before reopening traffic. [Phase 8 restore rehearsal](release-readiness.md#restore-and-client-results)
@@ -114,3 +116,10 @@ Schema 16 paired backups also verify the shared rights epoch, RFC and Draft
 restriction rows, and the private Draft acquisition journal. Follow the latest
 [restriction ledger replay procedure](source-policy.md#draft-restrictions-and-ledger-replay)
 before reopening ingress after an older restore.
+
+Schema 19 backups track delivery attempts and acknowledgments separately
+from immutable Draft publication events. A schema 18 upgrade queues the
+entire historical Draft journal. An older verified pair can be restored
+with its matching schema and images. Apply the latest restriction ledger
+on the restored pair before opening ingress, then verify pinned RFC and
+Draft reads at the restored sequences.

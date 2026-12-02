@@ -276,10 +276,7 @@ impl DraftSearch {
     }
 
     pub async fn available(&self, deadline: Instant) -> bool {
-        self.pool
-            .with_draft(deadline, None, async |_| Ok(()))
-            .await
-            .is_ok_and(|result| result.is_some())
+        self.pool.draft_available(deadline).await.unwrap_or(false)
     }
 
     pub async fn call(
@@ -311,16 +308,10 @@ impl DraftSearch {
         let pinned = cursor
             .as_ref()
             .and_then(|cursor| GenerationId::new(cursor.generation));
-        let _work = if matches!(tool, "draft_search" | "draft_rg") {
-            Some(
-                self.work
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| SearchError::ResourceLimit)?,
-            )
-        } else {
-            None
-        };
+        let _work = self
+            .work
+            .try_acquire()
+            .map_err(|_| SearchError::ResourceLimit)?;
         self.pool
             .with_draft(deadline, pinned, async |guard| {
                 // Use the same epoch captured by the storage guard for handoff.

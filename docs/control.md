@@ -72,3 +72,19 @@ Successful replies bind the raw JSON and HTTP status to the caller and initiatin
 The request prefix starts with `RFMCP-HMAC-SHA384-V1`. In order, the remaining lines carry the key ID, caller, audience, epoch, Unix timestamp, nonce, `POST`, literal request path, `application/json`, and decimal body length. End the prefix with a blank line and append the original JSON bytes. Send the key ID, caller, audience, epoch, timestamp, nonce, and tag in their corresponding `X-RFC-*` headers.
 
 The response prefix starts with `RFMCP-HMAC-SHA384-RESPONSE-V1`. The remaining lines carry the key ID, receiver, caller, request nonce, decimal HTTP status, `application/json`, and decimal body length, followed by a blank line and the original JSON bytes. Both prefixes use LF line endings. Encode the 32-byte nonce, receiver epoch, and full 48-byte tag as unpadded base64url.
+
+## Draft publication notifications
+
+From schema 19, Sync sends committed Draft publications and rollbacks to
+`/internal/v1/draft-generation-committed` on the same private listener.
+It uses the Sync-to-Serve signing keys and the same nonce, receiver epoch,
+and acknowledgment checks as RFC notifications. The request identifies
+the exact journal event, Draft generation, independent Draft sequence,
+and whether it is a rollback.
+
+Serve verifies the event against the Draft journal using its notification
+database slot. It acknowledges the current event as observed and a
+verified older event as superseded. Sync retries delivery across crashes
+and restarts. Serve reads the database pointer and applies current rights
+regardless of notification delivery. Draft acquisition runs on the daily
+schedule and Feed continues sending RFC publication hints.

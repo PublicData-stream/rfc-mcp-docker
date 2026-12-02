@@ -33,6 +33,18 @@ SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
 \else
 DO $$ BEGIN RAISE EXCEPTION 'source migration history changed before upgrade'; END $$;
 \endif
+SELECT :upgrade_from >= 15 AS verify_draft_inventory
+\gset
+\if :verify_draft_inventory
+\ir upgrade-draft-inventory.inc
+\set saved_draft_inventory :draft_inventory
+\endif
+SELECT :upgrade_from >= 18 AS verify_draft_rights
+\gset
+\if :verify_draft_rights
+\ir upgrade-draft-rights.inc
+\set saved_draft_rights_inventory :draft_rights_inventory
+\endif
 \endif
 SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 1) AS apply_v1
 \gset
@@ -150,6 +162,12 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 18) AND NOT
 \ir 0018-draft-research.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (18);
 \endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 19) AND NOT :skip_drafts AS apply_v19
+\gset
+\if :apply_v19
+\ir 0019-draft-operations.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (19);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))
@@ -165,6 +183,24 @@ SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
 \if :target_matches
 \else
 DO $$ BEGIN RAISE EXCEPTION 'upgrade changed the expected history, publication, or blob inventory'; END $$;
+\endif
+\if :verify_draft_inventory
+\ir upgrade-draft-inventory.inc
+SELECT :'saved_draft_inventory' = :'draft_inventory' AS draft_inventory_matches
+\gset
+\if :draft_inventory_matches
+\else
+DO $$ BEGIN RAISE EXCEPTION 'upgrade changed the Draft generation, journal, or checkpoint inventory'; END $$;
+\endif
+\endif
+\if :verify_draft_rights
+\ir upgrade-draft-rights.inc
+SELECT :'saved_draft_rights_inventory' = :'draft_rights_inventory' AS draft_rights_match
+\gset
+\if :draft_rights_match
+\else
+DO $$ BEGIN RAISE EXCEPTION 'upgrade changed the rights or acquisition inventory'; END $$;
+\endif
 \endif
 \endif
 COMMIT;

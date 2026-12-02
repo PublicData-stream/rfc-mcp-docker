@@ -562,6 +562,42 @@ impl ServePool {
         Ok(result)
     }
 
+    pub async fn draft_available(&self, deadline: Instant) -> Result<bool> {
+        let class = PoolClass::Readiness;
+        let lease = self.acquire(class, deadline).await?;
+        let client = lease.session.client.as_ref().expect("leased client");
+        let row = timeout_at(deadline, client.query_one(
+            "SELECT EXISTS (SELECT FROM rfc.draft_public_generations WHERE active_sequence IS NOT NULL)",
+            &[],
+        )).await.map_err(|_| PoolError::Deadline)??;
+        self.release(class, lease.session);
+        Ok(row.try_get(0)?)
+    }
+
+    pub async fn observe_draft_publication(
+        &self,
+        deadline: Instant,
+        sequence: i64,
+        generation: i64,
+        identity: &[u8],
+        action: &str,
+    ) -> Result<String> {
+        let class = PoolClass::Notification;
+        let lease = self.acquire(class, deadline).await?;
+        let client = lease.session.client.as_ref().expect("leased client");
+        let row = timeout_at(
+            deadline,
+            client.query_one(
+                "SELECT rfc.observe_draft_publication($1,$2,$3,$4)",
+                &[&sequence, &generation, &identity, &action],
+            ),
+        )
+        .await
+        .map_err(|_| PoolError::Deadline)??;
+        self.release(class, lease.session);
+        Ok(row.try_get(0)?)
+    }
+
     fn read_material(&self) -> Result<(DatabaseFiles, Material)> {
         let files = DatabaseFiles::read()?;
         let mut hash = blake3::Hasher::new_keyed(&self.0.material_key);

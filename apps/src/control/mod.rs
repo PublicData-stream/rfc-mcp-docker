@@ -45,6 +45,7 @@ enum Route {
     FeedPoll,
     Sync,
     Generation,
+    DraftGeneration,
 }
 
 impl Route {
@@ -54,6 +55,7 @@ impl Route {
             Self::FeedPoll => "/internal/v1/feed-poll",
             Self::Sync => "/internal/v1/sync-requested",
             Self::Generation => "/internal/v1/generation-committed",
+            Self::DraftGeneration => "/internal/v1/draft-generation-committed",
         }
     }
 
@@ -64,6 +66,9 @@ impl Route {
         };
         if link == Link::FeedSync && path == Self::FeedPoll.path() {
             return Some(Self::FeedPoll);
+        }
+        if link == Link::SyncServe && path == Self::DraftGeneration.path() {
+            return Some(Self::DraftGeneration);
         }
         [Self::Identify, business]
             .into_iter()
@@ -116,10 +121,30 @@ pub struct GenerationCommitted {
     pub manifest_digest: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftGenerationCommitted {
+    pub event_identity: String,
+    pub generation_id: i64,
+    pub publication_sequence: i64,
+    pub rollback: bool,
+}
+
+impl DraftGenerationCommitted {
+    fn ack_id(&self) -> Result<Uuid> {
+        Ok(event_identity(self.digest()?).0)
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        digest(&self.event_identity)
+    }
+}
+
 pub enum Command {
     FeedPoll(FeedPoll),
     Sync(SyncRequested),
     Generation(GenerationCommitted),
+    DraftGeneration(DraftGenerationCommitted, Uuid),
 }
 
 impl Command {
@@ -142,6 +167,14 @@ impl Command {
                 }
                 Ok(Self::Sync(event))
             }
+            Route::DraftGeneration => {
+                let event: DraftGenerationCommitted = serde_json::from_slice(body)?;
+                if event.generation_id <= 0 || event.publication_sequence <= 0 {
+                    return Err(invalid("invalid Draft generation event").into());
+                }
+                let id = event.ack_id()?;
+                Ok(Self::DraftGeneration(event, id))
+            }
             Route::Generation => {
                 let event: GenerationCommitted = serde_json::from_slice(body)?;
                 if event.generation_id < 0
@@ -163,6 +196,7 @@ impl Command {
             Self::FeedPoll(_) => None,
             Self::Sync(event) => Some(event.event_id),
             Self::Generation(event) => Some(event.event_id),
+            Self::DraftGeneration(_, id) => Some(*id),
         }
     }
 }

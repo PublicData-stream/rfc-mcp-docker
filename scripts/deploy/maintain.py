@@ -39,6 +39,7 @@ DRAFT_INVENTORY = {
     "draft_ready": "SELECT id FROM rfc.draft_generations WHERE state='ready' ORDER BY id",
     "draft_seals": """SELECT id,encode(manifest_digest,'hex') FROM rfc.draft_generations
                       WHERE state IN ('published','retained','ready') ORDER BY id""",
+    "draft_jobs": "SELECT to_jsonb(j) FROM rfc.draft_jobs j ORDER BY generation_id",
     "draft_checkpoints": """
         SELECT to_jsonb(c),encode(o.digest,'hex'),o.byte_length
         FROM rfc.draft_checkpoints c JOIN rfc.draft_observations o ON o.identity=c.observation
@@ -253,9 +254,18 @@ def expect_history(history, target):
 
 
 def inventory(socket, history=None):
-    if history is None:
-        history = get_history(socket)
+    return read_inventory(lambda query: sql(socket, query), history or get_history(socket))
+
+
+def read_inventory(query, history, *, include_draft_jobs=True):
     queries = INVENTORY | (DRAFT_INVENTORY if 15 in history else {})
+    if not include_draft_jobs:
+        queries.pop("draft_jobs", None)
+    if 19 in history:
+        queries |= {"draft_delivery": """
+            SELECT publication_sequence,extract(epoch FROM committed_at),attempts,extract(epoch FROM next_attempt_at),
+                   extract(epoch FROM delivered_at),outcome
+            FROM rfc.draft_outbox ORDER BY publication_sequence"""}
     if 16 in history:
         queries |= ACQUISITION_INVENTORY
     elif 13 in history:
@@ -267,12 +277,12 @@ def inventory(socket, history=None):
             "draft_metadata_approvals": "SELECT to_jsonb(a) FROM rfc.draft_metadata_approvals a ORDER BY identity",
             "draft_metadata_members": "SELECT to_jsonb(m) FROM rfc.draft_metadata_members m ORDER BY generation_id,name,revision",
         }
-    files = {name: sql(socket, query) for name, query in queries.items()}
+    files = {name: query(statement) for name, statement in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
         require(int(last) > int(greatest) or (int(last) == int(greatest) and called == "t"),
                 "shared generation allocator precedes a stored generation")
-        require(sql(socket, """
+        require(query("""
             SELECT NOT EXISTS (
                 SELECT FROM rfc.draft_generations g
                 WHERE state IN ('published','retained','ready')
@@ -281,7 +291,7 @@ def inventory(socket, history=None):
         """).strip() == "t", "readable Draft manifest differs from its evidence")
         for generation, expected in (row.split("|") for row in files["draft_seals"].splitlines()):
             require(re.fullmatch(r"[0-9]+", generation), "invalid readable Draft ID")
-            manifest = bytes.fromhex(sql(socket, f"""
+            manifest = bytes.fromhex(query(f"""
                 SELECT encode(manifest_bytes,'hex') FROM rfc.draft_generations WHERE id={generation}
             """))
             actual = run(["b3sum"], input=manifest, stdout=subprocess.PIPE).stdout.decode().split()[0]
@@ -443,7 +453,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
+            "inventory_version": 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

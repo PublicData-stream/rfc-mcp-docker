@@ -424,6 +424,13 @@ impl SyncConfig {
             .checked_add(p.xml_queue_items)
             .and_then(|count| count.checked_add(p.result_queue_items))
             .and_then(|count| count.checked_mul(512));
+        // Draft listings are bounded to 128 MiB. Allow vector growth and one
+        // independently bounded staging/index workspace in the Sync cgroup.
+        let draft_memory = if self.ingestion.draft.enabled {
+            256 * MIB
+        } else {
+            0
+        };
         let memory_required = descriptors
             .and_then(|bytes| {
                 bytes.checked_add(512 * MIB + SCRATCH_REQUIRED + 2 * CATALOG_LIMIT as u64)
@@ -432,6 +439,7 @@ impl SyncConfig {
             .and_then(|bytes| bytes.checked_add(crate::audit::MEMORY_RESERVATION))
             .and_then(|bytes| bytes.checked_add(p.raw_payload_budget_bytes))
             .and_then(|bytes| bytes.checked_add(p.parse_budget_bytes))
+            .and_then(|bytes| bytes.checked_add(draft_memory))
             .ok_or("ingestion memory reservation overflows")?;
         let scratch_available = scratch.min(SCRATCH_LIMIT);
         let memory_available = physical

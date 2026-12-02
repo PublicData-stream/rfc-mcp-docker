@@ -125,12 +125,12 @@ Use the [operating checks](#operate-and-recover) to match the active PostgreSQL 
 
 ### Upgrade existing volumes
 
-Use matching schema 18 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
+Use matching schema 19 Serve, Sync, and Maintenance images. Prepare the current ingestion TOML,
 private spool and audit filesystems, and the independent backup storage.
 Preserve the leases and cooldown recorded in the old spool. Remove legacy
 bulk and HTTPS shadow overrides from the target command.
 
-- For schema 15 or 16, close external ingress and stop one-shot Sync writers. Run the host deploy command. It stops Feed, drains Sync and Serve, stops PostgreSQL for the migration, and verifies a paired backup before applying the new schema. It checks Serve before restarting Sync and Feed.
+- For schemas 15 through 18, close external ingress and stop one-shot Sync writers. Run the host deploy command. It stops Feed, drains Sync and Serve, stops PostgreSQL for the migration, and verifies a paired backup before applying the new schema. It checks Serve before restarting Sync and Feed.
 - The historical online byte-index procedure belongs to the schema 14 release and its matching images.
 - For a stopped deployment, use `compose up -d --wait` with the same project and backing volumes. To apply maintenance and check storage while keeping applications stopped, use the second command below.
 
@@ -153,6 +153,8 @@ when the active pointer is empty. With an active generation it requires
 readiness and checks the MCP listing against the stored generation and
 publication sequence. If it finds an eligible whole-file read, it also
 reassembles the returned bytes and verifies their length and BLAKE3 digest.
+It checks that Draft discovery matches the exposure setting and active
+pointer and verifies the generation and sequence of a ready Draft listing.
 Verify the external HTTPS proxy path separately before reopening ingress.
 
 Provision space on the private backup filesystem for the archive and mirror
@@ -229,7 +231,7 @@ schema 11 and release `2.6.0` expects schema 12.
      -c 'SELECT generation_id, publication_sequence FROM rfc.active_generation'
    ~~~
 
-2. For a complete schema 9–17 history and a schema 18 target, use the
+2. For a complete schema 9–18 history and a schema 19 target, use the
    [upgrade procedure](#upgrade-existing-volumes). For a recovery that
    stays on `2.6.0`, use its pinned checkout and matching image set. Verify
    the independent backup and apply its manual peer-socket migration below
@@ -355,9 +357,11 @@ Multiply `max_connections` by the maximum simultaneous Serve replicas,
 including replicas that overlap during a rollout. Reserve that many slots
 within PostgreSQL's regular connection limit as reported by
 `SHOW max_connections` after subtracting PostgreSQL's reserved slots.
-Allow up to 20 additional slots per Sync daemon. The leader, scheduler,
+Allow up to 22 additional slots per Sync daemon. The leader, scheduler,
 outbox dispatcher, and current reconciliation or catalog probe can
-occupy four slots. Up to 16 admitted private requests can each need a
+occupy four slots. The byte-index worker can use one slot and Draft sealing
+can use a second writer while a Draft acquisition session is open. Up to 16
+admitted private requests can each need a
 short-lived writer. Count overlapping standalone reconciliation, Sync
 CLI or recovery work, PostgreSQL health probes, and administrative
 connections separately. Confirm the budget using `pg_stat_activity` and
@@ -471,8 +475,25 @@ ingress. See [private rights diagnostics](source-policy.md#diagnose-rights).
 
 ## Internet-Draft exposure
 
-Stage and publish a reviewed format-8 Draft generation before setting
-`[draft].expose = true` in the Serve configuration and recreating Serve.
-Set it back to `false` and recreate Serve to withdraw the Draft tools.
+Keep `[ingestion.draft].enabled` and `[draft].expose` disabled during
+upgrade. Start Serve after storage and rights preflight. Verify the RFC
+generation and its pinned reads before starting Sync and Feed.
+
+Enable `[ingestion.draft].enabled` in the Sync configuration and recreate
+Sync to run the reviewed daily sample. Stage and publish a reviewed format-8
+Draft generation before setting `[draft].expose = true` and recreating Serve.
+An incomplete refresh leaves the last verified published Draft generation
+available through the current rights fence. Draft tools appear in discovery
+when an eligible generation is active. Draft exposure requires at least
+two public database slots so Draft work leaves a slot available to RFC reads. The loopback metrics
+`rfc_mcp_draft_exposure_enabled` and `rfc_mcp_draft_public_ready` describe
+Serve's exposure settings and database readiness. The readiness sample is
+omitted when the database check fails.
+
+To stop acquisition, set both `[ingestion.draft].enabled` and
+`stage_approved` to `false` and recreate Sync. To withdraw the tools, set
+`[draft].expose = false` and recreate Serve. For a specific removal, use the
+current rights ledger so retained generations and already buffered responses
+are covered. [Draft restrictions and ledger replay](source-policy.md#draft-restrictions-and-ledger-replay)
 See the [Serve configuration overlay](../deploy/compose.serve-config.yml)
 and the [metadata approval procedure](source-policy.md#draft-metadata-approval).

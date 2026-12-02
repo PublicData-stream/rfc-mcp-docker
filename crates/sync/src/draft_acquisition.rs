@@ -17,7 +17,7 @@ use rfc_core::{BlobDigest, DraftFormat, DraftRevisionId};
 use rfc_storage::postgres::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt, time::Duration};
 use tokio_postgres::GenericClient;
 
 pub(crate) fn sweep(staging_enabled: bool) -> Result<()> {
@@ -129,9 +129,42 @@ async fn latest(db: &impl GenericClient) -> Result<Option<(i64, Window)>> {
         .await?.map(|row| Ok((row.try_get(0)?, serde_json::from_str(row.try_get(1)?)?))).transpose()
 }
 
-pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) -> Result<()> {
+pub(crate) fn check_capacity(accepted: u64, staging: bool) -> Result<()> {
+    // One pending peer capture may overlap the privately retained window.
+    let spool = source::FILE_LIMIT + if staging { TRANSPORT_BUDGET } else { 0 };
+    let mut shared_mirror = 0;
+    if staging {
+        let root = rfc_storage::postgres::mirror_root();
+        let (bytes, inodes, device) = rfc_storage::blob::BlobWriter::available(&root)?;
+        if bytes < accepted + TRANSPORT_BUDGET || inodes < 40_016 + 64 {
+            return Err(crate::diagnostics::CapacityPressure(
+                "Draft staging would reduce the RFC mirror reserve".into(),
+            )
+            .into());
+        }
+        if std::fs::metadata(crate::egress::ROOT)?.dev() == device {
+            shared_mirror = accepted + TRANSPORT_BUDGET;
+        }
+    }
+    crate::egress::preflight_with(
+        accepted,
+        spool + shared_mirror,
+        if shared_mirror > 0 { 128 } else { 64 },
+    )?;
+    Ok(())
+}
+
+pub(crate) async fn run(
+    config: &Draft,
+    upstream: &Upstream,
+    stop: &Shutdown,
+    accepted: Option<u64>,
+) -> Result<()> {
     if !upstream.is_fixture() && config.inspection_review_ref.is_none() {
         return Err("official Draft inspection requires a documented review reference".into());
+    }
+    if let Some(accepted) = accepted {
+        check_capacity(accepted, config.stage_approved)?;
     }
     let mut writer = Writer::connect().await?;
     writer
@@ -198,6 +231,9 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
         stop.check()?;
         if now_us()? < window.cooldown_us {
             break;
+        }
+        if let Some(accepted) = accepted {
+            check_capacity(accepted, spool.is_some())?;
         }
         if let Some(reason) = window.closing.clone() {
             finish(&mut writer, started, &mut window, &revisions, &reason).await?;
@@ -314,10 +350,17 @@ pub(crate) async fn run(config: &Draft, upstream: &Upstream, stop: &Shutdown) ->
         save(&writer.client, started, &window).await?;
     }
     if let Some(spool) = spool.filter(|_| window.result.is_some()) {
-        if let Some(generation) =
-            staging::complete(&writer, started, &window, &revisions, &spool, stop).await?
+        if let Some(generation) = staging::complete(
+            &writer,
+            started,
+            &window,
+            &revisions,
+            &spool,
+            (stop, accepted),
+        )
+        .await?
         {
-            staging::discard_superseded(&writer, generation).await?;
+            staging::discard_superseded(&writer, generation, stop).await?;
         }
         spool.clear()?;
     }
@@ -567,6 +610,19 @@ async fn finish(
     );
     save(&tx, started, window).await?;
     tx.commit().await?;
+    crate::diagnostics::event(
+        if incomplete {
+            crate::diagnostics::Level::Warn
+        } else {
+            crate::diagnostics::Level::Info
+        },
+        "draft_refresh_finished",
+        || {
+            json!({"window_started_us":started,"incomplete":incomplete,"inventory":inventory,
+            "https_starts":window.https_starts,"https_bytes":window.https_bytes,
+            "rsync_lists":window.lists,"rsync_bytes":window.rsync_bytes})
+        },
+    );
     Ok(())
 }
 
@@ -691,6 +747,7 @@ pub async fn fixture(revisions: &[String], official: bool) -> Result<()> {
         },
         &upstream,
         &Shutdown::new(),
+        None,
     )
     .await
 }
