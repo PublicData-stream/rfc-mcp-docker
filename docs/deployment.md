@@ -480,8 +480,12 @@ upgrade. Start Serve after storage and rights preflight. Verify the RFC
 generation and its pinned reads before starting Sync and Feed.
 
 Enable `[ingestion.draft].enabled` in the Sync configuration and recreate
-Sync to run the reviewed daily sample. Stage and publish a reviewed format-8
-Draft generation before setting `[draft].expose = true` and recreating Serve.
+Sync to run the reviewed daily sample. For archive activation, complete the
+private backfill and explicitly publish a sealed format-9 generation before
+setting `[draft].expose = true` and recreating Serve. Upgraded Serve exposes
+a format-8 sample only when the configuration also sets
+`[draft].allow_sample = true`. Use this option for scoped sample research.
+[Private archive backfill](ingestion.md#private-archive-backfill)
 An incomplete refresh leaves the last verified published Draft generation
 available through the current rights fence. Draft tools appear in discovery
 when an eligible generation is active. Draft exposure requires at least

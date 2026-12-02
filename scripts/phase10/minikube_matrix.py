@@ -176,7 +176,7 @@ class Matrix(Probe):
         ca = self.host("ca", "/ca.crt", "ca.crt")
         draft_env, draft_mounts = {}, ()
         if expose_drafts:
-            self.node_command("sh", "-ec", 'printf "[draft]\\nexpose = true\\n" >"$1/draft-serve.toml"; chmod 0444 "$1/draft-serve.toml"',
+            self.node_command("sh", "-ec", 'printf "[draft]\\nexpose = true\\nallow_sample = true\\n" >"$1/draft-serve.toml"; chmod 0444 "$1/draft-serve.toml"',
                               "sh", self.node_work)
             draft_env = {"RFC_SERVE_CONFIG_FILE": "/draft-serve.toml"}
             draft_mounts = (self.host("draft-config", "/draft-serve.toml", "draft-serve.toml"),)

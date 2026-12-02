@@ -2790,3 +2790,37 @@ outcomes separately from successes.
 The local evidence covers synthetic reads, staging, and recovery.
 Concurrent live RFC and Draft acquisition and production capacity remain
 Phase 15 qualification.
+
+## Internet-Draft Phase 15
+
+Schema 20 adds the private archive queue, review evidence, daily budget
+reservations, and resumable verification of sealed batches. The archive
+manifest records the closing inventory and rights epoch. Sync schedules
+private refreshes using spare RFC capacity. Serve requires a published
+format-9 archive for normal Draft exposure. Existing reviewed samples
+require an explicit `allow_sample` setting.
+[Archive operations](ingestion.md#private-archive-backfill) ·
+[Activation checklist](release-readiness.md#internet-draft-archive-activation)
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and HTTP | Passed the Rust workspace and MCP wire gate, all-feature Clippy and tests, and the 258-case HTTP mutation probe. Documentation links and workflow lint passed. |
+| PostgreSQL 19 and rootless Phase 0 | Fresh schema 20 and the archive status and verification functions passed in disposable PostgreSQL. The Phase 0 image and TLS checks passed with Landlock ABI 11, seccomp, and descriptor confinement. |
+| Rootless Minikube | A populated schema 19 deployment advanced to schema 20. The maintenance probe verified its paired backup, preserved the RFC and building Draft rows, and passed repeated startup. |
+| Rootless Phase 15 Compose | Passed the populated upgrade, pause and resume, interrupted-batch recovery, exact review and retry, inventory drift, shared GC pin, sequence-checked format-9 publication, TLS MCP original-byte read, and paired restore with newer ledger replay. An earlier replay exposed a mismatch between the Sync preflight allowlist and PostgreSQL's individual privilege rows. |
+| Rootful Phase 15 Compose | The same native image bundle passed the archive replay, TLS MCP read, and paired restore with newer ledger replay. Fixture GC took 0.595 seconds and paired restore with replay took 9.708 seconds. |
+| Official two-revision sample | Both TXT/XML pairs matched byte for byte with stable inventory and complete sample-scoped Datatracker evidence. The replay made 18 HTTPS starts and two metadata-only listings and compared 1,427,403 artifact bytes per transport. Canonical blob and Draft index counts stayed at zero. |
+| Native amd64 image audit | Generated SBOMs and dependency, license, vulnerability, and redacted secret reports. The Cargo locks and secret scans had zero matches. Each candidate service image had seven high package matches. The separately pinned PostgreSQL image had one critical and 39 high matches. Release triage remains open. |
+| Codex Security | The diff opened. The managed output parent permissions blocked the first canonical artifact, leaving the persisted diff review incomplete. |
+
+The official sample used the documented transient inspection basis for
+those two revisions. The IPMC continued to describe the TLP 6.0 transition
+as provisional at the time of the replay.
+[Sample rights basis](phase9-discovery.md#rights-review) ·
+[IPMC technical legal provisions](https://www.ietf-ipm.org/tlp/)
+
+Production readiness requires complete classified source and rights
+coverage, release-host recovery and capacity evidence, and explicit
+operator authorization. The Phase 15 fixtures use synthetic originals
+and synthetic approval references. The exact-commit hosted image and
+publication gates follow the release checklist.

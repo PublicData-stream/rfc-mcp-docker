@@ -41,7 +41,7 @@ def project(work, driver, prefix, docker):
     (work / "tls").mkdir()
     PHASE5.phase1.phase0.make_leaf(instance.directory / "certs", "localhost", work / "tls")
     conf = work / "serve.toml"
-    conf.write_text("[draft]\nexpose = true\n")
+    conf.write_text("[draft]\nexpose = true\nallow_sample = true\n")
     conf.chmod(0o444)
     instance.draft_overlay = work / "draft-compose.json"
     instance.draft_overlay.write_text(json.dumps({"services": {"serve": {

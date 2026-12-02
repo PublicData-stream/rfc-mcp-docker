@@ -345,3 +345,54 @@ window in each writable store.
 
 Run `draft status --json` for per-revision evidence and use `status --json`
 for the compact operational view. [Enable or withdraw Draft tools](deployment.md#internet-draft-exposure)
+
+### Private archive backfill
+
+Schema 20 adds archive mode to the existing Sync daemon. Set
+`[ingestion.draft].enabled = true`, leave `sample_revisions` empty, and
+keep `stage_approved = false`. Set an `inspection_review_ref` that applies
+to the proposed archive scope and configure `[ingestion.draft.archive]`
+with the approved request, transfer, runtime, and storage budget. Treat
+the sample settings as a separate mode.
+
+Sync keeps one building candidate for the current scope. It records the
+official archive listing and queues the exact TXT and XML names. Each
+batch reserves up to 48 HTTPS starts, the 32 MiB artifact allowance per
+transport, an additional 12 MiB for HTTPS metadata responses, and five
+minutes of runtime. Each metadata-only listing reserves 128 MiB of rsync
+output and three minutes. The charges are conservative and persist across
+restart. The shared request gate paces official HTTPS and prioritizes RFC
+jobs. Draft work checks the RFC disk reserve and a 25% free-space floor
+after projected use on the spool and mirror. Include PostgreSQL, WAL,
+and backup filesystems in the deployment capacity review.
+
+Use `draft status --json` to inspect the private archive backlog,
+reservations, classifications, and review queue. Use `draft archive
+pause` and `draft archive resume` to control admission independently of
+Serve. A paused worker yields at the next operation boundary. Inspect
+each revision through `policy explain --draft REVISION`. Record exact
+artifact and metadata approvals with the existing `policy` commands.
+Then use `draft archive retry REVISION` to re-evaluate that batch during
+an idle or paused window. Record an exclusion with `draft archive
+review-gap ITEM EVIDENCE REVIEW-REF`, using the exact digest from status.
+An exclusion grants no source, retention, or publication rights. A
+listed file can be held even when another format of the same revision
+has verified bytes.
+
+Coverage describes the observed official TXT/XML inventory and the
+Datatracker queries for its series. Review absent formats, unsupported
+names, missing metadata, and restrictions explicitly. A listing recheck
+establishes observed filename, size, and timestamp agreement across the
+window. Exact byte agreement is dated separately. A refresh can reuse
+the earlier byte receipt for an unchanged filename tuple after checking
+the canonical digest and current exact retention rights. Changed entries
+enter reconciliation and require new observations.
+
+When all items are classified, Sync captures the closing inventory and
+verifies the batches and canonical originals. The archive manifest binds
+the inventory and classified coverage to the reviewed generation. An
+operator still uses `draft publish GENERATION --expect-sequence SEQUENCE`.
+The closing listing must be less than 24 hours old and rights must still
+match the sealed epoch. Sync schedules the next private refresh at least
+24 hours after the previous start and waits while a fresh candidate is
+ready for review.

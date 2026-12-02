@@ -295,7 +295,7 @@ def read_backup(stack, report, target, schema_target):
             backup.extractall(target, filter="data")
     receipt = json.loads((target / "receipt.json").read_text())
     phase7.phase1.assert_migration_history(receipt["history"], schema_target)
-    assert receipt["inventory_version"] == (5 if schema_target >= 19 else 4 if schema_target >= 17 else 3 if schema_target >= 16 else 2)
+    assert receipt["inventory_version"] == (6 if schema_target >= 20 else 5 if schema_target >= 19 else 4 if schema_target >= 17 else 3 if schema_target >= 16 else 2)
 
 
 def clean_restore_mirror(stack):

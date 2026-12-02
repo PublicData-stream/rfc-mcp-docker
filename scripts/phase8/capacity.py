@@ -450,18 +450,23 @@ def run_profile(root, args, publication_driver, search_driver, size):
                 plans[label] = result["result"]
         if args.byte_index:
             phase4.seal_fixture_index(seed)
-        if args.draft_comparison:
+        if args.draft_comparison or args.draft_backfill_comparison:
             import draft_comparison
-            revision, driver = draft_comparison.seed(seed, work, args.image_prefix)
+            revision, driver = draft_comparison.seed(
+                seed, work, args.image_prefix, backfill=args.draft_backfill_comparison,
+            )
         dump(seed.command(), seed.env, work / "fixture.dump")
         seed.run("stop", "fixtures", "postgres", timeout=50)
         with phase7.deployment(work, seed, args.image_prefix) as stack:
+            if args.draft_backfill_comparison:
+                draft_comparison.configure_offline_daemon(stack, seed, phase7.SYNC)
             stack.start()
             stack.sql("-c", "ANALYZE")
-            if args.draft_comparison:
+            if args.draft_comparison or args.draft_backfill_comparison:
                 import sys
                 return {"rfc_count": size, "draft_comparison": draft_comparison.measure(
                     stack, work, revision, driver, capacity=sys.modules[__name__],
+                    backfill=args.draft_backfill_comparison,
                 )}
             if args.byte_index:
                 return {"rfc_count": size, "byte_search": byte_capacity(stack, work, args.byte_profile),
@@ -497,7 +502,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-serve-image", help="compare an existing dedicated-session Serve image")
     parser.add_argument("--pool-trials", type=int, default=3)
-    parser.add_argument("--draft-comparison", action="store_true")
+    draft_modes = parser.add_mutually_exclusive_group()
+    draft_modes.add_argument("--draft-comparison", action="store_true")
+    draft_modes.add_argument("--draft-backfill-comparison", action="store_true",
+                             help="measure scheduled private archive acquisition alongside RFC reconciliation")
     parser.add_argument("--byte-index", action="store_true", help="compare the byte-index search profiles")
     parser.add_argument("--byte-profile", action="append",
                         choices=("legacy_fallback", "legacy_index", "conservative", "expanded", "expanded_fallback"),
@@ -505,8 +513,9 @@ def main():
     parser.add_argument("--native-search-only", action="store_true", help="measure native and hybrid search")
     parser.add_argument("--search-baseline-image", help="pinned pre-change Serve image for the search comparison")
     args = arguments(parser)
-    if args.draft_comparison and (args.byte_index or args.native_search_only or args.baseline_serve_image):
-        parser.error("--draft-comparison selects a separate benchmark")
+    draft_comparison = args.draft_comparison or args.draft_backfill_comparison
+    if draft_comparison and (args.byte_index or args.native_search_only or args.baseline_serve_image):
+        parser.error("Draft capacity options select a separate benchmark")
     if args.byte_index and (args.native_search_only or args.baseline_serve_image):
         parser.error("--byte-index selects a separate benchmark")
     if args.byte_profile and not args.byte_index:
@@ -517,20 +526,30 @@ def main():
         parser.error("--native-search-only and --baseline-serve-image select different benchmarks")
     if not 1 <= args.pool_trials <= 10:
         parser.error("--pool-trials must be within 1–10")
+    if args.draft_backfill_comparison:
+        global SECONDS
+        SECONDS = 60
     with tempfile.TemporaryDirectory(prefix="rfc-phase8-capacity-", dir="/tmp") as directory:
         root = Path(directory)
         publication, search = root / "publication-driver", root / "search-driver"
         docker = ["docker", "--context", args.context]
         phase3.fixture_driver(docker, args.image_prefix, publication)
         phase4.search_driver(docker, args.image_prefix, search, False)
-        sizes = (10000,) if args.byte_index or args.draft_comparison else (1000,) if args.baseline_serve_image else (1000, 10000)
+        sizes = (10000,) if args.byte_index or draft_comparison else (1000, 10000)
+        if args.baseline_serve_image:
+            sizes = (1000,)
         reports = [run_profile(root, args, publication, search, size) for size in sizes]
     filename = ("draft-capacity.json" if args.draft_comparison else "byte-index-selected-capacity.json" if args.byte_profile else
                 "byte-index-capacity.json" if args.byte_index else "search-capacity.json" if args.native_search_only
                 else "pool-comparison.json" if args.baseline_serve_image else "capacity.json")
-    (args.evidence / filename).write_text(json.dumps({
+    if args.draft_backfill_comparison:
+        filename = "draft-backfill-capacity.json"
+    evidence = args.evidence / filename
+    evidence.write_text(json.dumps({
         "warmup_seconds": 0 if args.baseline_serve_image else 3, "sample_seconds": SECONDS, "reports": reports,
     }, indent=2) + "\n")
+    if args.draft_backfill_comparison and not all(report["draft_comparison"]["passed"] for report in reports):
+        raise SystemExit(f"Draft backfill capacity guardrails were unmet. Evidence is in {evidence}.")
 
 
 if __name__ == "__main__":

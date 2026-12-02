@@ -172,3 +172,50 @@ fixture builds. [Recorded commands and environment](implementation-status.md#pha
 The maintainer confirmed the existing MIT license for the application and project documentation. Original RFC fixtures retain their separate notices and provenance. Review resolved third-party licenses and scan findings before redistributing an image. [MIT license](../LICENSE) · [RFC fixture provenance](../fixtures/rfc/README.md)
 
 Before public activation, repeat the required host checks on the exact release host and confirm ingress TLS, proxy header handling, firewall and egress policy, scoped secrets, and restore access. Qualify the live corpus separately and retain its explicit policy and coverage restrictions. Tags, registry publication, and public deployment are separate authorized operations.
+
+## Internet-Draft archive activation
+
+Use a disposable deployment on the exact candidate images to rehearse the
+sequence below. Keep the test evidence and raw outputs under `/tmp`.
+Record the review references, image digests, coverage counts, and open
+gates in the release record.
+
+1. Upgrade a populated deployment with Draft acquisition and exposure
+   disabled. Verify the RFC pointer, retained reads, and paired backup.
+2. Run the separately approved private sample and inspect exact byte
+   comparisons, revision metadata, and the closing inventory.
+3. Approve the upstream budget and operation-specific inspection,
+   retention, search, and disclosure scope. Check projected storage on
+   every affected filesystem. Enable the private archive worker and
+   inspect restart checkpoints, the review queue, and RFC freshness.
+4. Review classified coverage and publish the sealed Draft generation
+   using its expected sequence. Verify both pointers, the independent
+   outbox, and current restrictions. Rehearse paired restore with newer
+   ledger replay.
+5. After maintainer sign-off, enable Draft tools and check RFC and Draft
+   availability, freshness, error rates, and disk margin. To stop archive
+   work, pause the worker. To withdraw the catalog, disable Serve
+   exposure. Apply revision-specific emergency restrictions through the
+   shared ledger.
+
+Run the deterministic archive scenario with
+`python3 -B scripts/phase15/integration.py --image-prefix PREFIX`. For the paired
+10,000-RFC capacity probe, build the Phase 4, Phase 6, and Phase 15
+fixture targets, create `/tmp/phase15-capacity`, and run
+`python3 -B scripts/phase8/capacity.py --draft-backfill-comparison --image-prefix PREFIX --evidence /tmp/phase15-capacity`.
+The comparison runs the fixture-enabled Sync daemon against an internal
+TLS and rsync origin with ordinary RFC jobs enabled.
+
+Compare the same RFC workload at 1, 4, 16, and 32 clients. At 1 and 16
+clients, pause Draft work if RFC p95 rises more than 10% or RFC errors
+increase. Keep at least 25% projected free space on every affected
+filesystem. Record acquisition starts and bytes, job freshness, CPU,
+memory, database sessions, WAL, index and CAS growth, GC, and restore
+cost. Record source, rights, runtime, and release-host qualification
+with the observed scope. A synthetic archive run or bounded official
+sample establishes evidence for that run or sample.
+
+[Private archive backfill](ingestion.md#private-archive-backfill) ·
+[Draft exposure](deployment.md#internet-draft-exposure) ·
+[Paired backup and restore](publication.md#backup-and-restore) ·
+[Exact-commit CI and signed release procedure](ghcr-release.md)
