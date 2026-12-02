@@ -311,11 +311,18 @@ impl RuntimeRole {
         if schema >= 20 && matches!(self, Self::Sync) {
             grants.extend(
                 [
-                    "draft_archive_control:SELECT,UPDATE",
-                    "draft_archive_runs:SELECT,INSERT,UPDATE",
-                    "draft_archive_work:SELECT,INSERT,UPDATE",
-                    "draft_archive_reviews:SELECT,INSERT",
-                    "draft_archive_batches:SELECT,INSERT",
+                    "draft_archive_control:SELECT",
+                    "draft_archive_control:UPDATE",
+                    "draft_archive_runs:SELECT",
+                    "draft_archive_runs:INSERT",
+                    "draft_archive_runs:UPDATE",
+                    "draft_archive_work:SELECT",
+                    "draft_archive_work:INSERT",
+                    "draft_archive_work:UPDATE",
+                    "draft_archive_reviews:SELECT",
+                    "draft_archive_reviews:INSERT",
+                    "draft_archive_batches:SELECT",
+                    "draft_archive_batches:INSERT",
                     "draft_archive_batch_digest(bigint,text[],bytea):EXECUTE",
                     "draft_archive_seal(bigint,bytea,bytea):EXECUTE",
                     "draft_archive_batch_originals(bigint,text[]):EXECUTE",
