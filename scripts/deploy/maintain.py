@@ -262,6 +262,11 @@ def inventory(socket, history=None):
         queries |= {name: ACQUISITION_INVENTORY[name] for name in ("rights_epoch", "rfc_restrictions")}
     if 17 in history:
         queries |= POLICY_INVENTORY
+    if 18 in history:
+        queries |= {
+            "draft_metadata_approvals": "SELECT to_jsonb(a) FROM rfc.draft_metadata_approvals a ORDER BY identity",
+            "draft_metadata_members": "SELECT to_jsonb(m) FROM rfc.draft_metadata_members m ORDER BY generation_id,name,revision",
+        }
     files = {name: sql(socket, query) for name, query in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")

@@ -394,6 +394,10 @@ pub(super) async fn complete(
         started,
         selection,
         approvals,
+        metadata: revisions
+            .iter()
+            .filter_map(|id| window.metadata(id).map(|facts| (id.clone(), facts)))
+            .collect(),
     };
     Ok(Some(draft::stage_reviewed(candidate, reviewed).await?))
 }

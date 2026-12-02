@@ -20,6 +20,7 @@ use tokio_postgres::{GenericClient, Row};
 const USAGE: &str = "policy audit [--generation ID] [--format text|json] [--status unresolved]\n\
     policy explain --rfc ID [--generation ID]\n\
     policy (explain|audit|approve) --draft REVISION\n\
+    policy approve-metadata --draft REVISION --evidence DIGEST --review-ref REF\n\
     policy restrict --draft REVISION --deny OPERATION --reason CODE --review-ref REF --expect-epoch EPOCH\n\
     policy refresh\n\
     policy restrict --rfc ID (--ceiling POLICY | --deny OPERATION) --reason CODE --review-ref REF --expect-epoch EPOCH";

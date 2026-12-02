@@ -22,7 +22,9 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+const SCHEMA_VERSIONS: [i32; 18] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
 const READ_DEADLINE: Duration = Duration::from_secs(15);
@@ -275,6 +277,24 @@ impl RuntimeRole {
                 ]
                 .map(str::to_owned),
             );
+        }
+        if schema >= 18 {
+            let extra: &[&str] = match self {
+                Self::Serve => &[
+                    "draft_public_generations:SELECT",
+                    "draft_public_revisions:SELECT",
+                    "draft_public_artifacts:SELECT",
+                    "draft_read_lock(bigint):EXECUTE",
+                    "draft_denied(text,smallint):EXECUTE",
+                ],
+                Self::Sync => &[
+                    "draft_metadata_approvals:SELECT",
+                    "draft_metadata_approvals:INSERT",
+                    "draft_metadata_members:SELECT",
+                    "draft_metadata_members:INSERT",
+                ],
+            };
+            grants.extend(extra.iter().map(|entry| (*entry).to_owned()));
         }
         grants
     }
@@ -592,7 +612,7 @@ impl std::fmt::Display for GenerationUnavailable {
 impl std::error::Error for GenerationUnavailable {}
 
 tokio::task_local! {
-    static OBSERVED_RIGHTS: std::cell::Cell<Option<i64>>;
+    pub(crate) static OBSERVED_RIGHTS: std::cell::Cell<Option<i64>>;
 }
 
 /// Capture the rights epoch of the generation read by a buffered MCP call.

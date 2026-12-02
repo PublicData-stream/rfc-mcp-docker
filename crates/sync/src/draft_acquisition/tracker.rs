@@ -2,7 +2,7 @@
 
 use super::source::TRACKER;
 use reqwest::Url;
-use rfc_core::DraftRevisionId;
+use rfc_core::{DraftName, DraftRevision, DraftRevisionId, RfcNumber};
 use rfc_storage::postgres::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -152,7 +152,15 @@ impl Tracker {
         } else {
             self.expected.push(row_digest);
             let fields: &[&str] = match facet {
-                "document" => &["id", "name", "rev", "states", "stream", "resource_uri"],
+                "document" => &[
+                    "id",
+                    "name",
+                    "rev",
+                    "states",
+                    "stream",
+                    "title",
+                    "resource_uri",
+                ],
                 "state" => &["slug", "type", "resource_uri"],
                 "docevent" => &["id", "doc", "rev", "time", "type", "resource_uri"],
                 _ => &["id", "source", "target", "relationship", "resource_uri"],
@@ -245,6 +253,94 @@ impl Tracker {
             time,
             stream: document["stream"].as_str(),
         })
+    }
+
+    pub(super) fn metadata(&self, id: &DraftRevisionId, txt: &str, xml: &str) -> Option<Value> {
+        let submitted = self.submission(id)?;
+        let doc = self
+            .facts_for("document")
+            .iter()
+            .find(|doc| doc["resource_uri"] == submitted.document)?;
+        let current = doc["rev"].as_str().and_then(DraftRevision::new);
+        let current_revision = current == Some(id.revision());
+        let state = doc["states"]
+            .as_array()
+            .and_then(|states| {
+                self.facts_for("state")
+                    .iter()
+                    .find(|candidate| states.contains(&candidate["resource_uri"]))
+            })
+            .and_then(|state| state["slug"].as_str());
+        let mut links = Vec::new();
+        for (facet, owner, target, direction) in [
+            ("outgoing", "source", "target", "outgoing"),
+            ("incoming", "target", "source", "incoming"),
+        ] {
+            for row in self
+                .facts_for(facet)
+                .iter()
+                .filter(|row| row[owner] == submitted.document)
+            {
+                let Some(name) = row[target]
+                    .as_str()
+                    .and_then(|uri| uri.strip_prefix("/api/v1/doc/document/"))
+                    .and_then(|uri| uri.strip_suffix('/'))
+                else {
+                    continue;
+                };
+                let Some(evidence) = row["id"].as_i64() else {
+                    continue;
+                };
+                let evidence_url =
+                    format!("https://{TRACKER}/api/v1/doc/relateddocument/{evidence}/");
+                let relation = row["relationship"].as_str().and_then(|uri| {
+                    uri.strip_prefix("/api/v1/name/docrelationshipname/")?
+                        .strip_suffix('/')
+                });
+                match relation {
+                    Some("replaces")
+                        if DraftName::new(name).is_some() && name != id.name().as_str() =>
+                    {
+                        links.push(json!({"kind":"replaces","scope":"series","direction":direction,
+                            "target_kind":"series","target_series":name,"evidence_url":evidence_url}));
+                    }
+                    Some("became_rfc") if direction == "outgoing" => {
+                        if let Some(number) = name
+                            .strip_prefix("rfc")
+                            .and_then(|digits| digits.parse::<i32>().ok())
+                            .and_then(RfcNumber::new)
+                            .filter(|n| name == format!("rfc{}", n.get()))
+                        {
+                            links.push(json!({"kind":"published_as","scope":"series","direction":direction,
+                                "target_kind":"rfc","target_rfc":number.get(),"evidence_url":evidence_url}));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        links.sort_by_cached_key(Value::to_string);
+        links.dedup();
+        links.truncate(32);
+        let archive = match (txt, xml) {
+            ("verified", _) | (_, "verified") => "available",
+            ("absent", "absent") => "absent",
+            _ => "unknown",
+        };
+        Some(json!({
+            "title":doc["title"], "tracker_revision":current.map(|rev| rev.to_string()),
+            "submitted_at":submitted.time,
+            "submission_evidence_url":submitted.event.filter(|uri| uri.starts_with("/api/v1/doc/docevent/"))
+                .map(|uri| format!("https://{TRACKER}{uri}")),
+            "archive_state":archive,"txt_coverage":txt,"xml_coverage":xml,
+            "active":if current_revision { state.map(|state| state == "active") } else { None },
+            "expired":if current_revision { state.map(|state| state == "expired") } else { None },
+            "withdrawn":if current_revision { state.map(|state| matches!(state, "auth-rm" | "ietf-rm")) } else { None },
+            "superseded":current.and_then(|rev| (rev >= id.revision()).then_some(rev > id.revision())),
+            "replaced":if current_revision && state == Some("repl") { Some(true) } else { None },
+            "published_as_rfc":if current_revision && state == Some("rfc") { Some(true) } else { None },
+            "relationships":links,
+        }))
     }
 
     fn facts_for(&self, facet: &str) -> &[Value] {

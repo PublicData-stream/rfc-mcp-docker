@@ -143,6 +143,7 @@ def qualify(project, source_schema, originals, driver, mixed_sync=None):
     env_file.touch(mode=0o600)
     prefix = project.env["PHASE1_IMAGE_PREFIX"]
     with phase7.deployment(work, project, prefix, label_prefix="upgrade-") as stack:
+        target = int(stack.storage_schema_version())
         base = [sys.executable, "-B", str(ROOT / "scripts/deploy/upgrade.py"),
                 "--env-file", str(env_file), "--project-name", stack.name,
                 "--context", stack.docker[-1], "-f", str(ROOT / "scripts/phase7/compose.yml")]
@@ -171,13 +172,13 @@ def qualify(project, source_schema, originals, driver, mixed_sync=None):
             backup_faults(stack, backup, command, files, blobs)
 
         result = subprocess.check_output(command, env=stack.env, text=True, timeout=110)
-        assert f"migration committed from schema {source_schema} to 17" in result, result
+        assert f"migration committed from schema {source_schema} to {target}" in result, result
         assert not stack.capture("ps", "-q", SERVE, SYNC, FEED)
-        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 18)))
+        assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, target + 1)))
         for name, sql in INVENTORY.items():
             assert stack.sql("-c", sql) == files[name].strip()
         result = subprocess.check_output(base, env=stack.env, text=True, timeout=90)
-        assert "already at schema 17; no migration applied" in result, result
+        assert f"already at schema {target}; no migration applied" in result, result
 
         if mixed_sync:
             current = stack.env["RFC_SYNC_IMAGE"]

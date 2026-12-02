@@ -618,6 +618,17 @@ async fn inspection_denied(db: &impl GenericClient, id: &DraftRevisionId) -> Res
     restricted(db, id).await
 }
 
+impl Window {
+    fn metadata(&self, id: &DraftRevisionId) -> Option<Value> {
+        self.result.as_ref()?;
+        self.tracker.metadata(
+            id,
+            &self.artifacts.get(&id.filename(DraftFormat::Txt))?.outcome,
+            &self.artifacts.get(&id.filename(DraftFormat::Xml))?.outcome,
+        )
+    }
+}
+
 pub(crate) async fn policy_observation(
     db: &impl GenericClient,
     id: &DraftRevisionId,
@@ -638,7 +649,8 @@ pub(crate) async fn policy_observation(
         })
         .collect();
     Ok(json!({"window":started,"submission":submission,
-        "evidence":staging::evidence(id,&submission)?.to_string(),"artifacts":artifacts}))
+        "evidence":staging::evidence(id,&submission)?.to_string(),"artifacts":artifacts,
+        "metadata":window.metadata(id)}))
 }
 
 pub(crate) async fn restricted(db: &impl GenericClient, id: &DraftRevisionId) -> Result<bool> {

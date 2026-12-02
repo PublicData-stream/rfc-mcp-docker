@@ -130,6 +130,7 @@ pub(crate) struct ReviewedWindow {
     pub started: i64,
     pub selection: BlobDigest,
     pub approvals: BTreeMap<String, (BlobDigest, Option<serde_json::Value>)>,
+    pub metadata: BTreeMap<DraftRevisionId, serde_json::Value>,
 }
 
 pub(crate) async fn stage_reviewed(
@@ -231,6 +232,24 @@ async fn stage_inner(
             return Err("Draft candidate contains a duplicate revision".into());
         }
         write_revision(&tx, generation, &revision).await?;
+        if let Some(facts) = reviewed
+            .as_ref()
+            .and_then(|window| window.metadata.get(&revision.id))
+        {
+            let identity = crate::draft_policy::metadata_identity(&revision.id, facts)?;
+            tx.execute(
+                "INSERT INTO rfc.draft_metadata_members
+                SELECT $1,a.name,a.revision,a.identity FROM rfc.draft_metadata_approvals a
+                WHERE a.identity=$2::bytea AND a.facts=$3::text::jsonb
+                  AND (rfc.draft_denied(a.name,a.revision) & 64)=0",
+                &[
+                    &generation,
+                    &identity.as_bytes().as_slice(),
+                    &facts.to_string(),
+                ],
+            )
+            .await?;
+        }
         for artifact in revision.artifacts {
             let format = artifact.format.extension();
             let member = reviewed

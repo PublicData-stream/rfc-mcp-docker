@@ -173,3 +173,22 @@ and `draft gc` for eligible retained generations and unreferenced files.
 Check retention floors, shared RFC and Draft CAS references and separately
 managed backup copies before claiming erasure. A documented takedown applies
 immediately at query and response boundaries while that review proceeds.
+
+### Draft metadata approval
+
+Schema 18 can seal revision metadata and typed Datatracker links even
+when TXT is unavailable. Before enabling exposure, inspect the named
+sample with `policy explain --draft REVISION`. Review the proposed
+`observation.metadata` and use the displayed `metadata_evidence` digest
+with the private Sync command.
+
+```sh
+rfc-mcp-docker-sync policy approve-metadata --draft REVISION \
+  --evidence DIGEST --review-ref REFERENCE
+```
+
+The next verified staging window can include the approval when its
+normalized facts still match. Changes require review of the new digest.
+Body operations continue to use exact-artifact approvals. A current
+metadata denial or exceptional removal suppresses the revision in public
+reads and continuations. The shared restriction ledger governs recovery.

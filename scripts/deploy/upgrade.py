@@ -928,10 +928,11 @@ def automatic(args):
         return
     with deployment_lock(stack) as journal:
         if args.disable_byte_index:
+            target = int(stack.services["db-maintenance"]["environment"]["RFC_STORAGE_SCHEMA_TARGET"])
             if not stack.postgres or live_database(stack) not in (
-                (19, list(range(1, 15))), (19, list(range(1, 16))), (19, list(range(1, 17))), (19, list(range(1, 18)))
+                (19, list(range(1, version + 1))) for version in range(14, target + 1)
             ):
-                raise ValueError("disabling the byte index requires live schema 14 through 17 PostgreSQL")
+                raise ValueError(f"disabling the byte index requires live schema 14 through {target} PostgreSQL")
             capture(stack.exec(*PSQL, "-c", INDEX_PAUSE))
             print("Byte index reads and backfill disabled", flush=True)
             return

@@ -65,6 +65,13 @@ pub(crate) async fn approval(
     Ok(None)
 }
 
+pub(crate) fn metadata_identity(id: &DraftRevisionId, facts: &Value) -> Result<BlobDigest> {
+    Ok(rfc_storage::manifest::identity(
+        "internet-draft-metadata-v1",
+        &(id.to_string(), facts),
+    )?)
+}
+
 pub(crate) async fn run(
     command: &str,
     id: DraftRevisionId,
@@ -75,6 +82,33 @@ pub(crate) async fn run(
     let name = id.name().as_str();
     let revision = i16::from(id.revision().get());
     match command {
+        "approve-metadata" if generation.is_none() => {
+            let expected = flags.remove("--evidence").ok_or("expected --evidence")?;
+            let reference = flags
+                .remove("--review-ref")
+                .ok_or("expected --review-ref")?;
+            if !flags.is_empty() {
+                return Err("invalid Draft metadata approval arguments".into());
+            }
+            let tx = writer.client.transaction().await?;
+            crate::policy_cli::fence(&tx).await?;
+            let observation = super::draft_acquisition::policy_observation(&tx, &id).await?;
+            let facts = &observation["metadata"];
+            let identity = metadata_identity(&id, facts)?.to_string();
+            if !facts.is_object()
+                || identity != expected
+                || denied(&tx, &id).await? & Operation::Metadata.mask() != 0
+            {
+                return Err(
+                    "Draft metadata evidence changed, is unavailable, or is restricted".into(),
+                );
+            }
+            tx.execute("INSERT INTO rfc.draft_metadata_approvals VALUES (decode($1,'hex'),$2,$3,$4::text::jsonb,$5)
+                ON CONFLICT (identity) DO NOTHING",
+                &[&identity,&name,&revision,&facts.to_string(),&reference]).await?;
+            tx.commit().await?;
+            println!("{}", json!({"metadata_approval":identity}));
+        }
         "approve" if generation.is_none() && flags.is_empty() => {
             let mut bytes = Vec::new();
             std::io::stdin()
@@ -189,7 +223,9 @@ pub(crate) async fn run(
                 json!({"revision":id.to_string(),"generation":generation,
                 "denied":denial,"rights_epoch":epoch,"registry":registry_digest().to_string(),
                 "classifier":rfc_storage::draft_policy::CLASSIFIER,
-                "observation":observation,"decisions":decisions})
+                "metadata_evidence":if observation["metadata"].is_object() {
+                    Some(metadata_identity(&id,&observation["metadata"])?.to_string())
+                } else { None }, "observation":observation,"decisions":decisions})
             );
         }
         _ => return Err("invalid Draft policy arguments".into()),

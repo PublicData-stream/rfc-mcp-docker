@@ -24,7 +24,7 @@ pub async fn manifest(db: &impl GenericClient, generation: GenerationId) -> Resu
             .await?
             .try_get(0)?,
     )?;
-    if !matches!(payload[0].as_i64(), Some(6 | 7))
+    if !matches!(payload[0].as_i64(), Some(6..=8))
         || payload[1].as_str() != Some("internet-draft")
         || payload[2].as_i64() != Some(id)
     {
@@ -114,6 +114,8 @@ pub struct DraftReadGuard<'a> {
     mirror: BlobReader,
     generation: GenerationId,
     _fence: std::fs::File,
+    public_sequence: Option<i64>,
+    public_epoch: Option<i64>,
 }
 
 impl<'a> DraftReadGuard<'a> {
@@ -140,7 +142,162 @@ impl<'a> DraftReadGuard<'a> {
             mirror,
             generation,
             _fence: fence,
+            public_sequence: None,
+            public_epoch: None,
         })
+    }
+
+    pub(crate) async fn public(
+        client: &'a mut Client,
+        pinned: Option<GenerationId>,
+    ) -> Result<Option<Self>> {
+        let tx = client.build_transaction().read_only(true).start().await?;
+        tx.batch_execute("SET LOCAL statement_timeout = '5s'")
+            .await?;
+        let requested = pinned.map(|id| i64::try_from(id.get())).transpose()?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT id,coalesce(active_sequence,last_publication_sequence)
+            FROM rfc.draft_public_generations
+            WHERE ($1::bigint IS NULL AND active_sequence IS NOT NULL) OR id=$1",
+                &[&requested],
+            )
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let raw: i64 = row.try_get(0)?;
+        let generation = GenerationId::new(raw).ok_or("invalid Draft generation")?;
+        let sequence = row.try_get(1)?;
+        if !tx
+            .query_one("SELECT rfc.draft_read_lock($1)", &[&raw])
+            .await?
+            .try_get::<_, bool>(0)?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let (mirror, fence) = loop {
+            let result = BlobReader::open(&mirror_root(), true).and_then(|mirror| {
+                let fence = mirror.generation_fence(generation)?;
+                Ok((mirror, fence))
+            });
+            match result {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                ready => break ready?,
+            }
+        };
+        let row = tx.query_opt("SELECT rights_epoch FROM rfc.policy_state WHERE singleton
+            AND EXISTS (SELECT FROM rfc.draft_public_generations WHERE id=$1
+                AND ($2::boolean OR active_sequence IS NOT NULL))
+            AND ($2::boolean OR EXISTS (SELECT FROM rfc.draft_public_revisions WHERE generation_id=$1))",
+            &[&raw, &pinned.is_some()]).await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let epoch = row.try_get(0)?;
+        let _ = super::postgres::OBSERVED_RIGHTS.try_with(|observed| observed.set(Some(epoch)));
+        Ok(Some(Self {
+            tx,
+            mirror,
+            generation,
+            _fence: fence,
+            public_sequence: Some(sequence),
+            public_epoch: Some(epoch),
+        }))
+    }
+
+    pub fn generation(&self) -> GenerationId {
+        self.generation
+    }
+
+    pub fn public_epoch(&self) -> i64 {
+        self.public_epoch.expect("public Draft reader")
+    }
+
+    pub fn sequence(&self) -> i64 {
+        self.public_sequence.expect("public Draft reader")
+    }
+
+    pub(crate) async fn finish(self) -> Result<()> {
+        Ok(self.tx.commit().await?)
+    }
+
+    pub async fn public_members(
+        &self,
+        series: Option<&str>,
+        after: (&str, i16),
+        limit: i64,
+    ) -> Result<Vec<(DraftRevisionId, Value)>> {
+        let id = i64::try_from(self.generation.get())?;
+        let rows = self
+            .tx
+            .query(
+                "SELECT name,revision,facts::text FROM rfc.draft_public_revisions
+            WHERE generation_id=$1 AND ($2::text IS NULL OR name=$2)
+                AND (name,revision)>($3::text,$4)
+            ORDER BY name,revision LIMIT $5",
+                &[&id, &series, &after.0, &after.1, &limit],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let name: &str = row.try_get(0)?;
+                let rev: i16 = row.try_get(1)?;
+                let id = DraftRevisionId::new(&format!("{name}-{rev:02}"))
+                    .ok_or("invalid stored Draft ID")?;
+                Ok((id, serde_json::from_str(row.try_get(2)?)?))
+            })
+            .collect()
+    }
+
+    pub async fn public_member(&self, id: &DraftRevisionId) -> Result<Option<Value>> {
+        let generation = i64::try_from(self.generation.get())?;
+        self.tx
+            .query_opt(
+                "SELECT facts::text FROM rfc.draft_public_revisions
+            WHERE (generation_id,name,revision)=($1,$2,$3)",
+                &[
+                    &generation,
+                    &id.name().as_str(),
+                    &i16::from(id.revision().get()),
+                ],
+            )
+            .await?
+            .map(|row| Ok(serde_json::from_str(row.try_get(0)?)?))
+            .transpose()
+    }
+
+    pub async fn public_length(&self, id: &DraftRevisionId) -> Result<Option<u64>> {
+        let generation = i64::try_from(self.generation.get())?;
+        self.tx
+            .query_opt(
+                "SELECT byte_length::bigint FROM rfc.draft_public_artifacts
+            WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')",
+                &[
+                    &generation,
+                    &id.name().as_str(),
+                    &i16::from(id.revision().get()),
+                ],
+            )
+            .await?
+            .map(|row| Ok(u64::try_from(row.try_get::<_, i64>(0)?)?))
+            .transpose()
+    }
+
+    pub async fn tokens(&self, text: &str) -> Result<Vec<String>> {
+        Ok(self
+            .tx
+            .query_one(
+                "SELECT tsvector_to_array(to_tsvector('pg_catalog.simple',$1))",
+                &[&text],
+            )
+            .await?
+            .try_get(0)?)
     }
 
     /// Reads a known exact range in a private fixture. This guard never
@@ -232,18 +389,24 @@ impl DraftReadGuard<'_> {
         format: DraftFormat,
         operation: Operation,
     ) -> Result<Option<AuthorizedMember>> {
-        let Some(row) = self
-            .tx
-            .query_opt(
-                "SELECT p.decision::text, p.identity::bytea,a.digest::bytea,a.byte_length::bigint,
+        let sql = if self.public_sequence.is_some() {
+            "SELECT decision::text,approval::bytea,digest::bytea,byte_length::bigint,denied,indexes::text,operations
+             FROM rfc.draft_public_artifacts WHERE (generation_id,name,revision,format)=($1,$2,$3,$4)"
+        } else {
+            "SELECT p.decision::text, p.identity::bytea,a.digest::bytea,a.byte_length::bigint,
                     rfc.draft_denied(m.name,m.revision), m.indexes::text, m.operations
              FROM rfc.draft_policy_members m
-             JOIN rfc.draft_generations g ON g.id=m.generation_id AND g.manifest_format=7
+             JOIN rfc.draft_generations g ON g.id=m.generation_id AND g.manifest_format IN (7,8)
              JOIN rfc.draft_generation_artifacts a_member USING (generation_id,name,revision,format)
              JOIN rfc.draft_artifact_versions a ON a.identity=a_member.artifact
              JOIN rfc.draft_policy_approvals p ON p.identity=m.approval
              JOIN rfc.blobs b ON b.digest=a.digest AND b.integrity_state='verified'
-             WHERE (m.generation_id,m.name,m.revision,m.format)=($1,$2,$3,$4)",
+             WHERE (m.generation_id,m.name,m.revision,m.format)=($1,$2,$3,$4)"
+        };
+        let Some(row) = self
+            .tx
+            .query_opt(
+                sql,
                 &[
                     &i64::try_from(self.generation.get())?,
                     &id.name().as_str(),
@@ -488,6 +651,55 @@ impl DraftReadGuard<'_> {
         ))
     }
 
+    pub async fn public_trigrams(&self, id: &DraftRevisionId) -> Result<Option<Vec<i64>>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::InternalSearch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(grams) = member
+            .indexes
+            .as_ref()
+            .filter(|index| index["version"] == 1)
+            .and_then(|index| index["trigrams"].as_array())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            grams
+                .iter()
+                .map(|gram| gram.as_i64().ok_or("invalid Draft trigram"))
+                .collect::<std::result::Result<_, _>>()?,
+        ))
+    }
+
+    pub async fn public_lexemes(&self, id: &DraftRevisionId) -> Result<Option<Vec<String>>> {
+        let Some(member) = self
+            .authorized_member(id, DraftFormat::Txt, Operation::InternalSearch)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(lexemes) = member
+            .indexes
+            .as_ref()
+            .and_then(|index| index["lexemes"].as_array())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            lexemes
+                .iter()
+                .map(|term| {
+                    term.as_str()
+                        .map(str::to_owned)
+                        .ok_or("invalid Draft lexeme")
+                })
+                .collect::<std::result::Result<_, _>>()?,
+        ))
+    }
+
     /// Structure requires metadata disclosure and authorized processing of TXT.
     pub async fn structure(&self, id: &DraftRevisionId) -> Result<Option<Value>> {
         let Some(member) = self
@@ -508,7 +720,7 @@ impl DraftReadGuard<'_> {
             "sections":index["sections"].as_array().map(|sections| sections.iter()
                 .map(|section| serde_json::json!({
                     "body":section["body"],"heading":section["heading"],"depth":section["depth"],
-                    "coverage":section["coverage"],
+                    "coverage":section["coverage"],"number":section["number"],
                 })).collect::<Vec<_>>()),
         })))
     }

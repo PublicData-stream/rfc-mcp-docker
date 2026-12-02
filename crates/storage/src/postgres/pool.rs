@@ -489,6 +489,29 @@ impl ServePool {
         result.into_result()
     }
 
+    pub async fn with_draft<T>(
+        &self,
+        deadline: Instant,
+        pinned: Option<rfc_core::GenerationId>,
+        operation: impl for<'a, 'b> AsyncFnOnce(&'a crate::draft::DraftReadGuard<'b>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let class = PoolClass::Public;
+        let mut lease = self.acquire(class, deadline).await?;
+        let client = lease.session.client.as_mut().expect("leased client");
+        let result = timeout_at(deadline, async {
+            let Some(guard) = crate::draft::DraftReadGuard::public(client, pinned).await? else {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
+            };
+            let result = operation(&guard).await?;
+            guard.finish().await?;
+            Ok(Some(result))
+        })
+        .await
+        .map_err(|_| PoolError::Deadline)??;
+        self.release(class, lease.session);
+        Ok(result)
+    }
+
     /// Authorize handoff of a buffered response under the database rights fence.
     pub async fn authorize_response<T>(
         &self,
