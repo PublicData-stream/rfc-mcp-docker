@@ -42,6 +42,9 @@ def prepare(project):
         docs.append({"id": index, "name": revision[:-3], "rev": "00", "resource_uri": uri})
         events.append({"id": index, "doc": uri, "rev": "00", "type": "new_revision",
                        "time": "2026-01-01T00:00:00Z"})
+    docs[0]["rev"] = "01"
+    events.append({"id": len(events) + 1, "doc": docs[0]["resource_uri"], "rev": "01",
+                   "type": "new_revision", "time": "2026-01-02T00:00:00Z"})
     (project.source / "draft-tracker.json").write_text(json.dumps({
         "document": docs, "docevent": events, "state": [], "relateddocument": [],
     }))
@@ -149,8 +152,12 @@ def replay(project, driver, volume, work, prefix):
             break
         step()
     finished = status()
-    assert finished["backlog"] == 0 and finished["needs_review"] == len(REVISIONS), finished
+    assert finished["backlog"] == 0 and finished["needs_review"] == len(REVISIONS) + 1, finished
     assert int(project.sql("SELECT count(*) FROM rfc.draft_archive_batches")) >= 2
+    assert project.sql(
+        "SELECT (outcome->'txt'->>'outcome') || '|' || (outcome->'xml'->>'outcome') "
+        "FROM rfc.draft_archive_work WHERE item='draft-test-phase-fifteen-series-0-01'"
+    ) == "absent|absent"
     step()
     assert status()["state"] == "building"
     started = time.monotonic()
@@ -160,15 +167,16 @@ def replay(project, driver, volume, work, prefix):
     assert status()["state"] == "building"
     assert project.sql("SELECT count(*) FROM rfc.draft_generation_artifacts") == "1"
     review()
-    # Inventory drift invalidates the old classification and is reconciled privately.
+    # A vanished unmapped filename keeps its own review record.
     unmapped = project.source / "draft-rsync/draft-test-unmapped-OTHER-01.txt"
-    unmapped.write_bytes(b"updated unmapped historical fixture\n")
+    unmapped.unlink()
     step()
     assert status()["state"] == "building" and status()["needs_review"] == 1
+    assert status()["review_queue"][0]["outcome"]["class"] == "unmapped_absent"
     review()
     step()
     ready = status()
-    assert ready["state"] == "ready" and ready["summary"]["items"] == len(REVISIONS) + 1, ready
+    assert ready["state"] == "ready" and ready["summary"]["items"] == len(REVISIONS) + 2, ready
     assert project.sql("SELECT manifest_format FROM rfc.draft_generations") == "9"
     stale = invoke("draft", "publish", generation, "--expect-sequence", "1", expected=1)
     assert stale == ""

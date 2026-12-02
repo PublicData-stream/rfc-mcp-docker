@@ -322,7 +322,14 @@ BEGIN
     IF remains THEN
         UPDATE rfc.draft_archive_work SET outcome=NULL WHERE generation_id=target AND item=changed;
     ELSE
-        DELETE FROM rfc.draft_archive_work WHERE generation_id=target AND item=changed;
+        -- Keep a removed listing entry available for metadata or gap review.
+        UPDATE rfc.draft_archive_work SET
+            outcome=CASE WHEN revision THEN NULL ELSE jsonb_build_object(
+                'class','unmapped_absent','review_evidence',encode(sha256(convert_to(
+                jsonb_build_array('draft-unmapped-absence-v1',item,files)::text,'UTF8')),'hex')
+            ) END,
+            files='{}', observation=NULL
+        WHERE generation_id=target AND item=changed AND files<>'{}';
     END IF;
 END
 $$;

@@ -6,7 +6,7 @@ use rfc_core::{DraftName, DraftRevision, DraftRevisionId, RfcNumber};
 use rfc_storage::postgres::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const LIMIT: usize = 25;
 const PAGE_CAP: usize = 4;
@@ -207,6 +207,22 @@ impl Tracker {
             self.last_id = None;
         }
         Ok(())
+    }
+
+    pub(super) fn known_revisions(&self) -> BTreeSet<DraftRevisionId> {
+        let docs: BTreeMap<_, _> = self
+            .facts_for("document")
+            .iter()
+            .filter_map(|row| Some((row["resource_uri"].as_str()?, row["name"].as_str()?)))
+            .collect();
+        self.facts_for("docevent")
+            .iter()
+            .filter_map(|row| {
+                let name = docs.get(row["doc"].as_str()?)?;
+                let id = DraftRevisionId::new(&format!("{name}-{}", row["rev"].as_str()?))?;
+                self.has_submission(&id).then_some(id)
+            })
+            .collect()
     }
 
     pub fn has_submission(&self, id: &DraftRevisionId) -> bool {

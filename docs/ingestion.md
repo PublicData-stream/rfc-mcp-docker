@@ -380,7 +380,9 @@ listed file can be held even when another format of the same revision
 has verified bytes.
 
 Coverage describes the observed official TXT/XML inventory and the
-Datatracker queries for its series. Review absent formats, unsupported
+Datatracker queries for its series. Sync queues exact revisions identified
+by those queries and retains known revisions when their archive entries
+disappear. Review absent formats, unsupported
 names, missing metadata, and restrictions explicitly. A listing recheck
 establishes observed filename, size, and timestamp agreement across the
 window. Exact byte agreement is dated separately. A refresh can reuse

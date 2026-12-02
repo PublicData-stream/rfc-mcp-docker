@@ -155,11 +155,23 @@ async fn install_inventory(
             "INSERT INTO rfc.draft_archive_work
              SELECT $1,item,files,revision,outcome FROM jsonb_to_recordset($2::text::jsonb)
              AS entries(item text, files jsonb, revision boolean, outcome jsonb)
-             ON CONFLICT (generation_id,item) DO UPDATE SET files=EXCLUDED.files,outcome=EXCLUDED.outcome
+             ON CONFLICT (generation_id,item) DO UPDATE SET files=EXCLUDED.files,outcome=EXCLUDED.outcome,observation=NULL
              WHERE draft_archive_work.files IS DISTINCT FROM EXCLUDED.files",
             &[&target,&serde_json::to_string(&rows)?],
         ).await?;
     }
+    tx.execute(
+        "INSERT INTO rfc.draft_archive_work (generation_id,item,files,revision)
+         SELECT $1,item,'{}',true FROM rfc.draft_archive_work
+         WHERE revision AND generation_id=(
+            SELECT a.generation_id FROM rfc.draft_archive_runs a
+            JOIN rfc.draft_generations g ON g.id=a.generation_id
+            WHERE a.generation_id<$1 AND g.state IN ('published','retained','ready')
+            ORDER BY a.generation_id DESC LIMIT 1
+         ) ON CONFLICT DO NOTHING",
+        &[&target],
+    )
+    .await?;
     let seal = identity("internet-draft-archive-inventory-v1", inventory)?;
     tx.execute(
         "UPDATE rfc.draft_archive_runs SET inventory=$2::text::jsonb,inventory_seal=$3::bytea
@@ -338,6 +350,19 @@ async fn record_outcomes(
             &[&target,id,&serde_json::to_string(&outcome)?,&serde_json::to_string(&observation)?],
         ).await?;
     }
+    let known = window
+        .tracker
+        .known_revisions()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    tx.execute(
+        "INSERT INTO rfc.draft_archive_work (generation_id,item,files,revision)
+         SELECT $1,item,'{}',true FROM unnest($2::text[]) AS item
+         ON CONFLICT DO NOTHING",
+        &[&target, &known],
+    )
+    .await?;
     tx.execute(
         "UPDATE rfc.draft_archive_runs SET pending=NULL WHERE generation_id=$1",
         &[&target],
@@ -632,15 +657,19 @@ async fn reconcile(
     }
     let before = queue(opening);
     let after = queue(closing);
-    for (item, old) in before {
+    let observed = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>();
+    for item in observed {
         stop.check()?;
-        if after.get(&item) != Some(&old) {
+        if before.get(item) != after.get(item) {
             let _coordinator = writer.acquire_coordinator().await?;
             writer
                 .client
                 .query_one(
                     "SELECT rfc.draft_archive_reset_item($1,$2,$3)",
-                    &[&target, &item, &after.contains_key(&item)],
+                    &[&target, item, &after.contains_key(item)],
                 )
                 .await?;
         }
