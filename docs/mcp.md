@@ -91,7 +91,8 @@ case folding, terminal dot, URL, anchor, or numeric JSON value is accepted.
 Supply at most one of `section_number`, `section_id`,
 `filter_section_text`, or `range`. A unique indexed match uses the same
 original byte selection (including descendants), notices, and range rights
-as its section ID. Malformed or conflicting selectors return `invalid_arguments`.
+as its section ID. Malformed section numbers or conflicting selectors return
+`invalid_arguments`.
 No indexed match returns `section_not_found` when
 excerpt lookup is permitted; multiple indexed matches return
 `ambiguous_section` with up to ten candidate IDs in ordinal order.
@@ -105,8 +106,9 @@ Use `max_bytes` and `format` as for other selectors. Resume with the same
 page arguments. A different selector is not interchangeable even if it
 identifies the same byte range. The original generation, selection and
 rights epoch remain pinned. Existing selector cursors retain their
-encoding. Both status filtering and numbered lookup need a compatible Serve
-image but no schema 20 migration, re-ingestion, or reindexing. Use the existing
+encoding. Both status filtering and numbered lookup work against existing
+schema 20 storage with a compatible Serve image; no migration, re-ingestion,
+or reindexing is needed. Use the existing
 [compatible Serve replacement procedure](deployment.md#upgrade-existing-volumes)
 and refresh tool schemas with `tools/list`. Keep the cursor key and retained
 generation to preserve legacy cursors, subject to expiry and current rights.
