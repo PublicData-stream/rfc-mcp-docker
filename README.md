@@ -20,3 +20,7 @@ The sandboxed `rg` tool searches verified RFC TXT across the corpus. It
 returns official filenames, line numbers, and byte offsets. Where the
 license permits, it attaches the exact original match bytes and applicable
 notices. [MCP API](docs/mcp.md) · [Source policy](docs/source-policy.md)
+
+Retrieve indexed numbered RFC sections directly with `get`, for example
+`{"id":10024,"section_number":"4.1"}` when the section is available and
+permitted. [Direct numbered sections](docs/mcp.md#direct-numbered-sections)

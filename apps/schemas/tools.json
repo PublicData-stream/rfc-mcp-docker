@@ -501,13 +501,14 @@
   },
   {
     "name": "get",
-    "description": "Read original RFC TXT bytes by whole document, section, exact heading, or byte range.",
+    "description": "Read original RFC TXT bytes by whole document, section ID, exact section number, exact heading, or byte range.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "section_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "section_number": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^(?:[0-9]+|[A-Z])(?:\\.[0-9]+){0,15}(?![\\s\\S])", "description": "Exact indexed section label, such as 4.1 or A.1."},
         "filter_section_text": {"type": "string", "minLength": 1, "maxLength": 4096},
         "range": {
           "type": "object",
@@ -527,7 +528,10 @@
       "allOf": [
         {"not": {"required": ["section_id", "filter_section_text"]}},
         {"not": {"required": ["section_id", "range"]}},
-        {"not": {"required": ["filter_section_text", "range"]}}
+        {"not": {"required": ["filter_section_text", "range"]}},
+        {"not": {"required": ["section_id", "section_number"]}},
+        {"not": {"required": ["filter_section_text", "section_number"]}},
+        {"not": {"required": ["section_number", "range"]}}
       ]
     },
     "outputSchema": {

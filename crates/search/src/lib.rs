@@ -16,6 +16,8 @@ pub use engine::{
     Coverage, ExactProfile, Excerpt, Hit, NoticeGroup, OriginalRange, Search, SearchError,
     SearchPage, SearchRequest,
 };
+#[cfg(feature = "phase4-fixtures")]
+pub use reads::fixture_section_number;
 pub use reads::{GetRequest, ListRequest, TableRequest};
 pub use rg::{Rg, RgRequest};
 #[cfg(target_os = "linux")]

@@ -20,7 +20,7 @@ Mcp-Name: get
 | --- | --- | --- |
 | `list` | `limit`, `cursor`, `sort` | Lists published members with original TXT. Default order is `id_asc`. Use `id_desc` for descending order. Coverage reports the catalog-only count when known. |
 | `search` | `query`, `limit`, `cursor`, `include_snippets` | Uses the [RFC search DSL](search.md), including [current RFC status filtering](search.md#current-rfc-status). PostgreSQL-native queries page by matching RFCs. Exact full-text predicates use bounded scans and may return empty pages with a cursor. Snippets carry original match offsets and notice bundles. |
-| `get` | `id`, `section_id`, `filter_section_text`, `range`, `max_bytes`, `cursor`, `format` | Retrieves whole TXT by default. Supply at most one selector. Heading text matches the parser's heading exactly, including case. Duplicate headings return candidate IDs. Section slices include descendants. |
+| `get` | `id`, `section_id`, `filter_section_text`, `section_number`, `range`, `max_bytes`, `cursor`, `format` | Retrieves whole TXT by default. Supply at most one selector. Heading text matches the parser's heading exactly, including case. Section numbers match indexed labels exactly. Ambiguous matches return candidate IDs. Section slices include descendants. |
 | `table` | `id`, `max_depth`, `limit`, `cursor` | Lists indexed sections in original order. Includes section IDs, depth, parent, parser coverage, and original bounds. Exact heading bytes and the parsed heading label appear when the source policy and complete notices permit excerpts. |
 | `rg` | `pattern`, `mode`, `case_sensitive`, `multiline`, `ids`, `context_lines`, `limit`, `cursor` | Searches verified original TXT in RFC and byte order. Returns match coordinates, source attribution, and original bytes where quoting is permitted. |
 
@@ -35,6 +35,43 @@ The field is omitted for legacy queries. [Search coverage and budgets](search.md
 Arguments are JSON objects. The [exported schemas](../apps/schemas/tools.json) describe input fields and structured success and error output. A tool error uses `isError: true` with a stable code, message, and relevant recovery details. Protocol errors use the JSON-RPC contract for the pinned revision. Successful outputs report the generation and publication sequence as decimal strings. The MCP text block contains serialized JSON matching `structuredContent`.
 
 `list`, `search`, and `table` default to 20 entries and accept 1–100. Send the same normalized arguments when resuming those tools. For `get`, send the same `id` and the returned cursor. Repeated optional arguments must agree with the cursor. Cursors expire within 30 minutes and refer to the original generation. Start a fresh request after `cursor_expired` or `generation_unavailable`.
+
+### Direct numbered sections
+
+To retrieve the indexed section corresponding to a link ending in
+`#section-4.1`, pass the label as a JSON string, not the URL or anchor:
+
+```json
+{"name":"get","arguments":{"id":10024,"section_number":"4.1"}}
+```
+
+This example requires RFC 10024 and the section to be present in the
+authorized published generation. Use the exact `number` from
+`table.sections[]`, including appendix labels such as `A` or `A.1`.
+Labels contain 1–256 ASCII bytes and at most 16 components: a numeric
+root or one uppercase ASCII letter, followed by optional dot-separated
+nonempty digit components. Leading zeros are significant. No whitespace,
+case folding, terminal dot, URL, anchor, or numeric JSON value is accepted.
+
+Supply at most one of `section_number`, `section_id`,
+`filter_section_text`, or `range`. A unique indexed match uses the same
+original byte selection (including descendants), notices, and range rights
+as its section ID. No indexed match returns `section_not_found` when
+excerpt lookup is permitted; multiple indexed matches return
+`ambiguous_section` with up to ten candidate IDs in ordinal order.
+A partial or unavailable index can omit original headings, including
+duplicate numbered headings, so a missing indexed match does not establish
+absence in the original document. Restricted originals remain subject
+to the existing source policy.
+
+Use `max_bytes` and `format` as for other selectors. Resume with the same
+`id` and `cursor`, optionally repeating the exact label and compatible
+page arguments. A different selector is not interchangeable even if it
+identifies the same byte range. The original generation, selection and
+rights epoch remain pinned. Existing selector cursors retain their
+encoding. Numbered lookup needs a compatible Serve image but no storage
+migration or re-ingestion.
+
 
 `rg` defaults to case-sensitive single-line regex, zero context lines, and
 20 matches. Use `mode: "literal"` for a fixed string and `multiline: true`

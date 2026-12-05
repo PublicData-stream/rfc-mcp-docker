@@ -17,7 +17,23 @@ use std::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(generation) = std::env::args().nth(1) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [command, version, number] = args.as_slice()
+        && command == "section-number"
+    {
+        let version = rfc_core::BlobDigest::from_hex(version).ok_or("invalid fixture version")?;
+        let result = rfc_search::fixture_section_number(version.as_bytes(), number).await;
+        let reply = match result {
+            Ok(bounds) => json!({"bounds":bounds}),
+            Err(SearchError::AmbiguousSection(ids)) => {
+                json!({"error":"ambiguous_section","candidate_section_ids":ids})
+            }
+            Err(error) => json!({"error":error.code()}),
+        };
+        println!("{reply}");
+        return Ok(());
+    }
+    if let Some(generation) = args.first() {
         ready(generation.parse()?)
             .await
             .map_err(|error| error.to_string())?;

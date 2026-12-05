@@ -838,6 +838,53 @@ def complete_sequence(request, query):
                         "total_us": sum(times), "max_us": max(times)}}
 
 
+def check_numbered_lookup(project, generation):
+    # Independent, unsealed synthetic index rows. Do not alter a published version.
+    versions = ["a1" * 32, "a2" * 32]
+    try:
+        project.sql(f"""
+            INSERT INTO rfc.rfc_identities VALUES (999990), (999991);
+            INSERT INTO rfc.document_versions
+                (identity,rfc_id,txt_digest,byte_length,parser_version,index_version,encoding,
+                 indexing_state,notice_state,notice_policy,index_identity,section_state,line_starts)
+            SELECT decode(v.hex,'hex'),v.id,d.txt_digest,d.byte_length,d.parser_version,d.index_version,
+                   d.encoding,d.indexing_state,d.notice_state,d.notice_policy,d.index_identity,
+                   d.section_state,d.line_starts
+            FROM (VALUES ('{versions[0]}',999990),('{versions[1]}',999991)) v(hex,id)
+            CROSS JOIN rfc.generation_documents m
+            JOIN rfc.document_versions d ON d.identity=m.document_version
+            WHERE m.generation_id={generation} AND m.rfc_id=102;
+            INSERT INTO rfc.sections
+                (document_version,blob_length,section_id,ordinal,depth,display_number,heading_text,
+                 start_byte,end_byte,heading_start_byte,heading_end_byte,parse_state)
+            SELECT d.identity,d.byte_length,'s-'||n,n,0,
+                   CASE WHEN n=12 THEN '01' ELSE '1' END,'synthetic',n,n+1,n,n+1,'partial'
+            FROM rfc.document_versions d CROSS JOIN generate_series(0,12) n
+            WHERE d.identity=decode('{versions[0]}','hex') ORDER BY n DESC;
+            INSERT INTO rfc.sections
+                (document_version,blob_length,section_id,ordinal,depth,display_number,heading_text,
+                 start_byte,end_byte,heading_start_byte,heading_end_byte,parse_state)
+            SELECT identity,byte_length,'other',0,0,'1','synthetic',20,21,20,21,'partial'
+            FROM rfc.document_versions WHERE identity=decode('{versions[1]}','hex');
+        """)
+        def lookup(version, number):
+            return json.loads(subprocess.check_output(
+                project.search_command("serve", "section-number", version, number),
+                env=project.env, text=True, timeout=30))
+        assert lookup(versions[0], "1") == {"error": "ambiguous_section",
+                                            "candidate_section_ids": [f"s-{n}" for n in range(10)]}
+        assert lookup(versions[0], "01") == {"bounds": [12, 13]}
+        assert lookup(versions[1], "1") == {"bounds": [20, 21]}
+        assert lookup(versions[1], "01") == {"error": "section_not_found"}
+        assert lookup(versions[0], "1.1") == {"error": "section_not_found"}
+    finally:
+        project.sql("DELETE FROM rfc.sections WHERE document_version IN ("
+                    + ",".join(f"decode('{v}','hex')" for v in versions)
+                    + "); DELETE FROM rfc.document_versions WHERE rfc_id IN (999990,999991);"
+                    " DELETE FROM rfc.rfc_identities WHERE rfc_id IN (999990,999991)")
+    print("Numbered lookup: bounded ambiguity, exact spelling and version isolation passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--context", default="rootless")
@@ -877,6 +924,7 @@ def main():
                 first = int(report["generation_id"])
                 project.activate(first, 0)
                 assert project.read()["manifest"] == report["manifest_digest"]
+                check_numbered_lookup(project, first)
                 check_text_and_snippets(request)
                 check_status(request)
                 check_byte_index(project, request, first)

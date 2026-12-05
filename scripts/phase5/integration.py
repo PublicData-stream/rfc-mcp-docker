@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import hmac
+import itertools
 import http.client
 import importlib.util
 import json
@@ -69,7 +70,7 @@ class Project(phase3.Project):
         return subprocess.run(command, env=self.env, input=payload, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=20, check=True).stdout.decode().strip()
 
-    def prepare_reviews(self):
+    def prepare_reviews(self, *, numbered=False):
         sources = phase2.prepare(self)
         additions = {
             102: (EXCERPT, "TLS excerpt fixture"),
@@ -80,6 +81,18 @@ class Project(phase3.Project):
             109: (RG_DENSE, "Dense ripgrep output fixture"),
             110: (RG_SCOPED, "Scoped ripgrep fixture"),
         }
+        numbered_sources = {
+            111: (NOTICE + b"4. Parent\r\n\r\n" + "Élan\r\n\x0c\r\n".encode()
+                  + b"4.1. Child\r\n\r\nDescendant bytes.\r\n\r\n"
+                  + b"01. Padded\r\n\r\nPadded label.\r\n\r\n"
+                  + b"Appendix A. Appendix title\r\n\r\nA.1. Detail\r\n\r\nDetail text.\r\n"
+                  + b"\r\nReferences\r\n\r\nReference text.\r\n"),
+            112: NOTICE + b"1. Root\r\n\r\n1.1. Child\r\n\r\nBody\r\n\r\n"
+                          b"1.1. Duplicate label\r\n\r\nMore\r\n",
+            113: NOTICE + b"1. Unindexed\r\n\r\nBinary \xff\r\n",
+        } if numbered else {}
+        additions.update({rfc: (body, f"Numbered-section synthetic fixture {rfc}")
+                          for rfc, body in numbered_sources.items()})
         catalog = self.source / "catalog.xml"
         entries = "".join(
             phase2.catalog_entry(rfc, title).replace("<stream>IRTF", "<stream>IETF")
@@ -109,6 +122,12 @@ class Project(phase3.Project):
                 override["license"] = dict(family="test", version="1", section="fixture",
                                            url="https://example.invalid/fixture-license")
             registry["overrides"].append(override)
+        for rfc, body in numbered_sources.items():
+            self.digests[rfc] = self.digest(body)
+            registry["overrides"].append(dict(
+                rfc=rfc, digest=self.digests[rfc], policy="excerpt_allowed",
+                review="Private synthetic fixture only", attribution="Fixture Author",
+                notices=[dict(category="copyright", start_byte=0, end_byte=len(NOTICE))]))
         (Path(self.env["PHASE5_DIR"]) / "fixture-policy.json").write_text(json.dumps(registry))
         return sources
 
@@ -391,6 +410,99 @@ def read_tests(client, project, sources):
     return cursor
 
 
+def numbered_tests(client, project, sources):
+    schema = next(t["inputSchema"] for t in json.loads(TOOL_SCHEMA.read_text()) if t["name"] == "get")
+    validator = Draft202012Validator(schema)
+    invalid = ["", "a.1", "4.1.", "4..1", "A.B", "AB", "4.1\n", " 4.1", "4.1 ",
+               "４.１", "section-4.1", "#section-4.1", "Section 4.1", "https://example.invalid/#section-4.1",
+               "1\0", "0" * 257, "1" + ".0" * 16, 4.1, 1, None, True, [], {}]
+    selectors = [dict(section_id="s-1"), dict(filter_section_text="Child"),
+                 dict(section_number="4.1"), dict(range={"start_byte": 0, "end_byte": 1})]
+    invalid_args = [dict(section_number=number) for number in invalid]
+    invalid_args += [a | b for a, b in itertools.combinations(selectors, 2)]
+    for arguments in invalid_args:
+        assert not validator.is_valid({"id": 111, **arguments}), arguments
+        client.call("get", id=111, _error="invalid_arguments", **arguments)
+    for label in ("1", "4.1", "A", "A.1", "01.002", "0" * 256, "A" + ".0" * 15):
+        assert validator.is_valid({"id":111, "section_number":label})
+    for rfc, labels, state in [(111, {"4", "4.1", "01", "A", "A.1"}, "complete"),
+                               (112, {"1", "1.1"}, "partial"),
+                               (102, {"1", "1.1", "2"}, "complete")]:
+        table = client.call("table", id=rfc)[0]
+        numbered = [row for row in table["sections"] if row["number"] is not None]
+        assert {row["number"] for row in numbered} == labels, table
+        assert table["coverage"]["section_state"] == state, table
+        for row in numbered:
+            for fmt in ("text", "base64"):
+                result = client.call("get", id=rfc, section_number=row["number"], format=fmt)[0]
+                legacy = client.call("get", id=rfc, section_id=row["section_id"], format=fmt)[0]
+                assert result == legacy and result["selection"] == row["range"], result
+                start, end = row["range"]["start_byte"], row["range"]["end_byte"]
+                assert bytes_from(result["original"]) == sources[rfc][start:end]
+        if rfc == 111:
+            assert any(row["number"] is None for row in table["sections"])
+    for label in ("1", "4.2", "A.2", "0" * 256, "A" + ".0" * 15):
+        client.call("get", id=111, section_number=label, _error="section_not_found")
+    table = client.call("table", id=113)[0]
+    assert table["coverage"]["section_state"] == "unavailable" and not table["sections"]
+    client.call("get", id=113, section_number="1", _error="section_not_found")
+    assert bytes_from(client.call("get", id=113, range={"start_byte":0,"end_byte":len(sources[113])},
+                                  format="base64")[0]["original"]) == sources[113]
+    for rfc in (107, 110):
+        row = next(row for row in client.call("table", id=rfc)[0]["sections"] if row["number"] == "1")
+        client.call("get", id=rfc, section_number="1", _error="source_policy_restricted")
+        client.call("get", id=rfc, section_id=row["section_id"], _error="source_policy_restricted")
+    selected = client.call("get", id=111, section_number="4")[0]
+    assert b"Descendant bytes." in bytes_from(selected["original"])
+    first = client.call("get", id=111, section_number="4", max_bytes=9)[0]
+    token = first["next_cursor"]
+    assert token
+    row = next(row for row in client.call("table", id=111)[0]["sections"] if row["number"] == "4")
+    for args in (dict(section_number="4.1"), dict(section_id=row["section_id"]),
+                 dict(filter_section_text="Parent"), dict(range=first["selection"]),
+                 dict(max_bytes=10), dict(format="base64")):
+        client.call("get", id=111, cursor=token, _error="cursor_invalid", **args)
+    client.call("get", id=112, cursor=token, _error="cursor_invalid")
+    client.call("get", id=111, cursor=("A" if token[0] != "A" else "B") + token[1:], _error="cursor_invalid")
+    payload = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))[:-48])
+    payload["expiry"] = 1
+    encoded = json.dumps(payload, separators=(",", ":")).encode()
+    expired = base64.urlsafe_b64encode(encoded + hmac.digest(project.key, encoded, hashlib.sha384)).decode().rstrip("=")
+    client.call("get", id=111, cursor=expired, _error="cursor_expired")
+    result, assembled = first, bytearray()
+    offset = first["selection"]["start_byte"]
+    while True:
+        original = result["original"]
+        assert result["selection"] == first["selection"]
+        assert result["notice_groups"] == first["notice_groups"]
+        assert result["generation_id"] == first["generation_id"]
+        assert original["start_byte"] == offset
+        part = bytes_from(original)
+        assembled += part
+        offset += len(part)
+        assert original["end_byte"] == offset
+        if not result["next_cursor"]:
+            break
+        omitted = client.call("get", id=111, cursor=result["next_cursor"])[0]
+        repeated = client.call("get", id=111, cursor=result["next_cursor"],
+                               section_number="4", max_bytes=9, format="text")[0]
+        assert {k:v for k,v in omitted.items() if k != "next_cursor"} == {
+            k:v for k,v in repeated.items() if k != "next_cursor"}
+        result = omitted
+    assert bytes(assembled) == bytes_from(selected["original"])
+    # Temporarily corrupt only the disposable original, then restore it.
+    digest = project.digests[111]
+    path = f"/mirror/blobs/blake3/{digest[:2]}/{digest}"
+    admin = ("run", "--rm", "--no-deps", "volume-admin")
+    try:
+        project.run(*admin, f"mv {path} {path}.saved; printf corrupt >{path}; chmod 0444 {path}")
+        client.call("get", id=111, section_number="4", _error="source_unavailable")
+    finally:
+        project.run(*admin, f"test ! -e {path}.saved || mv -f {path}.saved {path}")
+    print("Numbered sections: schema, exact bytes, policy, partial index and paging passed", flush=True)
+    return first
+
+
 def rg_tests(client, project):
     arguments = dict(pattern="tls", mode="literal", case_sensitive=False,
                      ids=[108, 108], context_lines=1, limit=1)
@@ -556,11 +668,59 @@ def database_restart(project, client):
     print("Database restart, stale session rejection and recovery passed", flush=True)
 
 
-def publication(project, client, first, get_cursor, rg_page):
+def switch_serve(project, image=None):
+    if image:
+        project.env["PHASE5_SERVE_IMAGE"] = image
+    else:
+        project.env.pop("PHASE5_SERVE_IMAGE", None)
+    project.run("up", "-d", "--no-deps", "--force-recreate", "serve")
+    for _ in range(50):
+        if project.admin("/ready").returncode == 0:
+            return
+        time.sleep(0.2)
+    raise AssertionError("replacement Serve not ready")
+
+
+def legacy_chains(client):
+    row = next(row for row in client.call("table", id=102)[0]["sections"] if row["number"] == "1.1")
+    selectors = [{}, {"section_id":row["section_id"]}, {"filter_section_text":"Child"}, {"range":row["range"]}]
+    chains = [(selector, client.call("get", id=102, max_bytes=8, **selector)[0]) for selector in selectors]
+    assert all(first["next_cursor"] for _, first in chains)
+    return chains
+
+
+def finish_legacy_chains(client, chains):
+    output = []
+    for selector, first in chains:
+        pages, result = [], first
+        while True:
+            pages.append({k:v for k,v in result.items() if k != "next_cursor"})
+            if not result["next_cursor"]:
+                break
+            result = client.call("get", id=102, max_bytes=8, cursor=result["next_cursor"], **selector)[0]
+        output.append(pages)
+    return output
+
+
+def publication(project, client, first, get_cursor, rg_page, numbered, sources, baseline_image):
     original = client.call("list", limit=1, sort="id_desc")[0]
     cursor = original["next_cursor"]
     assert original["items"][0]["id"] == 9110
     client.call("list", limit=1, sort="id_asc", cursor=cursor, _error="cursor_invalid")
+    old_chains = None
+    if baseline_image:
+        switch_serve(project, baseline_image)
+        old_chains = legacy_chains(client)
+        switch_serve(project)
+        new_chains = legacy_chains(client)
+    old_page = client.call("get", id=111, cursor=numbered["next_cursor"])[0]
+    changed = sources[111].replace(b"4. Parent", b"Introductory bytes.\r\n\r\n4. Parent", 1)
+    for transport in ("https", "rsync"):
+        (project.source / transport / "rfc111.txt").write_bytes(changed)
+    registry_file = Path(project.env["PHASE5_DIR"]) / "fixture-policy.json"
+    registry = json.loads(registry_file.read_text())
+    next(row for row in registry["overrides"] if row["rfc"] == 111)["digest"] = project.digest(changed)
+    registry_file.write_text(json.dumps(registry))
     phase3.changed_catalog(project, "Changed generation document")
     second = int(project.reconcile()["generation_id"])
     project.activate(second, 1)
@@ -573,13 +733,28 @@ def publication(project, client, first, get_cursor, rg_page):
     rg_args, rg_cursor = rg_page
     rg_pinned = client.call("rg", **rg_args, cursor=rg_cursor)[0]
     assert (rg_pinned["generation_id"], rg_pinned["publication_sequence"]) == (str(first), "1")
+    updated = client.call("get", id=111, section_number="4")[0]
+    assert updated["selection"] != numbered["selection"]
+    assert bytes_from(updated["original"]) == changed[updated["selection"]["start_byte"]:updated["selection"]["end_byte"]]
+    def without_token(page):
+        return {k:v for k,v in page.items() if k != "next_cursor"}
+    assert without_token(client.call("get", id=111, cursor=numbered["next_cursor"])[0]) == without_token(old_page)
+    if old_chains:
+        old_to_new = finish_legacy_chains(client, old_chains)
+        switch_serve(project, baseline_image)
+        new_to_old = finish_legacy_chains(client, new_chains)
+        assert old_to_new == new_to_old
+        switch_serve(project)
+        print("Cross-image legacy get chains passed in both directions on retained generation", flush=True)
     project.activate(first, 2, "rollback")
     assert client.call("list")[0]["publication_sequence"] == "3"
     assert client.call("get", id=105, cursor=get_cursor)[0]["publication_sequence"] == "1"
+    assert without_token(client.call("get", id=111, cursor=numbered["next_cursor"])[0]) == without_token(old_page)
     project.activate(second, 3, "rollback")
     project.sql("BEGIN; SET LOCAL ROLE rfc_owner; "
                 f"UPDATE rfc.generations SET state='deleting' WHERE id={first}; "
                 f"UPDATE rfc.generations SET state='deleted' WHERE id={first}; COMMIT")
+    client.call("get", id=111, cursor=numbered["next_cursor"], _error="generation_unavailable")
     client.call("get", id=105, cursor=get_cursor, _error="generation_unavailable")
     client.call("rg", **rg_args, cursor=rg_cursor, _error="generation_unavailable")
     print("Fresh reads and authenticated continuations passed publication, rollback and retirement", flush=True)
@@ -659,6 +834,8 @@ def policy_revocation(project, client, retained):
     client.call("get", id=105, _error="source_policy_restricted")
     denied = client.call("table", id=105)[0]
     assert all("original_heading" not in section for section in denied["sections"])
+    number_cursor = client.call("get", id=108, section_number="1", max_bytes=8)[0]["next_cursor"]
+    assert number_cursor
     for operation, epoch in (("excerpt", 1), ("internal_search", 2)):
         command = project.app("sync", "-T", args=("policy", "restrict", "--rfc", "108", "--deny", operation,
                               "--reason", "rights_revoked", "--review-ref", "synthetic operation restriction",
@@ -679,6 +856,8 @@ def policy_revocation(project, client, retained):
                 assert not mixed["hits"] and mixed["coverage"]["unknown_text"] > 0
 
         if operation == "excerpt":
+            client.call("get", id=108, cursor=number_cursor, _error="cursor_expired")
+            client.call("get", id=108, section_number="1", _error="source_policy_restricted")
             assert result["scan_complete"] and result["matches"]
             assert all(hit["content_omitted_reason"] == "source_policy_restricted" for hit in result["matches"])
             assert any(hit["id"] == 108 and not hit.get("excerpts") for hit in native["hits"])
@@ -720,6 +899,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", default="rfc-phase5-final")
+    parser.add_argument("--baseline-image", help="immutable pre-change Serve image for cursor replay")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Phase 5 requires assertions")
@@ -739,7 +919,7 @@ def main():
         try:
             project.start()
             upgrade(project)
-            sources = project.prepare_reviews()
+            sources = project.prepare_reviews(numbered=True)
             project.run("up", "-d", "--wait", "--wait-timeout", "30", "fixtures")
             client = project.start_mcp()
             for _ in range(25):
@@ -754,6 +934,7 @@ def main():
             assert project.admin("/ready").returncode == 0
             assert "rfc_mcp_rg_available 1" in project.admin("/metrics").stdout
             cursor = read_tests(client, project, sources)
+            numbered = numbered_tests(client, project, sources)
             rg_page = rg_tests(client, project)
             project.denied_sql("DELETE FROM rfc.document_versions", phase1.SERVE)
             phase1.exercise_isolation(project)
@@ -765,7 +946,7 @@ def main():
             project.run("exec", "-T", "proxy", "python3", "-B", "/phase5/direct.py", "trusted")
             cancellation(project, client)
             database_restart(project, client)
-            retained = publication(project, client, first, cursor, rg_page)
+            retained = publication(project, client, first, cursor, rg_page, numbered, sources, args.baseline_image)
             policy_revocation(project, client, retained)
             project.env.update(
                 PHASE5_CLIENT_IP_HEADER="X-Forwarded-For",

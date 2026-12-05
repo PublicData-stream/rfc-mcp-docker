@@ -18,6 +18,8 @@ const DEFAULT_LIMIT: i32 = 20;
 const MAX_LIMIT: i32 = 100;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
 const MAX_SECTION_ID: usize = 256;
+const MAX_SECTION_NUMBER: usize = 256;
+const MAX_SECTION_COMPONENTS: usize = 16;
 const MAX_HEADING: usize = 4096;
 const DOCUMENT: &str = "SELECT m.rfc_id::integer,m.title,m.stream,d.txt_digest::bytea,
     d.byte_length::bigint,d.encoding,d.notice_policy,d.notice_state::text,
@@ -77,6 +79,7 @@ enum Format {
 pub struct GetRequest {
     id: i32,
     section_id: Option<String>,
+    section_number: Option<String>,
     filter_section_text: Option<String>,
     range: Option<RawRange>,
     max_bytes: Option<usize>,
@@ -90,26 +93,48 @@ enum Selector<'a> {
     Section(&'a str),
     Heading(&'a str),
     Range(RawRange),
+    SectionNumber(&'a str),
 }
 
 impl GetRequest {
     fn selector(&self) -> Result<Selector<'_>, SearchError> {
-        match (&self.section_id, &self.filter_section_text, self.range) {
-            (None, None, None) => Ok(Selector::Whole),
-            (Some(id), None, None)
+        match (
+            &self.section_id,
+            &self.filter_section_text,
+            &self.section_number,
+            self.range,
+        ) {
+            (None, None, None, None) => Ok(Selector::Whole),
+            (Some(id), None, None, None)
                 if (1..=MAX_SECTION_ID).contains(&id.len()) && !id.contains('\0') =>
             {
                 Ok(Selector::Section(id))
             }
-            (None, Some(heading), None)
+            (None, Some(heading), None, None)
                 if (1..=MAX_HEADING).contains(&heading.len()) && !heading.contains('\0') =>
             {
                 Ok(Selector::Heading(heading))
             }
-            (None, None, Some(range)) => Ok(Selector::Range(range)),
+            (None, None, None, Some(range)) => Ok(Selector::Range(range)),
+            (None, None, Some(number), None) if valid_section_number(number) => {
+                Ok(Selector::SectionNumber(number))
+            }
             _ => Err(SearchError::InvalidArguments),
         }
     }
+}
+
+fn valid_section_number(number: &str) -> bool {
+    if !(1..=MAX_SECTION_NUMBER).contains(&number.len()) {
+        return false;
+    }
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = number.split('.');
+    let root = parts.next().expect("split always yields a root");
+    (digits(root) || root.len() == 1 && root.as_bytes()[0].is_ascii_uppercase())
+        && parts
+            .enumerate()
+            .all(|(index, part)| index < MAX_SECTION_COMPONENTS - 1 && digits(part))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -612,6 +637,7 @@ async fn select(
                 .ok_or(SearchError::SectionNotFound)?;
             (row.get(0), row.get(1))
         }
+        Selector::SectionNumber(number) => select_number(tx, &source.version, number).await?,
         Selector::Heading(heading) => {
             let candidates = tx
                 .query(
@@ -636,6 +662,43 @@ async fn select(
         .filter(|range| range.fits(source.length as u64))
         .ok_or(SearchError::InvalidByteRange)?;
     Ok(range.start() as usize..range.end() as usize)
+}
+
+async fn select_number(
+    tx: &impl tokio_postgres::GenericClient,
+    version: &[u8],
+    number: &str,
+) -> Result<(i64, i64), SearchError> {
+    let candidates = tx
+        .query(
+            "SELECT start_byte::bigint,end_byte::bigint,section_id FROM rfc.sections
+         WHERE document_version=$1::bytea AND display_number COLLATE pg_catalog.\"C\"=$2
+         ORDER BY ordinal LIMIT 10",
+            &[&version, &number],
+        )
+        .await?;
+    match candidates.as_slice() {
+        [] => Err(SearchError::SectionNotFound),
+        [row] => Ok((row.get(0), row.get(1))),
+        rows => Err(SearchError::AmbiguousSection(
+            rows.iter().map(|row| row.get(2)).collect(),
+        )),
+    }
+}
+
+// Only the private fixture binary calls this against synthetic, unsealed rows.
+#[cfg(feature = "phase4-fixtures")]
+pub async fn fixture_section_number(
+    version: &[u8],
+    number: &str,
+) -> Result<(i64, i64), SearchError> {
+    if !valid_section_number(number) {
+        return Err(SearchError::InvalidArguments);
+    }
+    let db = rfc_storage::postgres::connect(rfc_storage::postgres::RuntimeRole::Serve)
+        .await
+        .map_err(|_| SearchError::Unavailable)?;
+    select_number(&db, version, number).await
 }
 
 fn table_entry(row: &Row, original: Option<&[u8]>, group: Option<&str>) -> (i64, Value) {
@@ -773,6 +836,94 @@ mod tests {
                 request.selector(),
                 Err(SearchError::InvalidArguments)
             ));
+        }
+    }
+
+    #[test]
+    fn numbered_selector_validation_and_encoding() {
+        for number in [
+            "1".into(),
+            "4.1".into(),
+            "A".into(),
+            "B.2.3".into(),
+            "01.002".into(),
+            "0".repeat(256),
+            format!("A{}", ".0".repeat(15)),
+        ] {
+            let request: GetRequest =
+                serde_json::from_value(json!({"id":2119,"section_number":number})).unwrap();
+            assert!(
+                matches!(request.selector().unwrap(), Selector::SectionNumber(label) if label == number)
+            );
+        }
+        for number in [
+            "",
+            "a.1",
+            "AB",
+            "4.1.",
+            "4..1",
+            ".1",
+            "A.B",
+            "4.A",
+            "4.1\n",
+            " 4.1",
+            "4.1 ",
+            "４.１",
+            "section-4.1",
+            "#section-4.1",
+            "Section 4.1",
+            "https://example.invalid/#section-4.1",
+            "1\0",
+            &"0".repeat(257),
+            &format!("1{}", ".0".repeat(16)),
+        ] {
+            let request: GetRequest =
+                serde_json::from_value(json!({"id":2119,"section_number":number})).unwrap();
+            assert!(
+                matches!(request.selector(), Err(SearchError::InvalidArguments)),
+                "{number:?}"
+            );
+        }
+        for invalid in [json!(4.1), json!(1), json!(true), json!([]), json!({})] {
+            assert!(
+                serde_json::from_value::<GetRequest>(json!({"id":2119,"section_number":invalid}))
+                    .is_err()
+            );
+        }
+        for conflict in [
+            json!({"section_id":"s-1"}),
+            json!({"filter_section_text":"Heading"}),
+            json!({"range":{"start_byte":0,"end_byte":1}}),
+        ] {
+            let mut arguments = json!({"id":2119,"section_number":"1"});
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(conflict.as_object().unwrap().clone());
+            let request: GetRequest = serde_json::from_value(arguments).unwrap();
+            assert!(matches!(
+                request.selector(),
+                Err(SearchError::InvalidArguments)
+            ));
+        }
+        let encoded = r#"[2119,{"SectionNumber":"4.1"}]"#;
+        assert_eq!(
+            serde_json::to_string(&(2119, Selector::SectionNumber("4.1"))).unwrap(),
+            encoded
+        );
+        let args = fingerprint(&(2119, Selector::SectionNumber("4.1"))).unwrap();
+        assert_eq!(args, BlobDigest::hash(encoded.as_bytes()).to_string());
+        for other in [
+            Selector::Whole,
+            Selector::Section("4.1"),
+            Selector::Heading("4.1"),
+            Selector::SectionNumber("04.1"),
+            Selector::Range(RawRange {
+                start_byte: 4,
+                end_byte: 10,
+            }),
+        ] {
+            assert_ne!(args, fingerprint(&(2119, other)).unwrap());
         }
     }
 
