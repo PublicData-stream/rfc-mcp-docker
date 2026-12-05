@@ -291,7 +291,10 @@ def status_sequence(request, query, limit=20, **options):
         assert ("incomplete_metadata" in coverage["warnings"]) == (coverage["unknown_metadata"] > 0)
         for name in totals:
             totals[name] += coverage[name]
+        previous = cursor
         cursor = result["next_cursor"]
+        if cursor:
+            assert cursor != previous and coverage["evaluated"] > 0, query
         pages += 1
         if cursor is None:
             break
@@ -309,6 +312,11 @@ def check_status(request):
         ('status::"FUTURE STATUS"', [2119], 1),
         ('status::"INTERNET STANDARD" OR status::"HISTORIC"', [101, 8174], 1),
         (f"NOT({proposed})", [101, 105, 2119, 8174], 1),
+        (f"!{proposed}", [101, 105, 2119, 8174], 1),
+        (f'{proposed} AND status::" proposed standard "', [100, 102], 1),
+        (f'{proposed} AND status::"HISTORIC"', [], 1),
+        ('status::"INFORMATIONAL"', [105], 1),
+        ('status::"Literal %_ \' punctuation"', [], 1),
         (f'{proposed} AND in::title:"TLS"', [102], 0),
         (f"{proposed} AND in::title:'dtls'", [102], 0),
         (f"{proposed} AND is::obsoleted:true", [100], 0),
@@ -335,7 +343,10 @@ def check_status(request):
     for query in (native, hybrid):
         result = page(request, query, include_snippets=True)
         assert hit_ids(result) == [102]
-        assert result["hits"][0]["excerpts"]
+        excerpts = result["hits"][0]["excerpts"]
+        assert excerpts
+        for excerpt in excerpts:
+            assert excerpt["content"].encode() == CONTENT[excerpt["start_byte"]:excerpt["end_byte"]]
         assert result["coverage"]["unknown_metadata"] == 1
     for query in (proposed, f"NOT({proposed})", f'{proposed} OR in::title:"Synthetic XML classification"'):
         # The added false branch forces hybrid without changing final truth.
@@ -350,6 +361,11 @@ def check_status(request):
                         ('status::"é"', "invalid_query_syntax"),
                         ('status::"' + "a" * 129 + '"', "query_too_complex")]:
         assert expect_error(request, query, code)["span"] == [8, len(query.encode())]
+    terms = " ".join(f"word{n}" for n in range(64))
+    prefix = proposed + " AND "
+    assert not page(request, prefix + f"in::title:'{terms}'")["hits"]
+    over = prefix + f"in::title:'{terms} extra'"
+    assert expect_error(request, over, "query_too_complex")["span"] == [len(prefix), len(over)]
     assert "unknown_metadata" not in page(request, 'in::title:"TLS"')["coverage"]
     print("RFC categorical status, Boolean coverage, zero body opens and native/hybrid parity passed", flush=True)
 
@@ -406,6 +422,12 @@ def check_pagination(project, request, first):
     status_first = page(request, status_query, limit=1)
     assert hit_ids(status_first) == [100] and status_first["next_cursor"]
     status_cursor = status_first["next_cursor"]
+    hybrid_query = status_query + ' OR (in::title:"no such title" AND in::fulltext:"absent")'
+    hybrid_first = page(request, hybrid_query, limit=1)
+    assert hit_ids(hybrid_first) == [100] and hybrid_first["next_cursor"]
+    hybrid_cursor = hybrid_first["next_cursor"]
+    expect_error(request, hybrid_query.replace("PROPOSED STANDARD", "HISTORIC"),
+                 "cursor_invalid", limit=1, cursor=hybrid_cursor)
     expect_error(request, 'status::"HISTORIC"', "cursor_invalid", limit=1, cursor=status_cursor)
     phase3.changed_catalog(project, "new generation title")
     set_catalog_status(project, 102, "INTERNET STANDARD")
@@ -414,6 +436,10 @@ def check_pagination(project, request, first):
     status_cont = page(request, 'status::" proposed standard "', limit=1, cursor=status_cursor)
     assert (hit_ids(status_cont), status_cont["generation_id"], status_cont["publication_sequence"]) == ([102], str(first), "1")
     assert hit_ids(page(request, status_query)) == [100]
+    hybrid_cont = page(request, hybrid_query.replace("PROPOSED STANDARD", " proposed standard "),
+                       limit=1, cursor=hybrid_cursor)
+    assert (hit_ids(hybrid_cont), hybrid_cont["generation_id"], hybrid_cont["publication_sequence"]) == ([102], str(first), "1")
+    assert status_sequence(request, hybrid_query, limit=1)[0] == [100]
     continuation = page(request, query, limit=1, cursor=cursor)
     assert (continuation["generation_id"], continuation["publication_sequence"], hit_ids(continuation)) == (str(first), "1", [101])
     all_ids = [100, 101]
@@ -426,6 +452,8 @@ def check_pagination(project, request, first):
     project.activate(first, 2, "rollback")
     assert page(request, query, limit=1)["publication_sequence"] == "3"
     assert hit_ids(page(request, status_query)) == [100, 102]
+    assert status_sequence(request, hybrid_query, limit=1)[0] == [100, 102]
+    assert page(request, hybrid_query, limit=1, cursor=hybrid_cursor)["publication_sequence"] == "1"
     assert page(request, query, limit=1, cursor=cursor)["publication_sequence"] == "1"
     project.activate(second, 3, "rollback")
     # Fast-forward only this private fixture through the lifecycle to its tombstone.
@@ -433,6 +461,8 @@ def check_pagination(project, request, first):
                 f"UPDATE rfc.generations SET state='deleting' WHERE id={first}; "
                 f"UPDATE rfc.generations SET state='deleted' WHERE id={first}; COMMIT")
     expect_error(request, query, "generation_unavailable", limit=1, cursor=cursor)
+    expect_error(request, status_query, "generation_unavailable", limit=1, cursor=status_cursor)
+    expect_error(request, hybrid_query, "generation_unavailable", limit=1, cursor=hybrid_cursor)
     return second
 
 
@@ -607,6 +637,10 @@ def seed(project, base, sequence, start, end, edges, coverage, bulk=False):
 def oracle(graph, predicate, rfc):
     edges, coverage = graph
     name, *arguments = predicate
+    if name == "status":
+        label = (None, None, None, "PROPOSED STANDARD", "INTERNET STANDARD",
+                 "FUTURE %_ LABEL", "HISTORIC", "INFORMATIONAL")[rfc % 8]
+        return None if label is None else label == arguments[0].strip(" ").upper()
     if name == "NOT":
         value = oracle(graph, arguments[0], rfc)
         return None if value is None else not value
@@ -637,6 +671,8 @@ def render(predicate):
         return f"NOT({render(arguments[0])})"
     if name in ("AND", "OR"):
         return "(" + f" {name} ".join(map(render, arguments)) + ")"
+    if name == "status":
+        return "status::" + json.dumps(arguments[0])
     if name == "is":
         return f"is::obsoleted:{str(arguments[0]).lower()}"
     return f"relation::{name}:{arguments[0]}"
@@ -698,6 +734,44 @@ def seeded_graph_and_benchmark(project, request, base):
         assert mixed_totals[key] == blank_totals[key]
     assert hit_ids(page(request, 'status::"future %_ label"')) == [rfc for rfc in GRAPH_IDS if rfc % 8 == 5]
 
+    # Combine nullable status and independently generated relation evidence.
+    status_leaves = [("status", label) for label in
+                     (" proposed standard ", "INTERNET STANDARD", "FUTURE %_ LABEL", "HISTORIC", "INFORMATIONAL")]
+    status_expressions = [("AND", left, right) for left, right in zip(status_leaves, reversed(status_leaves))]
+    status_expressions += [("OR", leaf, ("NOT", leaf)) for leaf in status_leaves]
+    mixed_expressions = status_expressions + [("OR", leaf, ("NOT", relation))
+                                              for leaf, relation in zip(status_leaves, sorted(observed))]
+    text_unknown = page(request, 'in::fulltext:"absent"')["coverage"]["unknown_text"]
+    for expression in mixed_expressions:
+        query = 'in::title:"Graph node " AND (' + render(expression) + ")"
+        truths = [(rfc, oracle((edges, coverage), expression, rfc)) for rfc in GRAPH_IDS]
+        expected_hits = [rfc for rfc, truth in truths if truth is True]
+        hits, totals = status_sequence(request, query, limit=1)
+        assert hits == expected_hits
+        assert totals["evaluated"] == 19
+        assert totals["unknown"] == sum(truth is None for _, truth in truths)
+        assert totals["unknown_metadata"] == blank_totals["unknown_metadata"]
+        assert totals["unknown_text"] == 0
+        hybrid = f'({query}) OR (in::title:"no such title" AND in::fulltext:"absent")'
+        hybrid_hits, hybrid_totals = status_sequence(request, hybrid, limit=1)
+        assert hybrid_hits == hits
+        assert hybrid_totals["unknown_text"] == text_unknown
+        if expression in status_expressions:
+            assert totals["unknown_relationships"] == 0
+        for key in ("evaluated", "unknown", "unknown_metadata", "unknown_relationships"):
+            assert hybrid_totals[key] == totals[key], (query, totals, hybrid_totals)
+
+    if project.baseline_driver:
+        with search_session(project, project.baseline_driver) as baseline:
+            for query in ('in::title:"Graph node "', 'in::fulltext:"DTLS"'):
+                for issuer, receiver in ((baseline, request), (request, baseline)):
+                    first = page(issuer, query, limit=5)
+                    assert first["next_cursor"]
+                    expected = search_chain(issuer, query, first, limit=5)
+                    resumed = search_chain(receiver, query, first, limit=5)
+                    assert expected == resumed, query
+        print("Complete bidirectional legacy chains passed on the small graph", flush=True)
+
     # 7 original fixture members and 12 graph members are carried forward.
     large = seed(project, graph, 5, 10012, 19992, (), {}, bulk=True)
     assert int(project.sql(f"SELECT count(*) FROM rfc.generation_documents WHERE generation_id={large}")) == 10_000
@@ -730,8 +804,15 @@ def seeded_graph_and_benchmark(project, request, base):
     mixed_status = 'status::"PROPOSED STANDARD" AND ' + byte_bound
     partial = page(request, mixed_status)
     assert partial["scan_truncated"] and partial["coverage"]["unknown_metadata"] > 0
+    # A definite false title masks every final UNKNOWN but not metadata coverage.
+    masked = mixed_status + ' AND in::title:"no such title"'
+    hits, counts = status_sequence(request, masked, limit=100)
+    assert hits == [] and counts["evaluated"] == 10_000
+    assert counts["unknown"] == counts["unknown_relationships"] == 0
+    assert counts["unknown_metadata"] == 1 + sum(n % 8 in (0, 1, 2) for n in range(10000, 19993))
     first = page(request, byte_bound)
     assert first["scan_truncated"] and first["hits"] == [] and 0 < first["coverage"]["evaluated"] < 512
+    assert partial["coverage"]["evaluated"] == first["coverage"]["evaluated"]
     expensive = " OR ".join(f'in::fulltext:"missing {number}"' for number in range(64))
     indexed = page(request, expensive)
     project.sql("UPDATE rfc.byte_index_control SET read_enabled=false")
@@ -810,6 +891,20 @@ def seeded_graph_and_benchmark(project, request, base):
         phase3.assert_readers_idle(project.sql)
     finally:
         project.sql("ALTER ROLE rfc_serve IN DATABASE rfc SET temp_file_limit='32MB'")
+
+
+def search_chain(request, query, first, *, limit):
+    result, pages, ids = first, [], []
+    while True:
+        ids.extend(hit_ids(result))
+        pages.append({key: value for key, value in result.items() if key != "next_cursor"})
+        token = result["next_cursor"]
+        if token is None:
+            break
+        assert len(pages) < 100
+        result = page(request, query, limit=limit, cursor=token)
+    assert ids == sorted(set(ids))
+    return pages
 
 
 def complete_sequence(request, query):

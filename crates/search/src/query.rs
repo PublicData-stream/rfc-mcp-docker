@@ -663,6 +663,18 @@ mod tests {
     }
 
     #[test]
+    fn status_respects_query_and_depth_boundaries() {
+        let leaf = r#"status::"PROPOSED STANDARD""#;
+        let at_limit = format!("{leaf}{}", " ".repeat(QUERY_BYTES - leaf.len()));
+        assert!(parse(&at_limit).is_ok());
+        let error = parse(&(at_limit + " ")).unwrap_err();
+        assert_eq!((error.code, error.span), (COMPLEX, 0..QUERY_BYTES + 1));
+        assert!(parse(&format!("{}{leaf}{}", "(".repeat(16), ")".repeat(16))).is_ok());
+        let error = parse(&format!("{}{leaf}{}", "(".repeat(17), ")".repeat(17))).unwrap_err();
+        assert_eq!(error.code, COMPLEX);
+    }
+
+    #[test]
     fn rejects_invalid_syntax_with_byte_spans() {
         for (query, code) in [
             ("", SYNTAX),
