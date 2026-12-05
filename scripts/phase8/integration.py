@@ -106,6 +106,9 @@ def reads(client):
     row = next(row for row in client.call("table", id=102)[0]["sections"] if row["number"] == "1")
     assert section == client.call("get", id=102, section_id=row["section_id"])[0]
     result["get.section_number"] = without_cursors(section)
+    status = client.call("search", query='status::"INFORMATIONAL"')[0]
+    assert status["hits"] and status["coverage"]["unknown_metadata"] == 0
+    result["search.status"] = without_cursors(status)
     return result
 
 

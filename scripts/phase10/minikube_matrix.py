@@ -72,7 +72,7 @@ class Matrix(Probe):
     def node_command(self, *args):
         return self.execute([*self.docker, "exec", "--user", "0", self.node, *args])
 
-    def prepare_inputs(self, seed):
+    def prepare_inputs(self, seed, *, rfc_only=False):
         directory = self.work / "minikube-input"
         directory.mkdir()
         (directory / "certs").mkdir()
@@ -85,11 +85,12 @@ class Matrix(Probe):
         shutil.copytree(seed.source, directory / "source")
         shutil.copyfile(seed.directory / "certs/ca.crt", directory / "fixture-ca.crt")
         shutil.copyfile(phase7.ROOT / "scripts/phase2/endpoint.py", directory / "fixture-endpoint.py")
-        shutil.copy2(self.driver, directory / "draft-driver")
+        shutil.copy2(self.driver, directory / ("publication-driver" if rfc_only else "draft-driver"))
         (directory / "draft-spool").mkdir(mode=0o700)
-        phase11 = runpy.run_path(str(phase7.ROOT / "scripts/phase11/integration.py"))
-        phase11["prepare_drafts"](directory / "source")
-        self.revisions = phase11["REVISIONS"]
+        if not rfc_only:
+            phase11 = runpy.run_path(str(phase7.ROOT / "scripts/phase11/integration.py"))
+            phase11["prepare_drafts"](directory / "source")
+            self.revisions = phase11["REVISIONS"]
         (directory / "mirror").mkdir()
         for name in ("blobs", "generation-locks"):
             shutil.copytree(seed.directory / "mirror" / name, directory / "mirror" / name)

@@ -2,7 +2,6 @@
 """Verify the production server binary over MCP in disposable private Compose."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -90,6 +89,8 @@ class Project(phase3.Project):
             112: NOTICE + b"1. Root\r\n\r\n1.1. Child\r\n\r\nBody\r\n\r\n"
                           b"1.1. Duplicate label\r\n\r\nMore\r\n",
             113: NOTICE + b"1. Unindexed\r\n\r\nBinary \xff\r\n",
+            114: NOTICE + b"1. Large numbered section\r\n\r\n"
+                   + (("🌐\r\n".encode() + b"\x01" * 1024 + b"\x0c\r\n") * 90),
         } if numbered else {}
         additions.update({rfc: (body, f"Numbered-section synthetic fixture {rfc}")
                           for rfc, body in numbered_sources.items()})
@@ -410,10 +411,54 @@ def read_tests(client, project, sources):
     return cursor
 
 
+def status_chain(client, query, first, *, limit=1):
+    page, ids, totals = first, [], dict.fromkeys(
+        ("evaluated", "unknown", "unknown_metadata", "unknown_text", "unknown_relationships"), 0)
+    for _ in range(100):
+        assert page["generation_id"] == first["generation_id"]
+        assert page["publication_sequence"] == first["publication_sequence"]
+        ids.extend(hit["id"] for hit in page["hits"])
+        for key in totals:
+            totals[key] += page["coverage"][key]
+        token = page["next_cursor"]
+        if not token:
+            break
+        assert page["coverage"]["evaluated"] > 0
+        page = client.call("search", query=query, limit=limit, cursor=token)[0]
+    else:
+        raise AssertionError("status cursor did not terminate")
+    assert ids == sorted(set(ids))
+    return ids, totals
+
+
+def section_chain(client, rfc, first, expected, **selector):
+    """Verify all pages against independent original bytes and stable metadata."""
+    result, pages, assembled = first, [], bytearray()
+    start = first["selection"]["start_byte"]
+    end = first["selection"]["end_byte"]
+    while True:
+        original = result["original"]
+        for field in ("generation_id", "publication_sequence", "selection", "notice_groups", "coverage"):
+            assert result[field] == first[field], field
+        for field in ("rfc_id", "digest", "source_url", "source_verification", "encoding", "notice_group_id"):
+            assert original[field] == first["original"][field], field
+        assert original["start_byte"] == start + len(assembled)
+        assembled.extend(bytes_from(original))
+        assert original["end_byte"] == start + len(assembled)
+        pages.append({key: value for key, value in result.items() if key != "next_cursor"})
+        token = result["next_cursor"]
+        if token is None:
+            break
+        assert len(pages) < 100
+        result = client.call("get", id=rfc, cursor=token, **selector)[0]
+    assert len(assembled) == end - start and bytes(assembled) == expected
+    return pages
+
+
 def numbered_tests(client, project, sources):
     schema = next(t["inputSchema"] for t in json.loads(TOOL_SCHEMA.read_text()) if t["name"] == "get")
     validator = Draft202012Validator(schema)
-    invalid = ["", "a.1", "4.1.", "4..1", "A.B", "AB", "4.1\n", " 4.1", "4.1 ",
+    invalid = ["", "a.1", "4.1.", "4..1", ".1", "4.A", "A.B", "AB", "4.1\n", " 4.1", "4.1 ",
                "４.１", "section-4.1", "#section-4.1", "Section 4.1", "https://example.invalid/#section-4.1",
                "1\0", "0" * 257, "1" + ".0" * 16, 4.1, 1, None, True, [], {}]
     selectors = [dict(section_id="s-1"), dict(filter_section_text="Child"),
@@ -452,6 +497,17 @@ def numbered_tests(client, project, sources):
         row = next(row for row in client.call("table", id=rfc)[0]["sections"] if row["number"] == "1")
         client.call("get", id=rfc, section_number="1", _error="source_policy_restricted")
         client.call("get", id=rfc, section_id=row["section_id"], _error="source_policy_restricted")
+    # Exercise response fitting independently of the requested page-byte cap.
+    row = next(row for row in client.call("table", id=114)[0]["sections"] if row["number"] == "1")
+    for fmt in ("text", "base64"):
+        number = client.call("get", id=114, section_number="1", max_bytes=65536, format=fmt)[0]
+        legacy = client.call("get", id=114, section_id=row["section_id"], max_bytes=65536, format=fmt)[0]
+        assert number["next_cursor"] and legacy["next_cursor"]
+        if fmt == "text":
+            assert len(bytes_from(number["original"])) < 65536
+        expected = sources[114][row["range"]["start_byte"]:row["range"]["end_byte"]]
+        assert section_chain(client, 114, number, expected, section_number="1") == section_chain(
+            client, 114, legacy, expected, section_id=row["section_id"])
     selected = client.call("get", id=111, section_number="4")[0]
     assert b"Descendant bytes." in bytes_from(selected["original"])
     first = client.call("get", id=111, section_number="4", max_bytes=9)[0]
@@ -713,6 +769,30 @@ def finish_legacy_chains(client, chains):
     return output
 
 
+def stage_numbered_candidate(project, sources, *, status_change=False):
+    changed = sources[111].replace(b"4. Parent", b"Introductory bytes.\r\n\r\n4. Parent", 1)
+    for transport in ("https", "rsync"):
+        (project.source / transport / "rfc111.txt").write_bytes(changed)
+    registry_file = Path(project.env["PHASE5_DIR"]) / "fixture-policy.json"
+    registry = json.loads(registry_file.read_text())
+    next(row for row in registry["overrides"] if row["rfc"] == 111)["digest"] = project.digest(changed)
+    registry_file.write_text(json.dumps(registry))
+    phase3.changed_catalog(project, "Changed generation document")
+    if status_change:
+        catalog = project.source / "catalog.xml"
+        original = catalog.read_text()
+        marker = "<doc-id>RFC111</doc-id>"
+        start = original.index(marker)
+        end = original.index("</rfc-entry>", start)
+        entry = original[start:end]
+        assert "<current-status>INFORMATIONAL</current-status>" in entry
+        catalog.write_text(original[:start] + entry.replace(
+            "<current-status>INFORMATIONAL</current-status>",
+            "<current-status>PROPOSED STANDARD</current-status>") + original[end:])
+    second = int(project.reconcile()["generation_id"])
+    return second, changed
+
+
 def publication(project, client, first, get_cursor, rg_page, numbered, sources, baseline_image):
     original = client.call("list", limit=1, sort="id_desc")[0]
     cursor = original["next_cursor"]
@@ -728,16 +808,22 @@ def publication(project, client, first, get_cursor, rg_page, numbered, sources, 
         switch_serve(project)
         new_chains = legacy_chains(client)
     old_page = client.call("get", id=111, cursor=numbered["next_cursor"])[0]
-    changed = sources[111].replace(b"4. Parent", b"Introductory bytes.\r\n\r\n4. Parent", 1)
-    for transport in ("https", "rsync"):
-        (project.source / transport / "rfc111.txt").write_bytes(changed)
-    registry_file = Path(project.env["PHASE5_DIR"]) / "fixture-policy.json"
-    registry = json.loads(registry_file.read_text())
-    next(row for row in registry["overrides"] if row["rfc"] == 111)["digest"] = project.digest(changed)
-    registry_file.write_text(json.dumps(registry))
-    phase3.changed_catalog(project, "Changed generation document")
-    second = int(project.reconcile()["generation_id"])
+    original_slice = sources[111][numbered["selection"]["start_byte"]:numbered["selection"]["end_byte"]]
+    old_chain = section_chain(client, 111, numbered, original_slice)
+    status_query = 'status::"INFORMATIONAL" AND in::title:"Numbered-section synthetic fixture "'
+    old_status = client.call("search", query=status_query, limit=1)[0]
+    assert [hit["id"] for hit in old_status["hits"]] == [111] and old_status["next_cursor"]
+    expected_status_chain = status_chain(client, status_query, old_status)
+    assert expected_status_chain[0] == [111, 112, 113, 114]
+    second, changed = stage_numbered_candidate(project, sources, status_change=True)
     project.activate(second, 1)
+    new_status = client.call("search", query='status::"PROPOSED STANDARD"')[0]
+    assert [hit["id"] for hit in new_status["hits"]] == [111]
+    status_tail = client.call("search", query=status_query, limit=1, cursor=old_status["next_cursor"])[0]
+    assert [hit["id"] for hit in status_tail["hits"]] == [112]
+    assert status_tail["generation_id"] == str(first) and status_tail["publication_sequence"] == "1"
+    assert status_chain(client, status_query, old_status) == expected_status_chain
+    assert [hit["id"] for hit in client.call("search", query=status_query)[0]["hits"]] == [112, 113, 114]
     fresh = client.call("list")[0]
     assert fresh["generation_id"] == str(second) and fresh["publication_sequence"] == "2"
     assert any(item["title"] == "Changed generation document" for item in fresh["items"])
@@ -749,10 +835,12 @@ def publication(project, client, first, get_cursor, rg_page, numbered, sources, 
     assert (rg_pinned["generation_id"], rg_pinned["publication_sequence"]) == (str(first), "1")
     updated = client.call("get", id=111, section_number="4")[0]
     assert updated["selection"] != numbered["selection"]
+    assert updated["original"]["digest"] != numbered["original"]["digest"]
     assert bytes_from(updated["original"]) == changed[updated["selection"]["start_byte"]:updated["selection"]["end_byte"]]
     def without_token(page):
         return {k:v for k,v in page.items() if k != "next_cursor"}
     assert without_token(client.call("get", id=111, cursor=numbered["next_cursor"])[0]) == without_token(old_page)
+    assert section_chain(client, 111, numbered, original_slice, section_number="4") == old_chain
     if old_chains:
         old_to_new = finish_legacy_chains(client, old_chains)
         switch_serve(project, baseline_image)
@@ -764,6 +852,7 @@ def publication(project, client, first, get_cursor, rg_page, numbered, sources, 
     assert client.call("list")[0]["publication_sequence"] == "3"
     assert client.call("get", id=105, cursor=get_cursor)[0]["publication_sequence"] == "1"
     assert without_token(client.call("get", id=111, cursor=numbered["next_cursor"])[0]) == without_token(old_page)
+    assert section_chain(client, 111, numbered, original_slice) == old_chain
     project.activate(second, 3, "rollback")
     project.sql("BEGIN; SET LOCAL ROLE rfc_owner; "
                 f"UPDATE rfc.generations SET state='deleting' WHERE id={first}; "
@@ -914,9 +1003,14 @@ def main():
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", default="rfc-phase5-final")
     parser.add_argument("--baseline-image", help="immutable pre-change Serve image for cursor replay")
+    parser.add_argument("--minikube-profile", help="run only the focused metadata and numbered-section smoke")
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("Phase 5 requires assertions")
+    if args.minikube_profile:
+        from metadata_selector_minikube import smoke
+        smoke(args, sys.modules[__name__])
+        return
     docker = ["docker", "--context", args.context]
     with tempfile.TemporaryDirectory(prefix="rfc-phase5-", dir="/tmp") as directory:
         work = Path(directory)
