@@ -2853,3 +2853,124 @@ by 638,976 bytes and the measured Draft index data by 643 bytes. CAS
 size was steady. Each profile observed one terminal RFC job and no
 successful RFC job, leaving freshness unqualified. The observed
 performance keeps production backfill and public activation gated.
+
+## RFC status and numbered-section feature baseline
+
+This is checkpoint 0 for the additive RFC status-filter and numbered-section
+retrieval work, not a replacement for the earlier infrastructure Phase 0.
+The reference source is commit `e04d6f57255e21fcd390d460487e6b2836ee37da`,
+with storage schema 20. Neither `status::"VALUE"` nor
+`get.section_number` is implemented at this checkpoint.
+
+### Stored data and read paths
+
+| Area | Existing implementation and constraint |
+| --- | --- |
+| Catalog status | `crates/sync/src/xml.rs` extracts `current-status` using `cat_text` (trim and omit empty values); Sync's member insertion in `crates/sync/src/lib.rs` stores the status on the generation member. `Search::list` in `crates/search/src/reads.rs` returns the stored value, including null. Publication-time status and obsolescence evidence are not substitutes. |
+| Indexed section labels | `crates/sync/src/text.rs` parses numbered headings and appendices, constructs parent ranges including descendants, and skips duplicate labels while marking coverage partial. Sync persists `Section.number` in `display_number`. `Search::table` returns the number and ranges even when policy omits heading text and original heading bytes. |
+| Storage | `migrations/0001-storage.sql` defines nullable `generation_documents.current_status` and `sections.display_number`. Membership has a generation/RFC primary key; section IDs and ordinals are unique per document version, but display numbers are not. There is no dedicated status/number index; the existing keys scope comparisons. Serve already has SELECT on both tables. |
+| Grammar and fingerprints | `Parser::rfc_predicate` in `crates/search/src/query.rs` accepts text, relationship and obsolescence predicates, not categorical status. Draft parsing is separate. `Plan::fingerprint` in `crates/search/src/sql.rs` uses BLAKE3 over `rfc-search-arguments-v1\0`, big-endian limit, snippets flag, length-prefixed SQL Boolean expression, and leaf encodings (text tag 0, relation tag 1, obsoleted tag 2). Existing enum discriminants and first-occurrence leaf order are part of these bytes. |
+| Native search | `compile_native` in `crates/search/src/sql/native.rs` evaluates nullable predicate facts over pinned members. The title-only `compile_titles` shortcut assumes all facts definite. The general path selects one extra matching RFC and aggregates coverage by intervals; `Coverage::add_interval` in `engine.rs` counts accepted hits and final tail, not an unreturned lookahead. |
+| Hybrid search | `Plan::compile` in `sql.rs` binds per-candidate predicates and exact full-text facts. `Scan::hybrid` in `engine.rs` bounds original verification and comparisons, then records consumed candidates through `Scan::record_coverage`. Its unknown non-text fallback currently denotes relationships; nullable status must not use that fallback. Both executors separate final UNKNOWN from masked leaf uncertainty. Snippets require positive full-text witnesses and applicable rights. |
+| Section selection | `GetRequest::selector` in `reads.rs` accepts whole, section ID, exact heading or range; `select` performs document-version-scoped lookups and checks `ByteRange`. Heading lookup uses C collation and ordered, bounded ambiguity results. A future direct label lookup must share this path, not reparse TXT or consult an HTML anchor. |
+| Public contract | `apps/schemas/tools.json` advertises the existing arguments and coverage shape; `apps/src/public.rs` dispatches typed requests and fits the serialized response. Preserve tool names, Draft opt-in, MCP revision and response/error compatibility. |
+
+The TXT section parser is heuristic: contents, furniture, indented material
+and code regions are skipped; malformed hierarchy or duplicate labels can
+produce partial coverage, and non-UTF-8/NUL-containing sources have no section
+index. Root labels may require a terminal dot in source headings or the
+`Appendix ` prefix; the stored label omits the terminal dot. One uppercase
+ASCII letter or digits followed by up to fifteen numeric components is
+supported. A missing index entry is not proof of absence in the original.
+
+### Compatibility invariants and regression hooks
+
+- Preserve search cursor v2 JSON and the BLAKE3 query digest; document
+  cursors have their separate v2 payload, binding the BLAKE3 hash of the
+  serialized RFC ID and selector (`Whole`, `Section`, `Heading`, `Range`).
+  Document state retains the version, selected range, next offset, page cap,
+  and format. Both cursor types retain generation, publication sequence,
+  rights epoch and expiry, with the existing bounded authenticated encoding.
+  The fixed synthetic tests do not use deployment keys.
+- `Search::read_generation` and storage's `GenerationReadGuard` retain
+  generation-scoped read-only database and mirror fences until reads finish.
+  Current rights restrictions, original digest verification, range coverage,
+  required notices and the buffered-response rights check in the public
+  transport remain authoritative. New selectors must not bypass these
+  checks. Retain zero-based half-open offsets, text/base64 behavior,
+  serialized response fitting and current pagination error behavior.
+- Keep the anonymous read-only Streamable HTTP revision `2026-07-28`,
+  request deadlines, pool admission, rate limits, role grants, worker
+  confinement, 8 KiB query/4 KiB literal/128-node/16-level/64-term limits,
+  native and hybrid profiles, and catalog-only coverage. Neither feature
+  requires adding catalog-only RFCs or Drafts to RFC membership.
+- Test-only golden vectors in search pin 21 legacy query/argument hashes,
+  all four selector JSON encodings and hashes, v2 cursor payloads and
+  legacy search coverage response shape. Sync tests characterize catalog
+  status, duplicate section labels, hierarchy and original ranges.
+  Existing byte-mode and original-section tests remain applicable.
+  The Phase 5 fixture also exercises repeated versus omitted section
+  selectors on continuation.
+- Existing CI entry points are `scripts/phase0/check-rust.sh` and
+  `scripts/ci/docker-e2e.py` via the workspace and Compose workflows.
+  Phase 4's text/snippet, byte-index, pagination and independent graph
+  oracle tests cover search; Phase 5's wire, reads, publication and policy
+  revocation checks cover selection; Phase 8 verifies paired restore and
+  read compatibility; Phase 13 checks reviewed Draft research, exposure
+  and cursor separation. Extend these gates in the later feature phases.
+
+Existing stored data and SELECT permissions support a Serve-only approach;
+no mandatory re-ingestion, storage format change or schema migration is
+expected. This checkpoint changes tests and evidence only. The motivating
+RFC 10024 appears in the checked-in rsync inventory, but its original TXT
+is not a checked-in fixture. No live RFC 10024 acquisition or production
+verification is part of this baseline.
+
+### Observed local baseline
+
+The locked dependency fetch, focused legacy tests (eight new tests and one
+existing test matching the filter), `scripts/phase0/check-rust.sh` (95 test
+passes including documentation checks), frozen all-target/all-feature
+Clippy with warnings denied, frozen all-feature tests (95 passes),
+`scripts/phase8/http-smoke.py` (258 deterministic HTTP mutations), and
+`scripts/ci/check-doc-links.py` passed.
+
+The Compose baseline used an isolated Buildx builder and the native
+Linux amd64 bundle built from the clean reference revision. The same
+bundle archive checksum and all eight image IDs were verified on load
+to rootless Docker. The Phase 5 test runner was updated with the
+test-only metadata and continuation assertions after the clean-reference
+image build, before either engine ran that case. No deployment image or
+service code was modified by the tests.
+
+| Image target | Local image ID (SHA-256) |
+| --- | --- |
+| Serve | `c03a26a74add4256eb7bdc314ae6126c5b066bc171a6bd9c9d2b7a1333c0ee6b` |
+| Sync | `1ffb11970f7005f0c7b4ca093a2b5398faef2e20c5b8a2e799e354d87a64eae9` |
+| Feed | `c6bf67cd868aa3cbad07374fb3381bb3bbde4217a09915191113cfdf287e717c` |
+| Phase 0 fixtures | `1417b547190b0eba1184cc0c95a4f8b710282429fff4f0902555d694e1db74cd` |
+| Maintenance | `20b0e3af6458e17f5b6aa7dae2b5a520e2314b0ed29e87d7fc926aae5bc165aa` |
+| Publication fixture | `775fb745b176a9d62399854e3086509785d3f8549d940143b899c43b56844539` |
+| Search fixture | `7c5d66bc0ecdf1b0435654904bc8fa737e92cb8c35836738f1ff49e0a5177eb9` |
+| Draft fixture | `719ba94a5e3c8dafa0efd523268961b2cccf1ff3cb500aaa6e8e11b334e01a2e` |
+
+Bundle archive SHA-256:
+`72107b50fdcb6f67a5b5800c7daa1ff605cc1b1f341b0e40b84119994b70425f`.
+These are local image IDs, not registry publication digests.
+
+| Existing Compose gate | Rootful | Rootless | Observed baseline |
+| --- | --- | --- | --- |
+| Phase 0 | Passed | Passed | MCP wire, service isolation, PostgreSQL TLS and grants, Landlock ABI 11 and seccomp. |
+| Phase 4 | Passed | Passed | Native/hybrid semantics, independent graph oracle, cursor paging and coverage, exact index parity, corrupt-original rejection and bounded search. |
+| Phase 5 | Passed | Passed | Stored status and indexed labels through MCP, original-byte and policy checks, omitted/repeated section selector equivalence, alternate selector rejection, publication/rollback/retirement, and rights-epoch fencing. |
+| Phase 8 | Passed | Passed | Paired restore, verified 17 blobs, 814 ranges and three manifests per run; retained generations 1 and 2 readable, publication pointer/sequence 2/2, rights epoch 1. |
+| Phase 13 | Passed | Passed | Six reviewed Draft tools, schemas, scoped rights, pinned continuations and current denial/ledger replay. |
+
+All selected local baseline gates passed. Minikube was not required for
+this test-only checkpoint; hosted CI, ARM64, live RFC 10024, image
+publication and production operation were not tested. There is no
+feature behavior to deploy at this checkpoint.
+
+The probes completed their disposable project teardown. The task-specific
+image tags, isolated builder and temporary baseline bundle/evidence tree
+were removed after recording the sanitized results.

@@ -1148,3 +1148,40 @@ fn serialized_size(page: &SearchPage) -> Result<usize, SearchError> {
 fn within_page_budget(page: &SearchPage) -> Result<bool, SearchError> {
     Ok(serialized_size(page)? <= MAX_RESPONSE_BYTES - RESPONSE_HEADROOM)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_search_page_coverage_shape() {
+        let page = SearchPage {
+            schema_version: 1,
+            generation_id: "7".into(),
+            publication_sequence: "8".into(),
+            hits: Vec::new(),
+            coverage: Coverage {
+                evaluated: 7,
+                unknown: 1,
+                unknown_text: 2,
+                unknown_relationships: 3,
+                catalog_only: Some(4),
+                snippets_omitted: 0,
+                warnings: vec!["incomplete_index", "incomplete_catalog"],
+            },
+            scan_truncated: false,
+            response_truncated: false,
+            next_cursor: None,
+            notice_groups: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            serde_json::json!({
+                "schema_version":1,"generation_id":"7","publication_sequence":"8","hits":[],
+                "coverage":{"evaluated":7,"unknown":1,"unknown_text":2,"unknown_relationships":3,"catalog_only":4,
+                    "snippets_omitted":0,"warnings":["incomplete_index","incomplete_catalog"]},
+                "scan_truncated":false,"response_truncated":false,"next_cursor":null,"notice_groups":[]
+            })
+        );
+    }
+}

@@ -456,6 +456,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_catalog_current_status() {
+        let bytes = br#"<rfc-index xmlns="https://www.rfc-editor.org/rfc-index">
+            <rfc-entry><doc-id>RFC0001</doc-id><title>Synthetic current</title>
+                <publication-status>PROPOSED STANDARD</publication-status>
+                <current-status>  Historic  </current-status></rfc-entry>
+            <rfc-entry><doc-id>RFC0002</doc-id><title>Synthetic missing</title>
+                <publication-status>INFORMATIONAL</publication-status></rfc-entry>
+            <rfc-entry><doc-id>RFC0003</doc-id><title>Synthetic blank</title>
+                <current-status>   </current-status></rfc-entry>
+            </rfc-index>"#;
+        let parsed = catalog(bytes).unwrap();
+        assert_eq!(
+            parsed.entries[&RfcNumber::new(1).unwrap()]
+                .status
+                .as_deref(),
+            Some("Historic")
+        );
+        assert_eq!(parsed.entries[&RfcNumber::new(2).unwrap()].status, None);
+        assert_eq!(parsed.entries[&RfcNumber::new(3).unwrap()].status, None);
+    }
+
+    #[test]
     fn invalid_xml_has_no_coverage() {
         assert!(validate_feed(b"<rss><channel></rss>").is_err());
         assert!(validate_feed(b"<rss/>").is_err());

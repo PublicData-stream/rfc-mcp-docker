@@ -491,6 +491,146 @@ mod tests {
     }
 
     #[test]
+    fn legacy_search_fingerprint_vectors() {
+        // Captured from the pre-feature revision and checked against independently assembled argument bytes.
+        let cases: &[(&str, u16, bool, &str)] = &[
+            (
+                r#"in::fulltext:"TLS""#,
+                20,
+                false,
+                "b2b83b67d2372f3a88d82a8b0307b08e563513b035c5865b6288114eed384ef3",
+            ),
+            (
+                r#"in::fulltext:'TLS'"#,
+                20,
+                false,
+                "d43ab28a40dc85d949713e61eaad080eea79fef2d3031d42ff9f8d0ce73683f7",
+            ),
+            (
+                r#"in::title:"TLS""#,
+                20,
+                false,
+                "fb7ecc07a80d5e5b75b229a24efca0158bf899b183a33bd930893d3746b96dd3",
+            ),
+            (
+                r#"in::title:'TLS'"#,
+                20,
+                false,
+                "521aee7ba6712f223727110cc9b9d2f4685cc5fe3937cd2974e87ebfb1a44941",
+            ),
+            (
+                r#"relation::references:2119"#,
+                20,
+                false,
+                "13bdc9cda941ec8075172b1848ba800cda8ec6cc15fb0e8bc2b122591974ec8d",
+            ),
+            (
+                r#"relation::referenced_by:2119"#,
+                20,
+                false,
+                "85c1d12d2c91cd3c4aa94774ad4ff243155306d960e042047510279a237f94fc",
+            ),
+            (
+                r#"relation::normative_reference:2119"#,
+                20,
+                false,
+                "8cb812e924eb98662e8b0fd6e3dce14e871644aa5114284d9af1b5e30f0ac7f6",
+            ),
+            (
+                r#"relation::normative_referenced_by:2119"#,
+                20,
+                false,
+                "be96aff0cef6c2899589e2b61cf25a352d52226937c27b3e57a648c3ed8649b6",
+            ),
+            (
+                r#"relation::informative_reference:2119"#,
+                20,
+                false,
+                "43368bc41f92213e3e640aaefdc59ad236d727858aa90fb3a8b29eb75463d4e6",
+            ),
+            (
+                r#"relation::informative_referenced_by:2119"#,
+                20,
+                false,
+                "d7ac189067b366206f8c2e2801f1f9971e634dbd20c7d09160f74b66b44c195a",
+            ),
+            (
+                r#"relation::updates:2119"#,
+                20,
+                false,
+                "1dbad592ae8c0a4affb71c6043c9f41adf90dc12c3b58fe9bd17f57aedf7f49e",
+            ),
+            (
+                r#"relation::updated_by:2119"#,
+                20,
+                false,
+                "59e83030fcd6adf93effdca64cb08a5be901689973ec38dfe227b9c57dd87edb",
+            ),
+            (
+                r#"relation::obsoletes:2119"#,
+                20,
+                false,
+                "0e164a94443c3cc5d68aad7fddf6969c059af48eb50a515f6afe0ab304f17a57",
+            ),
+            (
+                r#"relation::obsoleted_by:2119"#,
+                20,
+                false,
+                "7b04fad4850d5e210f2d8215f17e46ae2e57c8328730a53ce71dff0a06aa5fe4",
+            ),
+            (
+                r#"depend::id:02119"#,
+                20,
+                false,
+                "13bdc9cda941ec8075172b1848ba800cda8ec6cc15fb0e8bc2b122591974ec8d",
+            ),
+            (
+                r#"is::obsoleted:false"#,
+                20,
+                false,
+                "5a81222d1ab62d3734283e10fb9afe754afbd21213f1e18e665c4d9b300c7760",
+            ),
+            (
+                r#"is::obsoleted:true"#,
+                20,
+                false,
+                "d1a6aacd3dadfe3cb99731c87118835bafe3fedd781a92a777cddcfc98167a87",
+            ),
+            (
+                r#"NOT(in::title:"TLS" OR relation::updates:2119) AND is::obsoleted:false AND in::title:"TLS""#,
+                20,
+                false,
+                "0b88f754d6baa0095998e620879a170d75d3b98db041c786578b5e1d978bf0f0",
+            ),
+            (
+                r#"(relation :: references : 2119)"#,
+                20,
+                false,
+                "13bdc9cda941ec8075172b1848ba800cda8ec6cc15fb0e8bc2b122591974ec8d",
+            ),
+            (
+                r#"relation::references:2119"#,
+                21,
+                false,
+                "f762d94ad47f77be2103c8eb645e8f097b47ff2e1ff74746bcbe480517c79977",
+            ),
+            (
+                r#"relation::references:2119"#,
+                20,
+                true,
+                "8c7efed9e89ac97ef872f21fea2c155516552de95711f1615b1c8ef8a8581633",
+            ),
+        ];
+        for &(query, limit, snippets, expected) in cases {
+            assert_eq!(
+                Plan::new(parse(query).unwrap()).fingerprint(limit, snippets),
+                expected,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn witnesses_follow_true_branches_and_negation() {
         let plan = Plan::new(
             parse("in::fulltext:'a' AND !in::fulltext:'b' OR !!in::fulltext:'c'").unwrap(),

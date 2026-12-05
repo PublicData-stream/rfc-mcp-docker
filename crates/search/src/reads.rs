@@ -716,3 +716,126 @@ fn build_items(
         count = count.checked_sub(1).ok_or(SearchError::ResourceLimit)?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_get_selector_encodings() {
+        let range = RawRange {
+            start_byte: 0,
+            end_byte: 64,
+        };
+        let cases = [
+            (
+                Selector::Whole,
+                r#"[2119,"Whole"]"#,
+                "0dae1674dcac91d22934064ca425c97f856001661ea9abe2120330fcca5c6086",
+            ),
+            (
+                Selector::Section("s-123"),
+                r#"[2119,{"Section":"s-123"}]"#,
+                "9fa70a1bd4c81474dee80d246eda71ce47797de981157f6afd731c4ec922300c",
+            ),
+            (
+                Selector::Heading("Introduction"),
+                r#"[2119,{"Heading":"Introduction"}]"#,
+                "dae7541eb18d634d7baa804320905b788e1214a4830f2155eae53b70a872ffed",
+            ),
+            (
+                Selector::Range(range),
+                r#"[2119,{"Range":{"start_byte":0,"end_byte":64}}]"#,
+                "30d0bf490da9a67b4b9f5669deae25fd1f30234d5d00a5b9383daf1c6556a238",
+            ),
+        ];
+        for (selector, encoded, expected) in cases {
+            assert_eq!(serde_json::to_string(&(2119, &selector)).unwrap(), encoded);
+            assert_eq!(fingerprint(&(2119, &selector)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_get_selector_validation() {
+        for arguments in [
+            json!({"id":2119,"section_id":"s-1","filter_section_text":"Introduction"}),
+            json!({"id":2119,"section_id":"s-1","range":{"start_byte":0,"end_byte":1}}),
+            json!({"id":2119,"filter_section_text":"Introduction","range":{"start_byte":0,"end_byte":1}}),
+            json!({"id":2119,"section_id":""}),
+            json!({"id":2119,"section_id":"s-\0"}),
+            json!({"id":2119,"section_id":"s".repeat(257)}),
+            json!({"id":2119,"filter_section_text":""}),
+            json!({"id":2119,"filter_section_text":"\0"}),
+            json!({"id":2119,"filter_section_text":"x".repeat(4097)}),
+        ] {
+            let request: GetRequest = serde_json::from_value(arguments).unwrap();
+            assert!(matches!(
+                request.selector(),
+                Err(SearchError::InvalidArguments)
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_document_cursor_encoding() {
+        let args = fingerprint(&(2119, Selector::Section("s-123"))).unwrap();
+        let version = "1".repeat(64);
+        let cursor = PageCursor {
+            v: 2,
+            tool: "get".into(),
+            args: args.clone(),
+            generation: 7,
+            sequence: 8,
+            rights_epoch: 3,
+            expiry: 1900,
+            after: 140,
+            document: Some(DocumentCursor {
+                id: 2119,
+                version: version.clone(),
+                start: 123,
+                end: 500,
+                max: 17,
+                format: Format::Base64,
+            }),
+        };
+        let expected = format!(
+            r#"{{"v":2,"t":"get","a":"{args}","g":7,"s":8,"e":3,"expiry":1900,"p":140,"d":{{"id":2119,"v":"{version}","start":123,"end":500,"max":17,"format":"base64"}}}}"#
+        );
+        assert_eq!(serde_json::to_string(&cursor).unwrap(), expected);
+
+        let key = CursorKey::new(&[7; 48]);
+        let token = key.seal(&cursor).unwrap();
+        let restored: PageCursor = key.open(&token).unwrap();
+        validate_context(restored.generation, restored.sequence, restored.expiry, 100).unwrap();
+        assert_eq!(serde_json::to_string(&restored).unwrap(), expected);
+        let context = PageContext {
+            key: &key,
+            cursor: Some(restored),
+            now: 100,
+            tool: "get",
+        };
+        let repeated: GetRequest =
+            serde_json::from_value(json!({"id":2119,"section_id":"s-123","cursor":token})).unwrap();
+        let omitted: GetRequest =
+            serde_json::from_value(json!({"id":2119,"cursor":token})).unwrap();
+        assert!(matches!(omitted.selector().unwrap(), Selector::Whole));
+        context
+            .check_args(&fingerprint(&(repeated.id, repeated.selector().unwrap())).unwrap())
+            .unwrap();
+        assert!(matches!(
+            context.check_args(&fingerprint(&(2119, Selector::Heading("Introduction"))).unwrap()),
+            Err(SearchError::CursorInvalid)
+        ));
+        let saved = context.cursor.as_ref().unwrap().document.as_ref().unwrap();
+        assert_eq!(
+            (
+                saved.id,
+                saved.version.as_str(),
+                saved.start,
+                saved.end,
+                saved.max
+            ),
+            (2119, version.as_str(), 123, 500, 17)
+        );
+    }
+}

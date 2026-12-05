@@ -703,6 +703,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_section_labels_and_coverage() {
+        let bytes = b"1. Root\r\n\r\nParent\r\n1.1. Child\r\n\r\nDescendant\r\n1.1. Duplicate\r\n\r\nAnother body\r\nAppendix A. Details\r\n\r\nA.1. More\r\n\r\nReferences\r\n";
+        let indexed = index(bytes).unwrap();
+        assert_eq!(indexed.section_state, Coverage::Partial);
+        assert_eq!(
+            indexed
+                .sections
+                .iter()
+                .map(|section| section.number)
+                .collect::<Vec<_>>(),
+            [Some("1"), Some("1.1"), Some("A"), Some("A.1"), None]
+        );
+        let parent = &indexed.sections[0];
+        let child = &indexed.sections[1];
+        assert_eq!(child.parent.as_ref(), Some(&parent.id));
+        assert_eq!(parent.body.end(), child.body.end());
+        let body = parent.body.select(bytes).unwrap();
+        assert!(body.starts_with(b"1. Root\r\n"));
+        assert!(
+            body.windows(b"Descendant".len())
+                .any(|part| part == b"Descendant")
+        );
+        assert!(indexed.sections.iter().all(|section| {
+            section
+                .body
+                .select(bytes)
+                .unwrap()
+                .starts_with(section.raw_heading.select(bytes).unwrap())
+        }));
+    }
+
+    #[test]
     fn sections_are_slices_of_the_unchanged_txt() {
         let bytes = include_bytes!("../../../fixtures/synthetic/headings.txt");
         let indexed = index(bytes).unwrap();

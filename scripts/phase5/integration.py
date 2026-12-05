@@ -302,7 +302,9 @@ def reassemble(client, project, rfc, **arguments):
 
 def read_tests(client, project, sources):
     present = sorted(sources)
-    assert [item["id"] for item in client.call("list")[0]["items"]] == present
+    members = client.call("list")[0]["items"]
+    assert [item["id"] for item in members] == present
+    assert all(item["status"] == "INFORMATIONAL" for item in members)
     for rfc in (2119, 8174):
         document = client.call("get", id=rfc)[0]
         assert bytes_from(document["original"]) == sources[rfc] and document["next_cursor"] is None
@@ -335,6 +337,7 @@ def read_tests(client, project, sources):
     partial = client.call("table", id=107)[0]
     assert partial["coverage"] == {"section_state": "partial", "headings_included": False}, partial
     assert all("heading_text" not in item for item in partial["sections"])
+    assert [item["number"] for item in partial["sections"]] == ["1", "3.2"]
     table = client.call("table", id=102, limit=1)[0]
     assert table["coverage"]["headings_included"] and table["next_cursor"]
     sections = table["sections"][:]
@@ -347,9 +350,21 @@ def read_tests(client, project, sources):
     assert all(section["depth"] == 0 for section in client.call("table", id=102, max_depth=0)[0]["sections"])
     duplicate = client.call("get", id=102, filter_section_text="Duplicate", _error="ambiguous_section")[0]
     duplicates = [section for section in sections if section["heading_text"] == "Duplicate"]
+    assert [section["number"] for section in duplicates] == ["1", "2"]
     assert duplicate["candidate_section_ids"] == [section["section_id"] for section in duplicates]
     selected = client.call("get", id=102, section_id=duplicates[0]["section_id"])[0]
     assert b"Descendant text." in bytes_from(selected["original"])
+    # Legacy section continuations accept omission or the same explicit selector.
+    selection = {"section_id": duplicates[0]["section_id"]}
+    first = client.call("get", id=102, max_bytes=16, **selection)[0]
+    assert first["next_cursor"] and first["selection"] == selected["selection"]
+    resumed = client.call("get", id=102, cursor=first["next_cursor"])[0]
+    repeated = client.call("get", id=102, cursor=first["next_cursor"], max_bytes=16, **selection)[0]
+    assert resumed == repeated
+    assert resumed["selection"] == first["selection"]
+    assert resumed["original"]["start_byte"] == first["original"]["end_byte"]
+    assert bytes_from(resumed["original"]) == EXCERPT[resumed["original"]["start_byte"]:resumed["original"]["end_byte"]]
+    client.call("get", id=102, cursor=first["next_cursor"], range=first["selection"], _error="cursor_invalid")
     client.call("get", id=102, filter_section_text="duplicate", _error="section_not_found")
     client.call("get", id=102, filter_section_text="Duplicate", section_id="s-1", _error="invalid_arguments")
     utf8 = EXCERPT.index("É".encode())

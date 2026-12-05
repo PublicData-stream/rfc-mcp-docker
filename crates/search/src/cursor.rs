@@ -138,6 +138,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_search_cursor_encoding() {
+        let cursor = Cursor::new("query".into(), 7, 8, 2119, 1900, 3);
+        let expected = r#"{"version":2,"tool":"search","sort":"id_asc","query":"query","generation":7,"sequence":8,"e":3,"after":2119,"expiry":1900}"#;
+        assert_eq!(serde_json::to_string(&cursor).unwrap(), expected);
+        let key = CursorKey::new(&[7; 48]);
+        let token = key.encode(&cursor).unwrap();
+        let decoded = key.decode(&token, "query", 100).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), expected);
+    }
+
+    #[test]
     fn cursors_bind_context_and_expire() {
         let key = CursorKey::new(&[7; 48]);
         let cursor = key
