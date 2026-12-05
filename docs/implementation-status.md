@@ -3216,3 +3216,148 @@ The task's disposable Compose projects completed teardown. Its image tags,
 two Buildx builders, temporary checkouts, archives and raw evidence were
 removed after recording these sanitized results. Unrelated existing
 Docker resources were left untouched.
+
+## RFC metadata and numbered-section regression checkpoint 4
+
+This test-only checkpoint builds on `0a76cba94f4a9a21e88cf730cd3aecb614846f57`
+and the feature implementation in checkpoints 1–3. It is distinct from
+the repository's infrastructure Phase 4. No production source behavior,
+MCP schema, dependency, role grant, storage format, storage schema 20,
+or cursor encoding changed.
+
+### Regression coverage
+
+- The Rust tests cover the status query byte and depth boundaries in
+  addition to the previously pinned parser, fingerprint, selector and
+  cursor vectors. The PostgreSQL fixture checks the existing 64-term
+  budget with a composed status predicate and exercises a new set of
+  15 independent mixed status/Boolean/relationship expressions over the
+  synthetic graph. Native and hybrid results are compared with expected
+  truth values, unique RFC ordering, and per-category coverage. The
+  existing 124-expression relationship oracle remains unchanged.
+- The 10,000-member fixture follows a complete no-hit hybrid cursor chain
+  through scan truncation and the final tail, checking that a definitely
+  false predicate masks final UNKNOWN but does not lose the metadata
+  uncertainty count. The metadata predicate does not reduce the existing
+  exact-search scan budget. The native response-budget chain, literal
+  status normalization, snippet byte verification, no-original-access
+  counters and legacy output shape checks also remain exercised.
+- A status change is staged through the normal synthetic publication
+  workflow. Native and hybrid cursors retain the old generation;
+  normalized continuation arguments are accepted and changed queries,
+  retired generations and stale rights epochs are rejected.
+- The public MCP fixture now contains 16 RFCs. Its explicitly synthetic
+  large numbered section forces text response fitting below the requested
+  64 KiB page cap. Both text and base64 chains match the section-ID
+  chain and the original slice, including notices, source verification,
+  digest, range, section coverage, and UTF-8 byte boundaries. The previous
+  partial/unavailable indexes, duplicate labels, bounded ambiguity,
+  restrictive grants, schema validation, corruption and error tests
+  remain exercised. A supported second publication changes both status
+  and the original section's document version and byte offsets; complete
+  old search and document chains remain pinned even after rollback.
+- The paired restore snapshot now includes a status-filtered search as
+  well as the numbered section. Draft discovery, schemas, rights and
+  RFC-only argument rejection continue to be checked by Phase 13.
+
+### Observed qualification
+
+The locked dependency fetch, focused status tests (four passes),
+`scripts/phase0/check-rust.sh`, frozen all-target/all-feature Clippy
+with warnings denied, and frozen all-feature tests (100 passes) passed.
+The HTTP smoke completed its 258 deterministic mutations and the
+documentation-link check passed.
+
+The candidate native Linux amd64 image bundle was built in an isolated
+Buildx builder from the checkpoint 3 base plus the new Rust test. The
+integration runners were extended separately; no production binary
+behavior changed. Archive checksum and all eight image IDs matched on
+load into rootless Docker. The historical search fixture from
+`f7336fa2ef1dc923af03263235185118f65c53f4` and historical Serve image
+from `99b991970a496e1c88440285a91637517bcd8b0d` were built with
+separate isolated builders and transferred with verified checksum and
+matching image IDs.
+
+| Local image target | Image ID (SHA-256) |
+| --- | --- |
+| Serve | `1ee3f77ed545731dc8d4d0e3b11729d396c9a2731eac0829c3f673c7ac67db58` |
+| Sync | `26449b6bc331acb5d315e4f1011e2296eb9f9024b24f548e4dd6f07ecf6cb971` |
+| Feed | `f71a2805e3c9f55df7fcea6b86ef13bb5c3f28380bddb8716d3f6e6af624f097` |
+| Phase 0 fixtures | `79a5fd0ccf83478c6e565559ad8f3d533c92279dadfd498c1f57d55e6b719675` |
+| Maintenance | `fee7315ae2511c06d952cbb23665d514d953f34c005d4486625d1c4ab60d81a0` |
+| Publication fixture | `7b89e4f68399dfcb3439a09bc18914eb92789431cbe50e69ca7c7c163b5b7e0c` |
+| Search fixture | `2be4eb67792b9c50a298fdcd53bffd637f80ba5db869d7c04c418b7f1ac04bef` |
+| Draft fixture | `4a1af6ebece57d983c28c36674342f6e09ebf3cc61cd6a9f2f28b55dcd4bcb92` |
+| Historical search fixture | `476fdbbeb97aadffbcff600aaab875edd89b8db9852e182401dd446f8f851a7e` |
+| Historical Serve | `7b04741b18c89c87ac9f3523d950956ab8cbb3d05866331e1ed14495266163f2` |
+
+Candidate bundle archive SHA-256:
+`4921ffb8f000aea160b03cac9df09bbf216f9788709956c43449377f161ea4af`.
+Historical image archive SHA-256:
+`87603742667c5b89e10fee6094babab6563f0f4b964b45f5d8821c58b11369f9`.
+These are local image and archive identities, not registry publication
+digests.
+
+| Existing Compose gate | Rootful | Rootless | Observed result |
+| --- | --- | --- | --- |
+| Phase 0 | Passed | Passed | MCP wire, TLS, permission and isolation checks. |
+| Phase 4 | Passed | Passed | Status and relationship oracles, complete coverage chains, bounded PostgreSQL numbered lookup, whole-chain legacy native/hybrid replay in both directions. |
+| Phase 5 | Passed | Passed | Schema, response fitting, exact bytes, source rights, complete pinned status/numbered-section chains, bidirectional legacy document replay. |
+| Phase 8 | Passed | Passed | Verified 17 blobs, 814 ranges and three manifests; both new capabilities agreed across restore, with two readable generations, pointer/sequence 2/2 and rights epoch 1. |
+| Phase 13 | Passed | Passed | Existing reviewed Draft tools, schemas, cursor and rights checks. |
+
+The representative status-query fixture medians (six measured requests
+after warmup) were 16.60/18.48 ms for status only, 19.99/19.84 ms for
+status and title, and 27.74/27.60 ms for status and relation
+(rootful/rootless). The existing executor plans remain scoped to the
+pinned generation. These serial fixture measurements are not a
+production capacity qualification.
+
+### Focused Minikube smoke
+
+Both runs on disposable rootless Docker Minikube 1.39.0 (Kubernetes
+1.37.0, containerd) passed. The second run replayed the check after
+changing the seed Compose project name to derive from its unique
+temporary directory. The fixture source generated a published generation
+and a ready candidate under the normal staging and review workflow.
+The PostgreSQL archive and matching mirror were transferred to the
+namespace; the publication fixture's read-only verification agreed with
+the source pair before Serve started.
+
+The production Serve image returned the expected native and hybrid
+status hits, identical numbered and section-ID byte chains, and the
+complete pinned status chain. Sequence-checked publication of the ready
+candidate changed the active status and selection offsets. Fresh requests
+observed the new generation while continuation of the old chain retained
+its generation, sequence, original digest, notices and byte ranges.
+
+With matching preloaded images and a dedicated profile, repeat the
+focused smoke using:
+
+~~~sh
+python3 -B scripts/phase5/integration.py --context rootless \
+  --image-prefix "$prefix" --minikube-profile "$profile"
+~~~
+
+Keep `MINIKUBE_HOME`, `KUBECONFIG`, and temporary data under `/tmp`.
+The optional mode reuses the existing private Minikube lifecycle helpers
+without running the full Draft migration/restore matrix. All current-image
+assertions in the Compose probes remain mandatory in their existing CI
+gates; historical-image replay was local, and no hosted CI configuration
+changed.
+
+The final defensive review found no production-code changes and no
+additional privileges or exposed fixture operations. The numbered
+version-isolation regression uses actual different published versions
+rather than changing a sealed historical version. Existing rights checks,
+bound parameters, response limits and generation guards are preserved.
+
+Live RFC 10024 acceptance was not run (offline synthetic scope only).
+Hosted CI, ARM64, production throughput, release publication and
+deployment were not qualified. No mandatory migration, resync or reindex
+is required to enable the two features.
+
+All disposable probe projects completed teardown. The task-specific
+Minikube profile, three isolated builders, candidate and historical image
+tags, source checkouts, archives and temporary logs were removed.
+Unrelated existing resources were preserved.
