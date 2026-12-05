@@ -14,9 +14,36 @@ Use `in::fulltext` for the official TXT body and `in::title` for the upstream ca
 | `in::title:'handshake TLS'` | Find both lexemes in the catalog title |
 | `in::fulltext:"%_"` | Find a literal percent sign followed by an underscore |
 
-Double quotes preserve punctuation, whitespace, line endings, and the original Unicode sequence. Single quotes use the pinned PostgreSQL dictionary for tokenization and case normalization. All terms must occur, in any order, including across chunks. An input with zero searchable terms reports a syntax error.
+For text predicates, double quotes preserve punctuation, whitespace, line endings, and the original Unicode sequence. Single quotes use the pinned PostgreSQL dictionary for tokenization and case normalization. All terms must occur, in any order, including across chunks. An input with zero searchable terms reports a syntax error.
 
 Escape the active quote delimiter, backslash, newline, carriage return, or tab with a backslash. For example, `in::fulltext:"line 1\r\nline 2"` matches across an original CRLF sequence. In `in::title:'a "quoted" word'`, the double quotes are part of the token input.
+
+## Current RFC status
+
+Use `status::"PROPOSED STANDARD"` to filter the current RFC Editor status
+stored in the pinned published generation. The predicate compares the entire
+label, not a substring or token. It does not test publication-time status,
+stream, STD/BCP numbers, or whether another RFC obsoletes this RFC.
+
+Use double quotes, with the same literal escaping described above. The decoded
+label must be at most 128 bytes of printable ASCII. Surrounding ASCII spaces
+are removed and ASCII letters are uppercased using deterministic C-collation
+comparison; an empty result is invalid. Internal whitespace is preserved,
+and punctuation (including percent signs and underscores) is literal.
+Unrecognized nonempty labels are accepted. Stored metadata is not rewritten.
+
+```text
+status::"PROPOSED STANDARD" AND in::title:'TLS'
+status::"INTERNET STANDARD" OR status::"BEST CURRENT PRACTICE"
+status::"PROPOSED STANDARD" AND !is::obsoleted:true
+NOT(status::"HISTORIC")
+```
+
+Null, empty, or space-only stored status yields UNKNOWN, including under
+negation. Nonempty nonmatching status yields FALSE. Only final TRUE matches
+are returned. Filtering does not add catalog-only RFCs to the corpus or
+require opening originals; excerpts still require positive full-text
+evidence and authorization. This predicate is RFC-only.
 
 ## Relationships and composition
 
@@ -55,7 +82,7 @@ The following inputs report errors with zero-based, half-open query-byte spans.
 
 Positive evidence can establish a match even when coverage is incomplete. An absent edge establishes false only when the relevant source and relationship family are complete. Negating UNKNOWN still yields UNKNOWN. Only final TRUE rows appear. An original blob that fails verification leaves an exact predicate UNKNOWN. The page reports how many evaluated rows had unknown evidence, and the catalog-only count when available.
 
-PostgreSQL evaluates title, relationship, and full-text token predicates as sets over the pinned generation. Full-text token matches use the lexeme index. All normalized terms must be present. An indexed positive can be known on a partial index. A negative requires a compatible, complete index and internal search authorization. SQL combines these facts with three-valued logic. Coverage counts final UNKNOWN separately from documents with any unknown text or relationship predicate. Title-only searches can stop evaluating predicates at the first hit beyond the page and count coverage from the member range.
+PostgreSQL evaluates title, status, relationship, and full-text token predicates as sets over the pinned generation. Full-text token matches use the lexeme index. All normalized terms must be present. An indexed positive can be known on a partial index. A negative requires a compatible, complete index and internal search authorization. SQL combines these facts with three-valued logic. Coverage counts final UNKNOWN separately from documents with any unknown text or relationship predicate. Queries containing status predicates also report `coverage.unknown_metadata` (including zero) and warn with `incomplete_metadata` when nonzero. This counts evaluated RFCs with at least one unknown status fact, even if Boolean composition masks that uncertainty. Legacy queries omit the field; unknown status alone is not an incomplete text or relationship index. Title-only searches can stop evaluating predicates at the first hit beyond the page and count coverage from the member range.
 
 The optional `limit` defaults to 20 and accepts 1–100. PostgreSQL-native pages contain the next matching RFCs after the cursor. These pages count all evaluated RFCs through the last returned hit, including nonmatches. The final page also counts the remaining tail. `catalog_only` describes the pinned generation on every page. When a hit does not fit, the cursor leaves that hit for the next page. A successful native search with no remaining matches finishes with no cursor.
 

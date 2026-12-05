@@ -104,6 +104,7 @@ tokio::task_local! {
 #[cfg(feature = "phase4-fixtures")]
 struct FixtureSearch {
     original_bytes: std::cell::Cell<usize>,
+    original_opens: std::cell::Cell<usize>,
     force_spill: bool,
 }
 
@@ -293,6 +294,8 @@ pub struct Coverage {
     pub unknown: usize,
     pub unknown_text: usize,
     pub unknown_relationships: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_metadata: Option<usize>,
     pub catalog_only: Option<i32>,
     pub snippets_omitted: usize,
     pub warnings: Vec<&'static str>,
@@ -407,9 +410,10 @@ impl Search {
         &self,
         request: SearchRequest,
         force_spill: bool,
-    ) -> (Result<SearchPage, SearchError>, usize) {
+    ) -> (Result<SearchPage, SearchError>, usize, usize) {
         let fixture = FixtureSearch {
             original_bytes: std::cell::Cell::new(0),
+            original_opens: std::cell::Cell::new(0),
             force_spill,
         };
         FIXTURE_SEARCH
@@ -418,6 +422,7 @@ impl Search {
                 (
                     page,
                     FIXTURE_SEARCH.with(|fixture| fixture.original_bytes.get()),
+                    FIXTURE_SEARCH.with(|fixture| fixture.original_opens.get()),
                 )
             })
             .await
@@ -608,6 +613,10 @@ impl Search {
             .acquire_owned()
             .await
             .map_err(|_| SearchError::Unavailable)?;
+        #[cfg(feature = "phase4-fixtures")]
+        let _ = FIXTURE_SEARCH.try_with(|fixture| {
+            fixture.original_opens.set(fixture.original_opens.get() + 1);
+        });
         let original = match guard.open_original(id).await {
             Ok(file) => file,
             Err(error) if error.is::<std::io::Error>() => return Ok(None),
@@ -629,6 +638,10 @@ impl Search {
             .acquire_owned()
             .await
             .map_err(|_| SearchError::Unavailable)?;
+        #[cfg(feature = "phase4-fixtures")]
+        let _ = FIXTURE_SEARCH.try_with(|fixture| {
+            fixture.original_opens.set(fixture.original_opens.get() + 1);
+        });
         let Ok(original) = guard.open_selected_original(digest) else {
             return Ok(None);
         };
@@ -731,7 +744,10 @@ impl Scan<'_> {
             generation_id: generation.to_string(),
             publication_sequence: sequence.to_string(),
             hits: Vec::new(),
-            coverage: Coverage::default(),
+            coverage: Coverage {
+                unknown_metadata: self.plan.has_status().then_some(0),
+                ..Coverage::default()
+            },
             scan_truncated: false,
             response_truncated: false,
             next_cursor: None,
@@ -760,6 +776,13 @@ impl Scan<'_> {
         }
         if page.coverage.snippets_omitted != 0 {
             page.coverage.warnings.push("snippets_omitted");
+        }
+        if page
+            .coverage
+            .unknown_metadata
+            .is_some_and(|count| count > 0)
+        {
+            page.coverage.warnings.push("incomplete_metadata");
         }
         Ok((page, more.then_some(after)))
     }
@@ -1037,11 +1060,13 @@ impl Scan<'_> {
     ) {
         let mut text = false;
         let mut relationships = false;
+        let mut metadata = false;
         for (leaf, fact) in self.plan.leaves.iter().zip(facts) {
             if fact.is_none() {
                 match leaf.predicate {
                     Predicate::Text(..) => text = true,
-                    _ => relationships = true,
+                    Predicate::Relation(..) | Predicate::Obsoleted(..) => relationships = true,
+                    Predicate::Status(..) => metadata = true,
                 }
             }
         }
@@ -1049,6 +1074,9 @@ impl Scan<'_> {
         coverage.unknown += usize::from(truth.is_none());
         coverage.unknown_text += usize::from(text);
         coverage.unknown_relationships += usize::from(relationships);
+        if let Some(count) = &mut coverage.unknown_metadata {
+            *count += usize::from(metadata);
+        }
     }
 
     async fn add_snippets(
@@ -1115,6 +1143,10 @@ impl Coverage {
             *field += usize::try_from(row.try_get::<_, i64>(column)?)
                 .map_err(|_| SearchError::Unavailable)?;
         }
+        if let Some(count) = &mut self.unknown_metadata {
+            *count +=
+                usize::try_from(row.try_get::<_, i64>(6)?).map_err(|_| SearchError::Unavailable)?;
+        }
         Ok(())
     }
 }
@@ -1165,6 +1197,7 @@ mod tests {
                 unknown: 1,
                 unknown_text: 2,
                 unknown_relationships: 3,
+                unknown_metadata: None,
                 catalog_only: Some(4),
                 snippets_omitted: 0,
                 warnings: vec!["incomplete_index", "incomplete_catalog"],

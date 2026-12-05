@@ -19,7 +19,7 @@ Mcp-Name: get
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
 | `list` | `limit`, `cursor`, `sort` | Lists published members with original TXT. Default order is `id_asc`. Use `id_desc` for descending order. Coverage reports the catalog-only count when known. |
-| `search` | `query`, `limit`, `cursor`, `include_snippets` | Uses the [RFC search DSL](search.md). PostgreSQL-native queries page by matching RFCs. Exact full-text predicates use bounded scans and may return empty pages with a cursor. Snippets carry original match offsets and notice bundles. |
+| `search` | `query`, `limit`, `cursor`, `include_snippets` | Uses the [RFC search DSL](search.md), including [current RFC status filtering](search.md#current-rfc-status). PostgreSQL-native queries page by matching RFCs. Exact full-text predicates use bounded scans and may return empty pages with a cursor. Snippets carry original match offsets and notice bundles. |
 | `get` | `id`, `section_id`, `filter_section_text`, `range`, `max_bytes`, `cursor`, `format` | Retrieves whole TXT by default. Supply at most one selector. Heading text matches the parser's heading exactly, including case. Duplicate headings return candidate IDs. Section slices include descendants. |
 | `table` | `id`, `max_depth`, `limit`, `cursor` | Lists indexed sections in original order. Includes section IDs, depth, parent, parser coverage, and original bounds. Exact heading bytes and the parsed heading label appear when the source policy and complete notices permit excerpts. |
 | `rg` | `pattern`, `mode`, `case_sensitive`, `multiline`, `ids`, `context_lines`, `limit`, `cursor` | Searches verified original TXT in RFC and byte order. Returns match coordinates, source attribution, and original bytes where quoting is permitted. |
@@ -27,7 +27,10 @@ Mcp-Name: get
 An exact full-text page can be partial or empty when a work limit is
 reached. Follow any `next_cursor` with the same arguments. Search verifies
 original bytes for exact predicates and keeps pagination on the pinned
-generation. [Search coverage and budgets](search.md#coverage-pages-and-excerpts)
+generation. For queries containing `status::"VALUE"`, `coverage.unknown_metadata`
+counts evaluated RFCs with missing or blank status, even when other predicates
+determine the final result. A nonzero count adds `incomplete_metadata`.
+The field is omitted for legacy queries. [Search coverage and budgets](search.md#coverage-pages-and-excerpts)
 
 Arguments are JSON objects. The [exported schemas](../apps/schemas/tools.json) describe input fields and structured success and error output. A tool error uses `isError: true` with a stable code, message, and relevant recovery details. Protocol errors use the JSON-RPC contract for the pinned revision. Successful outputs report the generation and publication sequence as decimal strings. The MCP text block contains serialized JSON matching `structuredContent`.
 

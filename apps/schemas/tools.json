@@ -304,7 +304,7 @@
   },
   {
     "name": "search",
-    "description": "Search RFCs in RFC ID order, with optional original excerpts. Search advances toward the requested number of hits until a page or work limit is reached. Exact full-text matches verify original bytes. A partial page can contain zero hits. Follow any next_cursor with the same arguments.",
+    "description": "Search RFCs in RFC ID order, with optional original excerpts. Filter current RFC status using status::\"PROPOSED STANDARD\" (ASCII case-insensitive exact label). Search advances toward the requested number of hits until a page or work limit is reached. Exact full-text matches verify original bytes. A partial page can contain zero hits. Follow any next_cursor with the same arguments.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -336,6 +336,7 @@
                 "unknown": {"type": "integer", "minimum": 0},
                 "unknown_text": {"type": "integer", "minimum": 0},
                 "unknown_relationships": {"type": "integer", "minimum": 0},
+                "unknown_metadata": {"type": "integer", "minimum": 0},
                 "catalog_only": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
                 "snippets_omitted": {"type": "integer", "minimum": 0},
                 "warnings": {"type": "array", "items": {"type": "string"}}

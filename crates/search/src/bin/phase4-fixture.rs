@@ -41,10 +41,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let line = line?;
         let mut value: Value = serde_json::from_str(&line)?;
         let start = Instant::now();
-        let (result, original_bytes) =
+        let (result, original_bytes, original_opens) =
             if let Some(query) = value.get("explain").and_then(Value::as_str) {
                 (
                     Search::explain_fixture(query).await.map(|plan| json!(plan)),
+                    0,
                     0,
                 )
             } else {
@@ -53,13 +54,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|request| request.remove("force_spill"))
                     .is_some_and(|value| value.as_bool() == Some(true));
                 let request: SearchRequest = serde_json::from_value(value)?;
-                let (page, original_bytes) = search.measure_fixture(request, force_spill).await;
-                (page.map(|page| json!(page)), original_bytes)
+                let (page, original_bytes, original_opens) =
+                    search.measure_fixture(request, force_spill).await;
+                (page.map(|page| json!(page)), original_bytes, original_opens)
             };
         let elapsed_us = start.elapsed().as_micros();
         let response = match result {
             Ok(result) => {
-                json!({"result": result, "elapsed_us": elapsed_us, "original_bytes": original_bytes})
+                json!({"result": result, "elapsed_us": elapsed_us, "original_bytes": original_bytes, "original_opens": original_opens})
             }
             Err(error) => {
                 let span = match &error {

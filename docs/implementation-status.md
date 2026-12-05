@@ -2974,3 +2974,141 @@ feature behavior to deploy at this checkpoint.
 The probes completed their disposable project teardown. The task-specific
 image tags, isolated builder and temporary baseline bundle/evidence tree
 were removed after recording the sanitized results.
+
+## RFC status filtering checkpoints 1 and 2
+
+The metadata feature checkpoints build on the compatibility baseline
+`f7336fa2ef1dc923af03263235185118f65c53f4`. These are additive search
+checkpoints, not replacements for infrastructure Phases 1 and 2.
+
+### Checkpoint 1: grammar and fingerprints
+
+The RFC parser now accepts `status::"VALUE"` with a decoded 128-byte
+printable-ASCII limit, ASCII space trimming and ASCII uppercase
+canonicalization. It rejects malformed or blank labels with existing typed
+query errors and byte spans. Draft grammar is unchanged. The fingerprint
+uses new leaf tag 3 and a length-prefixed canonical label, retaining the
+existing domain, all other leaf tags and Boolean serialization.
+
+The focused all-feature search tests passed (24 tests, including the
+new parser, error-span and independently assembled fingerprint encoding
+tests). All 21 pre-feature fingerprint vectors and legacy cursor and
+selector tests passed. Equivalent normalized labels share a fingerprint;
+different labels and changed page arguments do not.
+
+### Checkpoint 2: executor, coverage and public contract
+
+Both native and hybrid predicates compare the generation member's nullable
+`current_status` with a bound label using the same C-collation SQL expression.
+No body or history join is added to metadata-only predicate evaluation; the
+legacy title-only fast path is preserved. Absent or blank status is UNKNOWN,
+including under negation. Status queries report an optional
+`coverage.unknown_metadata` count and `incomplete_metadata` warning (only for a
+nonzero count), separately from final UNKNOWN and incomplete text or relation
+facts. Legacy responses omit the field and retain their previous warning
+behavior.
+
+The Phase 4 fixture uses a synthetic catalog with different current labels
+and a supported second-generation publication changing RFC 102's label.
+Additional synthetic graph members are assigned null, empty, space-only,
+mixed-case, padded and unrecognized labels before their fixture generation
+is sealed. No sealed historical metadata is changed by these tests. Both
+Docker engines passed categorical equality, Boolean and masked-UNKNOWN
+coverage, native/hybrid parity, limit-one pagination and final tails,
+response and work-budget truncation, and zero original-open attempts and
+zero original-byte reads for metadata-only queries with snippets requested.
+A proposed-standard member with an incoming obsolescence edge remained a
+status match. The catalog-only member was excluded. The fresh and retained
+cursor queries observed their respective generation's current status,
+including rollback. Retained legacy native and hybrid cursor chains resumed
+in both directions between the pinned baseline fixture and current fixture
+with equal results. The independent 124-expression graph oracle also passed
+on both engines.
+
+### Observed performance and compatibility
+
+The 10,000-RFC search fixture was measured serially on each native Linux
+amd64 engine. The table reports the median of six timed first-page requests
+after one warmup; comparisons alternated the baseline and current driver
+against the same database.
+
+| Query | Rootful baseline / current (ms) | Rootless baseline / current (ms) |
+| --- | ---: | ---: |
+| `relation::references:1` | 23.50 / 22.63 | 22.44 / 21.64 |
+| `in::fulltext:'tailfixture'` | 29.95 / 29.18 | 29.07 / 28.16 |
+| `in::title:'graph node 18000'` | 820.45 / 828.17 | 873.56 / 836.08 |
+
+The five legacy complete-sequence comparisons also agreed on hits, coverage,
+warnings and catalog-only membership. New status-query medians and maxima
+were:
+
+| Query kind | Rootful median / max (ms) | Rootless median / max (ms) |
+| --- | ---: | ---: |
+| Status only | 18.94 / 20.39 | 16.59 / 17.60 |
+| Status and title | 22.25 / 22.93 | 20.92 / 22.01 |
+| Status and relation | 30.99 / 32.12 | 27.48 / 27.84 |
+
+The status-only and title variants used numeric lookahead and interval
+coverage; the relation variant evaluated all 10,000 members. The
+`EXPLAIN (ANALYZE, BUFFERS)` output showed a generation-filtered member
+scan, bounded selection and in-memory coverage aggregation, with no
+original-source or text-index joins for status-only queries. The status-only
+plan on rootful Docker evaluated 10,000 pinned members and excluded 33
+members of other generations at the scan filter. No measured material
+legacy regression or need for a status index was established by these
+representative fixture runs. This is not a production throughput gate.
+
+### Local qualification
+
+The existing locked Cargo cache supported the frozen workspace gate
+(98 test passes), all-feature Clippy with warnings denied, all-feature tests
+(98 passes), the HTTP smoke (258 deterministic mutations) and the
+documentation-link check. No dependency, storage schema, role, index or
+corpus rebuild is needed. The exported RFC search schema admits the
+optional coverage count; Draft tool contracts and direct number selection
+remain unchanged.
+
+A preliminary candidate build was discarded before qualification because a
+Cargo cache shared with the baseline did not recompile changed sources.
+The baseline and candidate were then built with isolated Buildx builders.
+The candidate bundle contains the feature working tree based on the
+baseline revision, not the unmodified baseline source. The same bundle
+checksum and all seven image IDs were verified when loading it into
+rootless Docker. The pinned pre-change search fixture image identity
+was independently checked on both engines.
+
+| Image target | Local image ID (SHA-256) |
+| --- | --- |
+| Serve | `2d6bdc2df6f1e72a5a860c6bdd24c422a60732f32eb73b2ba2a49e66ddc89b3b` |
+| Sync | `a54110ad704a8d35ef777f82a875b7d79be7bd45489b485e226f32da3624918c` |
+| Feed | `f5a05afa4cbfa294cd8bbb8d1a91ebcc214f389b5326d7e745bebc5540b87aee` |
+| Phase 0 fixtures | `840ec0c446850e875831ac6cec899be4b19480fe85826f75729fa51ec70f6a0a` |
+| Publication fixture | `d553ad5458c950edb8f2049c4425b4b417907b4bf49d8aadf6f052bd23a57d55` |
+| Search fixture | `52d19def2046bc200f48e3c3db0b364cfe1208aace5a74f4789ac413520e454f` |
+| Draft fixture | `5c5f0ff24798eb3f8a5210e1e0fa342864f8cf55db5cb8e6a4a3486baf211c19` |
+
+Candidate bundle SHA-256:
+`477499ee582c78426636d45791245edce2e360b67404306975c576beebc4b14e`.
+These are local identities, not published registry digests. The baseline
+fixture's Buildx manifest digest is
+`52510d84dafdebe7f994a8ad6dfa7d63b7a074b1b63de9d1813ad0e1b36256`.
+
+| Existing Compose gate | Rootful | Rootless | Observed result |
+| --- | --- | --- | --- |
+| Phase 0 | Passed | Passed | MCP wire, service isolation, TLS, role permissions and worker confinement. |
+| Phase 4 | Passed | Passed | New status semantics, nullable metadata coverage, generation pinning, original-access counters, pagination and cross-image cursor and performance comparisons. |
+| Phase 5 | Passed | Passed | Public schema and status filtering, legacy response shape, excerpt and internal-search restrictions, rights-epoch invalidation and existing byte/read contracts. |
+| Phase 13 | Passed | Passed | Reviewed Draft tools and schemas, rejection of the RFC status DSL, existing authorization and cursors. |
+
+All eight selected Compose probes passed. Source review confirmed user
+labels are bound parameters in both executors, no new storage or write
+privileges are used, and existing exact-search authorization, snippet
+witnesses and generation/rights fences are retained. Full Phase 8 restore
+and Minikube qualification were deferred by scope; hosted CI, ARM64,
+production throughput, and live RFC 10024 were not tested. No release,
+production ingestion or public Draft activation is authorized by this
+checkpoint. Direct numbered-section retrieval remains deferred.
+
+All disposable projects completed teardown. The task-specific image tags,
+two isolated builders and temporary source/bundle/evidence directory were
+removed after recording the sanitized results.

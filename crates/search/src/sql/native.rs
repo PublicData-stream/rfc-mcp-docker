@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use tokio_postgres::Transaction;
 
-use super::{Evaluation, Parameter, Plan};
+use super::{Evaluation, Parameter, Plan, write_status};
 use crate::{
     SearchError,
     query::{Direction, Family, Field, Match, Predicate},
@@ -152,14 +152,16 @@ const EVALUATED_COVERAGE: &str = ",
         SELECT width_bucket(rfc_id::bigint-1, ids) AS bucket,
             count(*) AS evaluated, count(*) FILTER (WHERE matches IS NULL) AS unknown,
             count(*) FILTER (WHERE unknown_text) AS unknown_text,
-            count(*) FILTER (WHERE unknown_relationships) AS unknown_relationships
+            count(*) FILTER (WHERE unknown_relationships) AS unknown_relationships,
+            count(*) FILTER (WHERE unknown_metadata) AS unknown_metadata
         FROM evaluated CROSS JOIN boundaries GROUP BY 1
     )";
 
 const TITLE_COVERAGE: &str = ",
     coverage AS (
         SELECT width_bucket(m.rfc_id::bigint-1, ids) AS bucket, count(*) AS evaluated,
-            0::bigint AS unknown, 0::bigint AS unknown_text, 0::bigint AS unknown_relationships
+            0::bigint AS unknown, 0::bigint AS unknown_text, 0::bigint AS unknown_relationships,
+            0::bigint AS unknown_metadata
         FROM rfc.generation_documents m CROSS JOIN boundaries
         WHERE m.generation_id=$1 AND m.rfc_id>$2::integer
           AND m.rfc_id<=coalesce(ids[($3::bigint+1)::integer]::integer,2147483647)
@@ -167,7 +169,7 @@ const TITLE_COVERAGE: &str = ",
     )";
 
 const RETURN_INTERVALS: &str = "
-    SELECT k.rfc_id::integer,k.predicates,c.evaluated,c.unknown,c.unknown_text,c.unknown_relationships
+    SELECT k.rfc_id::integer,k.predicates,c.evaluated,c.unknown,c.unknown_text,c.unknown_relationships,c.unknown_metadata
     FROM coverage c LEFT JOIN candidates k USING (bucket)
     ORDER BY c.bucket";
 
@@ -183,6 +185,7 @@ impl Plan {
         let mut title_exact = false;
         let mut title_terms = false;
         let mut obsolescence = false;
+        let status = self.has_status();
         for (index, leaf) in self.leaves.iter().enumerate() {
             let slot = (index + 1) as i32;
             match &leaf.predicate {
@@ -208,15 +211,19 @@ impl Plan {
                     relation_flags.push(kind + 5 * i32::from(*direction == Direction::Incoming));
                 }
                 Predicate::Obsoleted(_) => obsolescence = true,
+                Predicate::Status(_) => {}
                 Predicate::Text(Field::Fulltext, Match::Exact, _) => unreachable!(),
             }
         }
         let fulltext = !lexemes.is_empty();
         let relationships = !relation_slots.is_empty();
-        if !fulltext && !relationships && !obsolescence {
+        if !fulltext && !relationships && !obsolescence && !status {
             return self.compile_titles(title_terms);
         }
 
+        if status {
+            sql.push_str(",m.current_status");
+        }
         if title_exact {
             sql.push_str(",m.title");
         }
@@ -276,6 +283,7 @@ impl Plan {
 
         let mut text_unknown = Vec::new();
         let mut relationship_unknown = Vec::new();
+        let mut metadata_unknown = Vec::new();
         sql.push_str(",f AS (SELECT m.rfc_id,ARRAY[");
         for (index, leaf) in self.leaves.iter().enumerate() {
             let slot = index + 1;
@@ -296,6 +304,12 @@ impl Plan {
                         }
                         (Field::Fulltext, Match::Exact) => unreachable!(),
                     }
+                }
+                Predicate::Status(label) => {
+                    metadata_unknown.push(unknown);
+                    let parameter = params.len() + 5;
+                    params.push(Parameter::Literal(label.clone()));
+                    write_status(&mut sql, parameter);
                 }
                 Predicate::Relation(family, direction, _) => {
                     relationship_unknown.push(unknown);
@@ -339,10 +353,11 @@ impl Plan {
         write!(
             sql,
             "),evaluated AS MATERIALIZED (SELECT f.*,{} AS matches,
-            ({}) AS unknown_text,({}) AS unknown_relationships",
+            ({}) AS unknown_text,({}) AS unknown_relationships,({}) AS unknown_metadata",
             self.expression,
             unknown_sql(&text_unknown),
-            unknown_sql(&relationship_unknown)
+            unknown_sql(&relationship_unknown),
+            unknown_sql(&metadata_unknown)
         )
         .unwrap();
         sql.push_str(CANDIDATE_COVERAGE);

@@ -5,6 +5,7 @@ use std::{fmt, ops::Range};
 
 const QUERY_BYTES: usize = 8192;
 const LITERAL_BYTES: usize = 4096;
+const STATUS_BYTES: usize = 128;
 const NODES: usize = 128;
 const DEPTH: usize = 16;
 
@@ -40,6 +41,7 @@ pub enum Predicate {
     Text(Field, Match, String),
     Relation(Family, Direction, RfcNumber),
     Obsoleted(bool),
+    Status(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -348,7 +350,7 @@ impl Parser<'_, Predicate> {
     fn rfc_predicate(&mut self) -> Result<Expr, QueryError> {
         let (prefix, start) = self.take();
         match prefix {
-            Token::Word("in" | "relation" | "is" | "depend") => {}
+            Token::Word("in" | "relation" | "is" | "depend" | "status") => {}
             Token::Word(_) if self.peek().0 == Token::DoubleColon => {
                 return Err(QueryError::new(
                     "unknown_query_field",
@@ -369,6 +371,38 @@ impl Parser<'_, Predicate> {
             Token::DoubleColon,
             "Expected :: after the predicate namespace",
         )?;
+        if prefix == Token::Word("status") {
+            let (value, span) = self.take();
+            let Token::Literal(Match::Exact, value) = value else {
+                return Err(QueryError::new(
+                    SYNTAX,
+                    "Expected a double-quoted status label",
+                    span,
+                ));
+            };
+            if value.len() > STATUS_BYTES {
+                return Err(QueryError::new(
+                    COMPLEX,
+                    "Decoded status exceeds 128 bytes",
+                    span,
+                ));
+            }
+            if !value.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+                return Err(QueryError::new(
+                    SYNTAX,
+                    "Status must contain printable ASCII",
+                    span,
+                ));
+            }
+            let value = value.trim_matches(' ');
+            if value.is_empty() {
+                return Err(QueryError::new(SYNTAX, "Status cannot be blank", span));
+            }
+            return Ok(Expr::Predicate(
+                Predicate::Status(value.to_ascii_uppercase()),
+                start.start..span.end,
+            ));
+        }
         let (name, span) = self.take();
         let Token::Word(name) = name else {
             return Err(QueryError::new(SYNTAX, "Expected a predicate name", span));
@@ -571,6 +605,61 @@ mod tests {
         );
         assert!(parse("!!is::obsoleted:false").is_ok());
         assert!(parse("relation::references:2147483647").is_ok());
+    }
+
+    #[test]
+    fn status_normalizes_only_ascii_case_and_surrounding_spaces() {
+        for (query, expected) in [
+            (r#"status::" Proposed Standard ""#, "PROPOSED STANDARD"),
+            (r#"status :: "proposed  standard""#, "PROPOSED  STANDARD"),
+            (r#"status::"future %_ label""#, "FUTURE %_ LABEL"),
+            (r#"status::"a\"b\\c""#, "A\"B\\C"),
+        ] {
+            assert_eq!(
+                parse(query).unwrap(),
+                Expr::Predicate(Predicate::Status(expected.into()), 0..query.len())
+            );
+        }
+        let query =
+            r#"status::"a" OR !status::"b" AND (in::title:'TLS' OR relation::references:8446)"#;
+        let Expr::Or(parts) = parse(query).unwrap() else {
+            panic!("expected OR")
+        };
+        assert!(matches!(&parts[0], Expr::Predicate(Predicate::Status(label), _) if label == "A"));
+        assert!(
+            matches!(&parts[1], Expr::And(children) if matches!(&children[0], Expr::Not(_)) && matches!(&children[1], Expr::Or(_)))
+        );
+        assert!(parse(&format!("status::\"{}\"", "a".repeat(128))).is_ok());
+        for query in [r#"status::"a""#, r#"in::title:"TLS" AND status::"a""#] {
+            assert!(parse_draft(query).is_err());
+        }
+    }
+
+    #[test]
+    fn status_errors_preserve_byte_spans_and_limits() {
+        for (query, span) in [
+            ("status::", 8..8),
+            ("status::a", 8..9),
+            ("status::'a'", 8..11),
+            ("status::\"\"", 8..10),
+            ("status::\"  \"", 8..12),
+            ("status::\"é\"", 8..12),
+            ("status::\"a\\t\"", 8..13),
+            ("status::\"a\x7f\"", 8..12),
+            ("status::\"a", 8..10),
+        ] {
+            let error = parse(query).unwrap_err();
+            assert_eq!((error.code, error.span), (SYNTAX, span), "{query}");
+        }
+        let query = format!("status::\"{}\"", " ".repeat(129));
+        let error = parse(&query).unwrap_err();
+        assert_eq!((error.code, error.span), (COMPLEX, 8..query.len()));
+        assert_eq!(
+            parse(&[r#"status::"a""#; 65].join(" OR "))
+                .unwrap_err()
+                .code,
+            COMPLEX
+        );
     }
 
     #[test]

@@ -114,6 +114,7 @@ def check(project, client, first, second, second_original):
     assert call("draft_list", related_rfc=9000)["items"][0]["work_in_progress"]
     call("draft_get", id=EXTRA[0], _error="draft_not_found")
     call("draft_get", id=EXTRA[1], _error="source_unavailable")
+    client.call("draft_search", query='status::"PROPOSED STANDARD"', _error="invalid_query_syntax")
     missing = call("draft_search", query='!in::fulltext:"not there"', series=EXTRA[1][:-3])
     assert not missing["items"] and missing["unknown"] == 1
     exact = call("draft_search", query='in::fulltext:"évidence"', include_snippets=True)

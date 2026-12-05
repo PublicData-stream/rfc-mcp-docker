@@ -378,6 +378,13 @@ def read_tests(client, project, sources):
     search = client.call("search", query='in::fulltext:"TLS"', include_snippets=True)[0]
     snippet = next(hit for hit in search["hits"] if hit["id"] == 102)["excerpts"][0]
     assert bytes_from(snippet) == EXCERPT[snippet["start_byte"]:snippet["end_byte"]]
+    status = client.call("search", query='status::" informational " AND in::title:"TLS excerpt fixture"',
+                         include_snippets=True)[0]
+    assert [hit["id"] for hit in status["hits"]] == [102]
+    assert status["coverage"]["unknown_metadata"] == 0 and not status["notice_groups"]
+    assert "excerpts" not in status["hits"][0]
+    assert "unknown_metadata" not in search["coverage"]
+    client.call("search", query="status::'INFORMATIONAL'", _error="invalid_query_syntax")
     syntax, _ = client.call("search", query="in::title:'unclosed", _error="invalid_query_syntax")
     assert len(syntax["span"]) == 2
     print("Original-byte identity, sections, policy gating, UTF-8 boundaries, and search snippets passed", flush=True)
@@ -607,6 +614,9 @@ def policy_revocation(project, client, retained):
     search_query = "in::fulltext:'TLS'"
     search_cursor = client.call("search", query=search_query, limit=1)[0]["next_cursor"]
     assert search_cursor
+    status_query = 'status::"INFORMATIONAL"'
+    status_cursor = client.call("search", query=status_query, limit=1)[0]["next_cursor"]
+    assert status_cursor
 
     # Hold the writer fence until the HTTP response is waiting at its final
     # authorization check. The reader has already selected the original.
@@ -641,6 +651,7 @@ def policy_revocation(project, client, retained):
                 sql.stdin = None
                 _, errors = sql.communicate(timeout=12)
                 assert sql.returncode == 0, errors
+    client.call("search", query=status_query, limit=1, cursor=status_cursor, _error="cursor_expired")
     client.call("get", id=105, cursor=cursor, _error="cursor_expired")
     client.call("get", id=105, _error="source_policy_restricted")
     assert client.call("get", id=2119)[0]["original"]
@@ -655,6 +666,18 @@ def policy_revocation(project, client, retained):
         assert f"rights epoch {epoch + 1}" in subprocess.check_output(command, env=project.env, text=True, timeout=30)
         result = client.call("rg", pattern="TLS", ids=[108])[0]
         native = client.call("search", query="in::fulltext:'TLS'", include_snippets=True)[0]
+        status_only = client.call("search", query=status_query + ' AND in::title:"Raw ripgrep fixture"',
+                                  include_snippets=True)[0]
+        assert [hit["id"] for hit in status_only["hits"]] == [108]
+        assert not status_only["notice_groups"]
+        for literal in ("in::fulltext:'TLS'", 'in::fulltext:"TLS"'):
+            mixed = client.call("search", query=status_query + ' AND in::title:"Raw ripgrep fixture" AND ' + literal,
+                                include_snippets=True)[0]
+            if operation == "excerpt":
+                assert [hit["id"] for hit in mixed["hits"]] == [108] and not mixed["notice_groups"]
+            else:
+                assert not mixed["hits"] and mixed["coverage"]["unknown_text"] > 0
+
         if operation == "excerpt":
             assert result["scan_complete"] and result["matches"]
             assert all(hit["content_omitted_reason"] == "source_policy_restricted" for hit in result["matches"])

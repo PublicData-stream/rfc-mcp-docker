@@ -210,6 +210,11 @@ impl Plan {
                     bytes.extend_from_slice(&target.get().to_be_bytes());
                 }
                 Predicate::Obsoleted(value) => bytes.extend_from_slice(&[2, (*value).into()]),
+                Predicate::Status(label) => {
+                    bytes.push(3);
+                    bytes.extend_from_slice(&(label.len() as u32).to_be_bytes());
+                    bytes.extend_from_slice(label.as_bytes());
+                }
             }
         }
         BlobDigest::hash(&bytes).to_string()
@@ -259,6 +264,12 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    pub fn has_status(&self) -> bool {
+        self.leaves
+            .iter()
+            .any(|leaf| matches!(leaf.predicate, Predicate::Status(_)))
     }
 
     pub fn strategy(&self) -> Strategy {
@@ -324,6 +335,10 @@ impl Plan {
                                 AND lexeme.lexeme=term.lexeme COLLATE pg_catalog.\"C\"))
                         THEN true WHEN d.indexing_state='complete' THEN false END END)").unwrap();
                 }
+                Predicate::Status(label) => {
+                    params.push(Parameter::Literal(label.clone()));
+                    write_status(&mut sql, parameter);
+                }
                 Predicate::Relation(family, direction, target) => {
                     params.push(Parameter::Rfc(i32::try_from(target.get()).unwrap()));
                     write_relation(&mut sql, *family, *direction, parameter);
@@ -358,6 +373,11 @@ impl Plan {
         sql.push_str(" AS matches FROM f ORDER BY f.rfc_id");
         Evaluation { sql, params }
     }
+}
+
+// Both executors use the same nullable, ASCII-only categorical comparison.
+fn write_status(sql: &mut String, parameter: usize) {
+    write!(sql, "(NULLIF(pg_catalog.upper(pg_catalog.btrim(m.current_status,' ') COLLATE pg_catalog.\"C\"),'') = ${parameter}::text COLLATE pg_catalog.\"C\")").unwrap();
 }
 
 fn write_relation(sql: &mut String, family: Family, direction: Direction, parameter: usize) {
@@ -488,6 +508,50 @@ mod tests {
         assert_eq!(hash, second.fingerprint(20, false));
         assert_ne!(hash, second.fingerprint(21, false));
         assert_ne!(hash, second.fingerprint(20, true));
+    }
+
+    #[test]
+    fn status_fingerprint_encoding_and_bound_parameters() {
+        let plan = |query| Plan::new(parse(query).unwrap());
+        let first = plan(r#"status::" Proposed Standard ""#);
+        let label = b"PROPOSED STANDARD";
+        let expression = b"f.predicates[1]";
+        let mut bytes = b"rfc-search-arguments-v1\0".to_vec();
+        bytes.extend_from_slice(&20_u16.to_be_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(expression.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(expression);
+        bytes.push(3);
+        bytes.extend_from_slice(&(label.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(label);
+        let hash = first.fingerprint(20, false);
+        assert_eq!(hash, BlobDigest::hash(&bytes).to_string());
+        assert_eq!(
+            hash,
+            plan(r#"(status::"proposed standard")"#).fingerprint(20, false)
+        );
+        assert_ne!(
+            hash,
+            plan(r#"status::"PROPOSED  STANDARD""#).fingerprint(20, false)
+        );
+        assert_ne!(
+            hash,
+            plan(r#"in::title:"PROPOSED STANDARD""#).fingerprint(20, false)
+        );
+        assert_ne!(hash, first.fingerprint(21, false));
+        assert_ne!(hash, first.fingerprint(20, true));
+        let duplicate = plan(r#"status::"a" OR status::" A ""#);
+        assert_eq!(duplicate.leaves.len(), 1);
+        assert!(duplicate.exact.is_empty());
+
+        let categorical = plan(r#"status::"X %_ ' LABEL" AND in::title:"TLS""#);
+        for evaluation in [categorical.compile(), categorical.compile_native()] {
+            assert!(!evaluation.sql.contains("X %_ ' LABEL"));
+            assert!(evaluation.sql.contains("m.current_status"));
+            assert!(
+                matches!(&evaluation.params[0], Parameter::Literal(value) if value == "X %_ ' LABEL")
+            );
+        }
     }
 
     #[test]
