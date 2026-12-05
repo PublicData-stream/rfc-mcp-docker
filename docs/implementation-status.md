@@ -3112,3 +3112,107 @@ checkpoint. Direct numbered-section retrieval remains deferred.
 All disposable projects completed teardown. The task-specific image tags,
 two isolated builders and temporary source/bundle/evidence directory were
 removed after recording the sanitized results.
+
+## RFC numbered-section retrieval checkpoint 3
+
+This checkpoint extends the completed RFC status-filter work at
+`99b991970a496e1c88440285a91637517bcd8b0d` with the direct
+`get.section_number` selector. It is not a replacement for infrastructure
+Phase 3.
+
+### Implementation and compatibility
+
+- RFC `get` accepts exact indexed numeric and appendix labels, for example
+  `{"id":10024,"section_number":"4.1"}`. The 1–256 ASCII-byte grammar
+  allows up to sixteen components and preserves leading zeros. The public
+  input schema and runtime reject malformed labels and all six pairs of
+  conflicting selectors.
+- The bound equality lookup uses C collation, the guarded document version,
+  ordinal order, and at most ten candidate rows. Missing and ambiguous
+  indexed matches use the existing typed errors. The normal parser can
+  discard duplicate numbered headings and report partial coverage; absence
+  from the index does not establish absence from original TXT.
+- The selector shares the existing byte-range, excerpt authorization,
+  original digest verification, notice, encoding, pagination, response
+  fitting, and rights-epoch paths. It has a distinct serialized selector
+  fingerprint while retaining the four legacy selector encodings and v2
+  document cursor payload. Continuations keep their saved range and version.
+- No dependency, storage schema 20 migration, role grant, corpus rebuild,
+  re-ingestion, production Sync change, or Draft tool change is required.
+  A compatible Serve replacement enables the feature. Existing cursor keys
+  and retained generations remain necessary for cursor compatibility.
+
+### Observed local qualification
+
+The locked dependency fetch, `scripts/phase0/check-rust.sh` (99 test
+passes including document tests), frozen all-target/all-feature Clippy
+with warnings denied, frozen all-feature tests (99 passes),
+`scripts/phase8/http-smoke.py` (258 deterministic HTTP mutations),
+standalone JSON Schema validation and `scripts/ci/check-doc-links.py`
+passed.
+
+The native Linux amd64 candidate bundle was built using a dedicated Buildx
+builder from the feature working tree based on `99b9919`. Its runtime
+changes are in signed commit `31c865e897e452bc0cfe68f64c8cdf815942fc21`.
+The immutable baseline Serve image was built separately from the clean
+`99b9919` checkout with a separate builder. The initial candidate load
+correctly refused the recorded base revision after the local feature commit
+advanced HEAD; replaying the loader from the recorded base checkout
+validated the unchanged archive checksum and all eight image IDs before
+rootless qualification. Both engines reported the same baseline image ID.
+
+| Image target | Local image ID (SHA-256) |
+| --- | --- |
+| serve | `41789d67f73d636ef6456066ddcb70a7f1727fbdf41f88e1228ea0fb3f07ad6c` |
+| sync | `eca4d16d58b85be45bfa9848ffd790638a3060de6cd3d2aaac6dd17613b79915` |
+| feed | `29a9a2f8b0b146d338ea285b48a078402e78586e7d5d74c30fad0296d2e7baea` |
+| fixtures | `4b5709338f741ff75e42266786063a747aab8dd9e4201a4b3fd74e2e428d6317` |
+| maintenance | `6a772d783ce8c860ae55c521226ab244578c0a52b1e3c2318e7c178fb91d02d7` |
+| publication-fixture | `332ee9ee378c8e38d189f875d2d051ee04763dfeaa0feb10adf451fec6ec8f1e` |
+| search-fixture | `b95e14b030df0277aeb8ac2260cdf0fe05a9a4c64d2415dc631819c64158ba87` |
+| draft-fixture | `305f88219f185aa25a66bb9f3de9f38f9e35abe4b3fee5e73417a9c003c162f7` |
+| Pre-change Serve | `e957dc094c8e451d19c6f587ca01593401c126a450aeff8af9f95a0844b2561f` |
+
+Candidate bundle SHA-256:
+`70100a9727cfc811e983aff2fe1b63ede5f46b3758a20a671a67d95435e75bc5`.
+Baseline archive SHA-256:
+`620eb6061ad9eb9ee8a45bf94c26bcb2e15bbe14a0059c4c74e4c137d9c6ab10`.
+These are local image identities, not registry publication digests.
+
+The existing integration runners ran sequentially on Docker Engine
+29.10.1 and Compose v5.8.1 with the verified preloaded images.
+
+| Repository gate | Rootful | Rootless | Observed result |
+| --- | --- | --- | --- |
+| Phase 0 | Passed | Passed | MCP wire, PostgreSQL TLS, least privilege, Landlock ABI 11 and seccomp. |
+| Phase 4 | Passed | Passed | Actual PostgreSQL lookup on unsealed synthetic rows: exact spelling, zero/one/multiple matches, version isolation and ordinal-bounded ambiguity; existing status and text search coverage and graph oracle. |
+| Phase 5 | Passed | Passed | Schema/runtime parity, numbered and appendix byte equivalence, partial and unavailable index coverage, range permission denials, missing and same-length corrupt original rejection, pagination, publication, rollback, retirement, rights-epoch fencing and bidirectional cross-image replay. |
+| Phase 8 | Passed | Passed | Paired restore verified 17 blobs, 814 ranges and three manifests per run; whole-document and numbered-section reads agreed before and after restore, with two readable generations, pointer/sequence 2/2 and rights epoch 1. |
+| Phase 13 | Passed | Passed | Unchanged six reviewed Draft tools, schema snapshots, explicit rejection of `draft_get.section_number`, scoped rights and pinned continuations. |
+
+Phase 5 used a fifteen-member fixture corpus, including explicitly
+synthetic numeric, appendix, partial-index and binary RFC fixtures with
+test-only grants. The parent/child reads agreed with `table`, section IDs,
+original slices, and notices in text and base64 formats. A second published
+generation changed the synthetic original and its section offsets; the
+retained cursor continued using the old version and range. Both engines
+resumed whole, section-ID, heading, and range cursor chains from pre-change
+Serve on candidate Serve and vice versa, comparing complete reassembled
+bytes and page metadata on the same retained generation and key. Explicit
+number selection remained unsupported by the old image, as expected.
+
+Static review confirmed the new selector uses the existing guarded read
+path, bound SQL, bounded candidate results, original verification and rights
+checks. The unsealed-row lookup driver is compiled only with the private
+Phase 4 fixture feature and is not exposed through the MCP dispatcher.
+No new runtime permission or storage change was introduced.
+
+All ten selected Compose gates passed. Minikube, hosted CI and ARM64,
+production throughput, live RFC 10024 retrieval, image publication, and
+deployment were not run or authorized by this checkpoint. The RFC 10024
+example describes the public syntax, not a live-source acceptance result.
+
+The task's disposable Compose projects completed teardown. Its image tags,
+two Buildx builders, temporary checkouts, archives and raw evidence were
+removed after recording these sanitized results. Unrelated existing
+Docker resources were left untouched.

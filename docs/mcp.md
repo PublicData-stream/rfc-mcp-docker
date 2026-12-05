@@ -21,7 +21,7 @@ Mcp-Name: get
 | `list` | `limit`, `cursor`, `sort` | Lists published members with original TXT. Default order is `id_asc`. Use `id_desc` for descending order. Coverage reports the catalog-only count when known. |
 | `search` | `query`, `limit`, `cursor`, `include_snippets` | Uses the [RFC search DSL](search.md), including [current RFC status filtering](search.md#current-rfc-status). PostgreSQL-native queries page by matching RFCs. Exact full-text predicates use bounded scans and may return empty pages with a cursor. Snippets carry original match offsets and notice bundles. |
 | `get` | `id`, `section_id`, `filter_section_text`, `section_number`, `range`, `max_bytes`, `cursor`, `format` | Retrieves whole TXT by default. Supply at most one selector. Heading text matches the parser's heading exactly, including case. Section numbers match indexed labels exactly. Ambiguous matches return candidate IDs. Section slices include descendants. |
-| `table` | `id`, `max_depth`, `limit`, `cursor` | Lists indexed sections in original order. Includes section IDs, depth, parent, parser coverage, and original bounds. Exact heading bytes and the parsed heading label appear when the source policy and complete notices permit excerpts. |
+| `table` | `id`, `max_depth`, `limit`, `cursor` | Lists indexed sections in original order. Includes section IDs, indexed display numbers, depth, parent, parser coverage, and original bounds. Exact heading bytes and the parsed heading label appear when the source policy and complete notices permit excerpts. |
 | `rg` | `pattern`, `mode`, `case_sensitive`, `multiline`, `ids`, `context_lines`, `limit`, `cursor` | Searches verified original TXT in RFC and byte order. Returns match coordinates, source attribution, and original bytes where quoting is permitted. |
 
 An exact full-text page can be partial or empty when a work limit is
@@ -35,6 +35,35 @@ The field is omitted for legacy queries. [Search coverage and budgets](search.md
 Arguments are JSON objects. The [exported schemas](../apps/schemas/tools.json) describe input fields and structured success and error output. A tool error uses `isError: true` with a stable code, message, and relevant recovery details. Protocol errors use the JSON-RPC contract for the pinned revision. Successful outputs report the generation and publication sequence as decimal strings. The MCP text block contains serialized JSON matching `structuredContent`.
 
 `list`, `search`, and `table` default to 20 entries and accept 1–100. Send the same normalized arguments when resuming those tools. For `get`, send the same `id` and the returned cursor. Repeated optional arguments must agree with the cursor. Cursors expire within 30 minutes and refer to the original generation. Start a fresh request after `cursor_expired` or `generation_unavailable`.
+
+`rg` defaults to case-sensitive single-line regex, zero context lines, and
+20 matches. Use `mode: "literal"` for a fixed string and `multiline: true`
+to allow native ripgrep multiline matches. Patterns accept up to 2,048
+UTF-8 bytes, context accepts 0–5 lines, and the limit accepts 1–100
+matches. Omit `ids` to search across the corpus. An explicit list accepts
+up to 100 RFC numbers. Continue with the same normalized arguments and the
+returned cursor. A resumed document is evaluated from byte zero.
+
+Each occurrence includes the official `filename`, one-based `line_number`
+and `end_line_number`, and a zero-based half-open `match_range`. The end
+line is the last line occupied by the match. A zero-width match uses its
+start line. On a text-bearing result, `start_byte` and `end_byte` bound
+the bytes actually included. Context can be shortened to fit the grant and
+response budget. Non-UTF-8 excerpts use base64. A metadata-only hit carries
+`content_omitted_reason` and the official source URL. A single notice group
+per RFC per page holds source attribution and the applicable conditions for
+the excerpts included. The richer match schema is returned by default,
+including for existing calls. Strict clients should load the current schema.
+
+`scan_complete` is true when the scan reaches the end of the selected scope
+with complete coverage. Metadata-only hits count toward coverage.
+The `omitted` array identifies originals the scan skipped on this page.
+An omission keeps coverage incomplete across continuation pages. An
+incomplete scan can end with `truncation_reason: "source_coverage"` and a null
+`next_cursor`. Follow `next_cursor` when present to continue a scan stopped by
+a page limit or budget. Each page evaluates up to 128 originals and charges
+up to 32 MiB toward `source_bytes_charged`, including scans that stop early.
+A failed worker confinement check yields `sandbox_unavailable`.
 
 ### Direct numbered sections
 
@@ -71,36 +100,6 @@ identifies the same byte range. The original generation, selection and
 rights epoch remain pinned. Existing selector cursors retain their
 encoding. Numbered lookup needs a compatible Serve image but no storage
 migration or re-ingestion.
-
-
-`rg` defaults to case-sensitive single-line regex, zero context lines, and
-20 matches. Use `mode: "literal"` for a fixed string and `multiline: true`
-to allow native ripgrep multiline matches. Patterns accept up to 2,048
-UTF-8 bytes, context accepts 0–5 lines, and the limit accepts 1–100
-matches. Omit `ids` to search across the corpus. An explicit list accepts
-up to 100 RFC numbers. Continue with the same normalized arguments and the
-returned cursor. A resumed document is evaluated from byte zero.
-
-Each occurrence includes the official `filename`, one-based `line_number`
-and `end_line_number`, and a zero-based half-open `match_range`. The end
-line is the last line occupied by the match. A zero-width match uses its
-start line. On a text-bearing result, `start_byte` and `end_byte` bound
-the bytes actually included. Context can be shortened to fit the grant and
-response budget. Non-UTF-8 excerpts use base64. A metadata-only hit carries
-`content_omitted_reason` and the official source URL. A single notice group
-per RFC per page holds source attribution and the applicable conditions for
-the excerpts included. The richer match schema is returned by default,
-including for existing calls. Strict clients should load the current schema.
-
-`scan_complete` is true when the scan reaches the end of the selected scope
-with complete coverage. Metadata-only hits count toward coverage.
-The `omitted` array identifies originals the scan skipped on this page.
-An omission keeps coverage incomplete across continuation pages. An
-incomplete scan can end with `truncation_reason: "source_coverage"` and a null
-`next_cursor`. Follow `next_cursor` when present to continue a scan stopped by
-a page limit or budget. Each page evaluates up to 128 originals and charges
-up to 32 MiB toward `source_bytes_charged`, including scans that stop early.
-A failed worker confinement check yields `sandbox_unavailable`.
 
 ## Original bytes and notices
 

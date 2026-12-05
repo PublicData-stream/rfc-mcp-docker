@@ -101,7 +101,12 @@ def reads(client):
     tools = client.rpc("tools/list")[0]["tools"]
     assert [tool["name"] for tool in tools] == ["rg", "list", "search", "get", "table"]
     client.schemas = {tool["name"]: phase5.Draft202012Validator(tool["outputSchema"]) for tool in tools}
-    return {name: without_cursors(client.call(name, **options)[0]) for name, options in TOOLS}
+    result = {name: without_cursors(client.call(name, **options)[0]) for name, options in TOOLS}
+    section = client.call("get", id=102, section_number="1")[0]
+    row = next(row for row in client.call("table", id=102)[0]["sections"] if row["number"] == "1")
+    assert section == client.call("get", id=102, section_id=row["section_id"])[0]
+    result["get.section_number"] = without_cursors(section)
+    return result
 
 
 def compatibility(stack):

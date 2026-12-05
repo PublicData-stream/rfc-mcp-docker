@@ -146,6 +146,10 @@ def check(project, client, first, second, second_original):
     assert page["delivery"]["original"]["start_byte"] == 9
     table = call("draft_table", id=second)
     assert table["sections"], table
+    draft_get = next(tool for tool in tools if tool["name"] == "draft_get")
+    assert not PHASE5.Draft202012Validator(draft_get["inputSchema"]).is_valid(
+        {"id": second, "section_number": "1"})
+    call("draft_get", id=second, section_number="1", _error="invalid_arguments")
     section = call("draft_get", id=second, section_id=table["sections"][0]["section_id"])
     assert "évidence" in section["delivery"]["original"]["content"]
     regex = call("draft_rg", pattern="draft-test", ids=[first])

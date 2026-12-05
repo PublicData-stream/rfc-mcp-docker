@@ -495,7 +495,10 @@ def numbered_tests(client, project, sources):
     path = f"/mirror/blobs/blake3/{digest[:2]}/{digest}"
     admin = ("run", "--rm", "--no-deps", "volume-admin")
     try:
-        project.run(*admin, f"mv {path} {path}.saved; printf corrupt >{path}; chmod 0444 {path}")
+        project.run(*admin, f"mv {path} {path}.saved")
+        client.call("get", id=111, section_number="4", _error="source_unavailable")
+        project.run(*admin, f"cp {path}.saved {path}; chmod 0644 {path}; "
+                    f"printf X | dd of={path} bs=1 count=1 conv=notrunc 2>/dev/null; chmod 0444 {path}")
         client.call("get", id=111, section_number="4", _error="source_unavailable")
     finally:
         project.run(*admin, f"test ! -e {path}.saved || mv -f {path}.saved {path}")
@@ -693,11 +696,19 @@ def finish_legacy_chains(client, chains):
     output = []
     for selector, first in chains:
         pages, result = [], first
+        assembled = bytearray()
+        start, end = first["selection"]["start_byte"], first["selection"]["end_byte"]
         while True:
+            original = result["original"]
+            assert result["selection"] == first["selection"]
+            assert original["start_byte"] == start + len(assembled)
+            assembled.extend(bytes_from(original))
+            assert original["end_byte"] == start + len(assembled)
             pages.append({k:v for k,v in result.items() if k != "next_cursor"})
             if not result["next_cursor"]:
                 break
             result = client.call("get", id=102, max_bytes=8, cursor=result["next_cursor"], **selector)[0]
+        assert bytes(assembled) == EXCERPT[start:end]
         output.append(pages)
     return output
 
@@ -710,6 +721,9 @@ def publication(project, client, first, get_cursor, rg_page, numbered, sources, 
     old_chains = None
     if baseline_image:
         switch_serve(project, baseline_image)
+        baseline_get = next(t for t in client.rpc("tools/list")[0]["tools"] if t["name"] == "get")
+        assert "section_number" not in baseline_get["inputSchema"]["properties"]
+        client.call("get", id=111, section_number="4", _error="invalid_arguments")
         old_chains = legacy_chains(client)
         switch_serve(project)
         new_chains = legacy_chains(client)
