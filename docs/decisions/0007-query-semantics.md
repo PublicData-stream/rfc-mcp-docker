@@ -7,7 +7,10 @@ Use deterministic ICU `und` on the UTF-8 database for Unicode text behavior. Kee
 RFC `status::"VALUE"` is categorical rather than textual: compare the
 entire current status from the pinned generation, trimming ASCII spaces
 and folding ASCII case with deterministic C collation. Reject decoded
-labels over 128 bytes, blank labels, controls, non-ASCII, and single
-quotes. Missing or blank metadata is UNKNOWN; an explicit nonmatching
-label is FALSE. Metadata uncertainty has its own optional coverage count
-and warning. Preserve existing query fingerprints and cursor semantics.
+labels over 128 bytes, blank labels, controls, non-ASCII, and
+single-quoted literals. Preserve internal spaces and printable punctuation,
+and accept unrecognized nonempty labels. Missing or blank metadata is UNKNOWN; an explicit nonmatching
+label is FALSE. Metadata uncertainty has its own page-local
+`coverage.unknown_metadata` count (including masked UNKNOWN and zero)
+for status queries, with `incomplete_metadata` when nonzero. Legacy queries
+omit the new field. Preserve existing query fingerprints and cursor semantics.

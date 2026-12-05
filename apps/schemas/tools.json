@@ -304,7 +304,7 @@
   },
   {
     "name": "search",
-    "description": "Search RFCs in RFC ID order, with optional original excerpts. Filter current RFC status using status::\"PROPOSED STANDARD\" (ASCII case-insensitive exact label). Search advances toward the requested number of hits until a page or work limit is reached. Exact full-text matches verify original bytes. A partial page can contain zero hits. Follow any next_cursor with the same arguments.",
+    "description": "Search RFCs in RFC ID order, with optional original excerpts. Filter current RFC status using status::\"PROPOSED STANDARD\" (double-quoted, ASCII case-insensitive exact label; surrounding ASCII spaces trimmed, at most 128 decoded printable ASCII bytes). Search advances toward the requested number of hits until a page or work limit is reached. Exact full-text matches verify original bytes. A partial page can contain zero hits. Follow any next_cursor with the same arguments.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -336,7 +336,7 @@
                 "unknown": {"type": "integer", "minimum": 0},
                 "unknown_text": {"type": "integer", "minimum": 0},
                 "unknown_relationships": {"type": "integer", "minimum": 0},
-                "unknown_metadata": {"type": "integer", "minimum": 0},
+                "unknown_metadata": {"type": "integer", "minimum": 0, "description": "RFCs evaluated on this page with unknown status, including masked UNKNOWN. Present only for status queries; nonzero adds incomplete_metadata."},
                 "catalog_only": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
                 "snippets_omitted": {"type": "integer", "minimum": 0},
                 "warnings": {"type": "array", "items": {"type": "string"}}
@@ -501,14 +501,14 @@
   },
   {
     "name": "get",
-    "description": "Read original RFC TXT bytes by whole document, section ID, exact section number, exact heading, or byte range.",
+    "description": "Read original RFC TXT bytes. Supply at most one selector: section ID, exact section number, exact heading, or byte range; omit selectors for whole-document retrieval or continuation.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "section_id": {"type": "string", "minLength": 1, "maxLength": 256},
-        "section_number": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^(?:[0-9]+|[A-Z])(?:\\.[0-9]+){0,15}(?![\\s\\S])", "description": "Exact indexed section label, such as 4.1 or A.1."},
+        "section_number": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^(?:[0-9]+|[A-Z])(?:\\.[0-9]+){0,15}(?![\\s\\S])", "description": "Exact indexed section label as a string, such as 4.1 or A.1; preserve leading zeros and omit any anchor or terminal dot."},
         "filter_section_text": {"type": "string", "minLength": 1, "maxLength": 4096},
         "range": {
           "type": "object",

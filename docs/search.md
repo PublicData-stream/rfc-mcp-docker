@@ -34,6 +34,8 @@ Unrecognized nonempty labels are accepted. Stored metadata is not rewritten.
 
 ```text
 status::"PROPOSED STANDARD" AND in::title:'TLS'
+status::"PROPOSED STANDARD" AND in::fulltext:"handshake"
+status::"PROPOSED STANDARD" AND relation::references:8446
 status::"INTERNET STANDARD" OR status::"BEST CURRENT PRACTICE"
 status::"PROPOSED STANDARD" AND !is::obsoleted:true
 NOT(status::"HISTORIC")
@@ -77,12 +79,14 @@ The following inputs report errors with zero-based, half-open query-byte spans.
 | `NOT is::obsoleted:true` | Missing parentheses |
 | `relation::references:2147483648` | RFC number exceeds the supported range |
 | `in::title:'%_'` | No searchable lexemes |
+| `status::'PROPOSED STANDARD'` | Status requires a double-quoted literal |
+| `status::"   "` | Blank normalized status label |
 
 ## Coverage, pages, and excerpts
 
 Positive evidence can establish a match even when coverage is incomplete. An absent edge establishes false only when the relevant source and relationship family are complete. Negating UNKNOWN still yields UNKNOWN. Only final TRUE rows appear. An original blob that fails verification leaves an exact predicate UNKNOWN. The page reports how many evaluated rows had unknown evidence, and the catalog-only count when available.
 
-PostgreSQL evaluates title, status, relationship, and full-text token predicates as sets over the pinned generation. Full-text token matches use the lexeme index. All normalized terms must be present. An indexed positive can be known on a partial index. A negative requires a compatible, complete index and internal search authorization. SQL combines these facts with three-valued logic. Coverage counts final UNKNOWN separately from documents with any unknown text or relationship predicate. Queries containing status predicates also report `coverage.unknown_metadata` (including zero) and warn with `incomplete_metadata` when nonzero. This counts evaluated RFCs with at least one unknown status fact, even if Boolean composition masks that uncertainty. Legacy queries omit the field; unknown status alone is not an incomplete text or relationship index. Title-only searches can stop evaluating predicates at the first hit beyond the page and count coverage from the member range.
+PostgreSQL evaluates title, status, relationship, and full-text token predicates as sets over the pinned generation. Full-text token matches use the lexeme index. All normalized terms must be present. An indexed positive can be known on a partial index. A negative requires a compatible, complete index and internal search authorization. SQL combines these facts with three-valued logic. Coverage counts final UNKNOWN separately from documents with any unknown text or relationship predicate. Queries containing status predicates also report the page-local `coverage.unknown_metadata` (including zero) and warn with `incomplete_metadata` when nonzero. This counts evaluated RFCs with at least one unknown status fact, even if Boolean composition masks that uncertainty. Legacy queries omit the field; unknown status alone is not an incomplete text or relationship index. Title-only searches can stop evaluating predicates at the first hit beyond the page and count coverage from the member range.
 
 The optional `limit` defaults to 20 and accepts 1–100. PostgreSQL-native pages contain the next matching RFCs after the cursor. These pages count all evaluated RFCs through the last returned hit, including nonmatches. The final page also counts the remaining tail. `catalog_only` describes the pinned generation on every page. When a hit does not fit, the cursor leaves that hit for the next page. A successful native search with no remaining matches finishes with no cursor.
 

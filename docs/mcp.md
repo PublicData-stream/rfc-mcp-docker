@@ -74,7 +74,13 @@ To retrieve the indexed section corresponding to a link ending in
 {"name":"get","arguments":{"id":10024,"section_number":"4.1"}}
 ```
 
-This example requires RFC 10024 and the section to be present in the
+For an indexed appendix, use the same selector, for example:
+
+```json
+{"name":"get","arguments":{"id":10024,"section_number":"A.1","max_bytes":4096,"format":"text"}}
+```
+
+These examples require RFC 10024 and the requested section to be present in the
 authorized published generation. Use the exact `number` from
 `table.sections[]`, including appendix labels such as `A` or `A.1`.
 Labels contain 1–256 ASCII bytes and at most 16 components: a numeric
@@ -85,21 +91,26 @@ case folding, terminal dot, URL, anchor, or numeric JSON value is accepted.
 Supply at most one of `section_number`, `section_id`,
 `filter_section_text`, or `range`. A unique indexed match uses the same
 original byte selection (including descendants), notices, and range rights
-as its section ID. No indexed match returns `section_not_found` when
+as its section ID. Malformed or conflicting selectors return `invalid_arguments`.
+No indexed match returns `section_not_found` when
 excerpt lookup is permitted; multiple indexed matches return
 `ambiguous_section` with up to ten candidate IDs in ordinal order.
 A partial or unavailable index can omit original headings, including
 duplicate numbered headings, so a missing indexed match does not establish
 absence in the original document. Restricted originals remain subject
-to the existing source policy.
+to the existing source policy and can return `source_policy_restricted`.
 
 Use `max_bytes` and `format` as for other selectors. Resume with the same
 `id` and `cursor`, optionally repeating the exact label and compatible
 page arguments. A different selector is not interchangeable even if it
 identifies the same byte range. The original generation, selection and
 rights epoch remain pinned. Existing selector cursors retain their
-encoding. Numbered lookup needs a compatible Serve image but no storage
-migration or re-ingestion.
+encoding. Both status filtering and numbered lookup need a compatible Serve
+image but no schema 20 migration, re-ingestion, or reindexing. Use the existing
+[compatible Serve replacement procedure](deployment.md#upgrade-existing-volumes)
+and refresh tool schemas with `tools/list`. Keep the cursor key and retained
+generation to preserve legacy cursors, subject to expiry and current rights.
+Older Serve versions do not support the new initial request arguments.
 
 ## Original bytes and notices
 
