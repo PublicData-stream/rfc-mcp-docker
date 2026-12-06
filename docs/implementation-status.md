@@ -3535,6 +3535,7 @@ remain unchanged.
 | All-feature checks | Passed all-target/all-feature Clippy and all-feature workspace tests, including exact approval binding, public-only configuration, projection mode/link checks and shared-fence behavior. |
 | HTTP boundary | Passed the 258-case mutation probe. |
 | Schema-21 storage foundation | Fresh initialization, populated schema 20-to-21 migration, original row preservation, public-only constraint, historical restriction-domain separation, and repeat migration passed on rootless and rootful PostgreSQL containers. |
+| Rootless Phase 0 Compose | Passed native Alpine runtime build, PostgreSQL TLS/permissions/restart, MCP wire checks, ripgrep, Landlock ABI 11, seccomp and inherited-descriptor confinement. The first attempt failed before build because its randomly generated project name produced an invalid Docker image tag; the fresh-project replay passed. |
 | Documentation | Relative link and anchor check passed. |
 
 The Phase 16 integration, private authentication, private acquisition and
