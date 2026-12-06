@@ -3511,3 +3511,33 @@ RFC 10024. Hosted CI, native ARM64, production capacity, release image
 publication and deployment remain unqualified by this checkpoint. No
 production state or public Draft exposure was changed. Feature delivery
 and release/production qualification remain separate.
+
+## Phase 16 serving-mode foundation
+
+This checkpoint introduces mode identity, exact-member operational approval
+evidence, conservative restriction-domain classification and isolated mirror
+projection primitives. It does **not** implement private ingestion,
+publication or serving. Schema 21 assigns all existing generations to Public
+Mode and rejects private generation rows. Both Sync and Serve reject a
+private configuration until independent publication lanes, database read
+projections and authenticated private ingress are implemented.
+
+The filesystem projection primitives retain singly linked candidate-file
+checks. Canonical projected files may have only the additional links accounted
+for by the exact two serving paths. Projection generation fences refer to the
+same locked inode as the canonical fence. Projection mounts are not yet used
+by the deployment. Existing public rights enforcement and manifest formats
+remain unchanged.
+
+| Check | Observed result |
+| --- | --- |
+| Offline Rust and MCP | Passed formatting, frozen build, Clippy, workspace tests, documentation tests and documentation warnings, and the MCP wire gate. |
+| All-feature checks | Passed all-target/all-feature Clippy and all-feature workspace tests, including exact approval binding, public-only configuration, projection mode/link checks and shared-fence behavior. |
+| HTTP boundary | Passed the 258-case mutation probe. |
+| Schema-21 storage foundation | Fresh initialization, populated schema 20-to-21 migration, original row preservation, public-only constraint, historical restriction-domain separation, and repeat migration passed on rootless and rootful PostgreSQL containers. |
+| Documentation | Relative link and anchor check passed. |
+
+The Phase 16 integration, private authentication, private acquisition and
+automatic publication, and mixed-mode recovery and capacity gates are not
+qualified by this checkpoint. No official archive acquisition or production
+activation was performed.

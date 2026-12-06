@@ -174,6 +174,12 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 20) AND NOT
 \ir 0020-draft-archive.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (20);
 \endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 21) AND NOT :skip_drafts AS apply_v21
+\gset
+\if :apply_v21
+\ir 0021-serving-mode.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (21);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

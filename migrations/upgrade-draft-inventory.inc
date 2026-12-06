@@ -2,7 +2,7 @@
 -- initialized separately in schema 19 and is not part of event identity.
 SELECT encode(sha256(convert_to(jsonb_build_array(
     (SELECT to_jsonb(a) FROM rfc.draft_active_generation a),
-    (SELECT jsonb_agg(to_jsonb(g) - 'manifest_bytes' ORDER BY g.id) FROM rfc.draft_generations g),
+    (SELECT jsonb_agg(to_jsonb(g) - 'manifest_bytes' - 'serving_mode' ORDER BY g.id) FROM rfc.draft_generations g),
     (SELECT jsonb_agg(to_jsonb(j) ORDER BY j.generation_id) FROM rfc.draft_jobs j),
     (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.identity) FROM rfc.draft_checkpoints c),
     (SELECT jsonb_agg(jsonb_build_array(publication_sequence,event_identity,generation_id,action)

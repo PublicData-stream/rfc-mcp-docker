@@ -4,6 +4,7 @@ use crate::{
     parse::DOCUMENT_BYTES,
     upstream::{CATALOG_LIMIT, TXT_LIMIT, XML_LIMIT},
 };
+use rfc_core::ServingMode;
 use rfc_storage::postgres::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +27,8 @@ pub(crate) const RAW_PER_DOCUMENT: u64 = (2 * TXT_LIMIT + XML_LIMIT) as u64;
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyncConfig {
     schema_version: u32,
+    #[serde(default = "default_modes")]
+    serving_modes: Vec<String>,
     #[serde(default)]
     pub ingestion: Ingestion,
 }
@@ -129,10 +132,15 @@ impl DraftArchive {
     }
 }
 
+fn default_modes() -> Vec<String> {
+    vec![ServingMode::Public.as_str().to_owned()]
+}
+
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             schema_version: 2,
+            serving_modes: default_modes(),
             ingestion: Ingestion::default(),
         }
     }
@@ -314,7 +322,25 @@ impl SyncConfig {
         table.try_into().map_err(toml_error)
     }
 
+    fn validate_modes(&self) -> Result<()> {
+        let mut modes = std::collections::BTreeSet::new();
+        for name in &self.serving_modes {
+            let mode = ServingMode::parse(name).ok_or("invalid serving_modes")?;
+            if !modes.insert(mode) {
+                return Err("duplicate serving mode".into());
+            }
+        }
+        if modes.is_empty() {
+            return Err("serving_modes must not be empty".into());
+        }
+        if modes.contains(&ServingMode::Private) {
+            return Err("private serving mode is not available".into());
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
+        self.validate_modes()?;
         let i = &self.ingestion;
         let sample = &i.draft.sample_revisions;
         if (i.draft.enabled && i.draft.inspection_review_ref.is_none())
@@ -628,6 +654,36 @@ mod tests {
                 .resources(SCRATCH_LIMIT, MEMORY_LIMIT, Some(768 * MIB))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn serving_modes_are_public_only_until_isolation_is_ready() {
+        for config in [
+            "schema_version = 2",
+            "schema_version = 2\nserving_modes = ['public']",
+        ] {
+            assert!(
+                SyncConfig::from_toml(config)
+                    .unwrap()
+                    .validate_modes()
+                    .is_ok()
+            );
+        }
+        for value in [
+            "[]",
+            "['private']",
+            "['public','private']",
+            "['public','public']",
+            "['other']",
+        ] {
+            let config = format!("schema_version = 2\nserving_modes = {value}");
+            assert!(
+                SyncConfig::from_toml(&config)
+                    .unwrap()
+                    .validate_modes()
+                    .is_err()
+            );
+        }
     }
 
     #[test]

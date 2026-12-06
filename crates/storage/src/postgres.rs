@@ -22,8 +22,8 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 20] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+const SCHEMA_VERSIONS: [i32; 21] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
 ];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
@@ -307,6 +307,11 @@ impl RuntimeRole {
                 ],
             };
             grants.extend(extra.iter().map(|entry| (*entry).to_owned()));
+        }
+        if schema >= 21 && matches!(self, Self::Sync) {
+            grants.extend(
+                ["restriction_domains:SELECT", "private_safety_state:SELECT"].map(str::to_owned),
+            );
         }
         if schema >= 20 && matches!(self, Self::Sync) {
             grants.extend(

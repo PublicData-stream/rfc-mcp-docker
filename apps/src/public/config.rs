@@ -5,6 +5,7 @@ use std::{
     str,
 };
 
+use rfc_core::ServingMode;
 use rfc_storage::postgres::PoolConfig;
 use serde::Deserialize;
 
@@ -16,6 +17,7 @@ const CONFIG_BYTES: u64 = 16 * 1024;
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileSettings {
+    serving_mode: Option<String>,
     pub(super) client_ip_header: Option<String>,
     pub(super) client_ip_header_mode: Option<String>,
     #[serde(default)]
@@ -23,6 +25,18 @@ pub(super) struct FileSettings {
     database: Option<DatabaseSettings>,
     #[serde(default)]
     pub(super) draft: DraftSettings,
+}
+
+impl FileSettings {
+    fn validate_mode(&self) -> io::Result<()> {
+        match ServingMode::parse(self.serving_mode.as_deref().unwrap_or("public")) {
+            Some(ServingMode::Public) => Ok(()),
+            // Do not enable a license-bypassing listener until its database,
+            // mirror and authentication boundaries have been implemented.
+            Some(ServingMode::Private) => Err(invalid("private serving mode is not available")),
+            None => Err(invalid("serving_mode")),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -118,6 +132,7 @@ pub(super) fn load() -> io::Result<(FileSettings, PoolConfig)> {
         .map(read_settings)
         .transpose()?
         .unwrap_or_default();
+    file.validate_mode()?;
     let pool = file
         .database
         .take()
@@ -162,6 +177,18 @@ fn read_settings(path: &Path) -> io::Result<FileSettings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_private_mode_is_fail_closed() {
+        for input in ["", "serving_mode = 'public'"] {
+            let settings: FileSettings = toml::from_str(input).unwrap();
+            assert!(settings.validate_mode().is_ok());
+        }
+        for input in ["serving_mode = 'private'", "serving_mode = 'other'"] {
+            let settings: FileSettings = toml::from_str(input).unwrap();
+            assert!(settings.validate_mode().is_err());
+        }
+    }
 
     #[test]
     fn pool_table_is_optional_and_strict() {

@@ -1,3 +1,7 @@
+# Public is the only enabled lane until private ingress and storage isolation
+# are fully wired. A private selection fails startup rather than serving publicly.
+serving_mode = "public"
+
 # Default configuration for an ingress proxy that sets one client IP.
 client_ip_header = "X-Real-IP"
 client_ip_header_mode = "single"

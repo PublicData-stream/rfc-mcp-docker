@@ -7,6 +7,7 @@ pub mod draft_policy;
 pub mod manifest;
 pub mod policy;
 pub mod postgres;
+pub mod serving;
 
 /// The dedicated Compose fixture binary can pause or terminate at durable boundaries.
 #[doc(hidden)]

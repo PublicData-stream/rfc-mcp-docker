@@ -1,5 +1,7 @@
 # HTTPS-first Sync configuration. This file contains no credentials.
 schema_version = 2
+# Private ingestion remains disabled until the mode boundary is complete.
+serving_modes = ["public"]
 
 [ingestion]
 target_bootstrap_seconds = 900

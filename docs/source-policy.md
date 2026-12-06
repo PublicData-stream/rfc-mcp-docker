@@ -192,3 +192,23 @@ normalized facts still match. Changes require review of the new digest.
 Body operations continue to use exact-artifact approvals. A current
 metadata denial or exceptional removal suppresses the revision in public
 reads and continuations. The shared restriction ledger governs recovery.
+
+## Serving-mode foundation
+
+Schema 21 registers existing RFC and Draft generations as `public`. The
+current runtime continues to enforce all Public Mode rights rules. Sync and
+Serve accept an explicit public configuration and reject private selections;
+no license enforcement is disabled by this migration.
+
+The storage model defines `private_mode_auto` as operational approval evidence
+for one exact private generation member. It is separate from the license
+classification, and does not claim a grant or authorize public disclosure.
+This evidence type is not yet used by acquisition or publication.
+
+The writer-only `restriction_domains` view preserves the historical ledger's
+operation masks and classifies license-only reasons independently from safety
+holds. Explicit takedowns and archive removals are safety holds; ambiguous
+historic evidence conflicts remain effective. `private_safety_state` reports
+the latest non-license restriction epoch without changing the existing public
+rights epoch. An audited domain-clarification workflow and private enforcement
+are still required before enabling Private Mode.

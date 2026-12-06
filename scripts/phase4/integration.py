@@ -160,7 +160,7 @@ def upgrade(project):
                          "VALUES ('legacy','legacy') RETURNING id")
     project.sql("UPDATE rfc.generations SET state='ready',manifest_format=1,manifest_bytes=decode('0123','hex'),"
                 f"manifest_digest=decode(repeat('ab',32),'hex') WHERE id={legacy}")
-    row = f"SELECT to_jsonb(g) FROM rfc.generations g WHERE id={legacy}"
+    row = f"SELECT to_jsonb(g) - 'serving_mode' FROM rfc.generations g WHERE id={legacy}"
     before = project.sql(row)
     project.check("serve", expected="unsupported storage schema version")
     project.migrate()
