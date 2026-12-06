@@ -3542,3 +3542,35 @@ The Phase 16 integration, private authentication, private acquisition and
 automatic publication, and mixed-mode recovery and capacity gates are not
 qualified by this checkpoint. No official archive acquisition or production
 activation was performed.
+
+### ARM64 link-count CI repair
+
+In [CI run 47632035828](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/47632035828)
+at `e5f92c2`, both the ARM64 GNU Rust check and the ARM64 Alpine image
+build failed with `E0308` in `regular_links`: Rustix exposes `st_nlink`
+as `u32` on AArch64 and `u64` on x86-64. The ARM64 Compose cases were
+skipped; the AMD64 Rust and Compose matrix passed. The repair widens the
+link count losslessly to `u64` for both inclusive bounds and exact
+canonical accounting. The single-link candidate check, projection bounds,
+inode identity and shared fence checks are unchanged. A regression test
+checks each supported link-count interval against files with one through
+four links.
+
+Local verification on the repaired working tree used Rust 1.100.0:
+
+| Check | Observed result |
+| --- | --- |
+| Native AMD64 offline | Formatting, frozen workspace build, Clippy, workspace tests, MCP wire, documentation tests and warnings, all-target/all-feature Clippy and all-feature tests passed. All 258 HTTP mutation cases passed. |
+| Native AMD64 Compose | A single six-image bundle was checksum-, architecture- and image-ID-verified on both engines. Phases 0, 1 and 3 passed on rootful and rootless Docker, including filesystem isolation, paired restore, reader fences and publication recovery. |
+| Schema 21 | Phase 16 storage foundation passed on both engines: fresh and populated migration, public-only guards, restriction domains and repeated migration. |
+| Rootless Minikube | The focused Phase 5 smoke passed, including verified paired restore, native/hybrid status results, original section bytes and generation-pinned cursor reads through publication. The disposable profile was deleted. |
+| Emulated ARM64 GNU | On `aarch64-unknown-linux-gnu` under Docker/QEMU, frozen workspace Clippy passed for all targets with default and all features using `-D warnings`; all six blob tests passed, including link-count bounds, projection and shared fences. |
+| Emulated ARM64 Alpine/musl | The unchanged pinned Dockerfile built the workspace release binaries and all seven CI image targets (Serve, Sync, Feed, upstream fixtures, Maintenance, publication fixture and Draft fixture). Every image inspected as `linux/arm64`. |
+| Documentation | Relative link and anchor check passed. |
+
+The test-only image tags, isolated builders, Minikube profile, temporary
+fixture data and raw logs were removed. These checks address both compilation
+failures without changing the native CI matrix or qualifying native ARM64
+runtime behavior. Hosted
+CI for the repaired revision, release publication and production activation
+remain unqualified. No source acquisition or schema change was needed.

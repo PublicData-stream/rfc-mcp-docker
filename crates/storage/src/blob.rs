@@ -73,6 +73,14 @@ fn regular(root: &OwnedFd, path: &str) -> io::Result<File> {
     regular_links(root, path, 1, 1)
 }
 
+#[allow(
+    clippy::useless_conversion,
+    reason = "Linux stat link counts are u32 on AArch64 and u64 on x86-64"
+)]
+fn link_count(stat: &fs::Stat) -> u64 {
+    u64::from(stat.st_nlink)
+}
+
 fn regular_links(root: &OwnedFd, path: &str, min_links: u64, max_links: u64) -> io::Result<File> {
     let handle = fs::openat2(
         root,
@@ -83,7 +91,7 @@ fn regular_links(root: &OwnedFd, path: &str, min_links: u64, max_links: u64) -> 
     )?;
     let stat = fs::fstat(&handle)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || !(min_links..=max_links).contains(&stat.st_nlink)
+        || !(min_links..=max_links).contains(&link_count(&stat))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -676,7 +684,8 @@ impl BlobWriter {
                 Err(error) => return Err(error),
             }
         }
-        if expected != stat.st_nlink || (relative.starts_with("generation-locks/") && expected > 2)
+        if expected != link_count(&stat)
+            || (relative.starts_with("generation-locks/") && expected > 2)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -911,6 +920,31 @@ mod tests {
 
     fn work() -> TempDir {
         tempdir_in("/tmp").unwrap()
+    }
+
+    #[test]
+    fn regular_links_preserves_link_count_bounds() {
+        let root = work();
+        let path = root.path().join("original");
+        std::fs::write(&path, b"fixture").unwrap();
+        let handle = mirror(root.path()).unwrap();
+        for count in 1..=4 {
+            if count > 1 {
+                std::fs::hard_link(&path, root.path().join(format!("link-{count}"))).unwrap();
+            }
+            for (min, max) in [(1, 1), (1, 3), (2, 3), (2, 2)] {
+                match regular_links(&handle, "original", min, max) {
+                    Ok(file) => {
+                        assert!((min..=max).contains(&count));
+                        assert_eq!(link_count(&fs::fstat(&file).unwrap()), count);
+                    }
+                    Err(error) => {
+                        assert!(!(min..=max).contains(&count));
+                        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
