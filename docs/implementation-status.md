@@ -526,6 +526,44 @@ The RustSec job audits the committed workspace `Cargo.lock` on every CI run and 
 - `actionlint` passed. Local workflow probes rejected missing, empty, symlinked, malformed, and vulnerable lockfiles, an unavailable advisory database, and a corrupted scanner archive. The summary passed only when all three jobs succeeded across 64 status combinations.
 - The offline workspace checks, Phase 0 MCP wire probe, frozen all-feature Clippy and tests, and all 258 HTTP smoke cases passed with Cargo artifacts under `/tmp/rust/target`. Hosted CI and scheduled execution remain unverified.
 
+### December 2026 dependency audit repair
+
+The [RustSec audit job in CI run 47853428827](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/47853428827/job/146747865588)
+failed at `84432882cce224c8ee0458c948feef7daa023aa4` because
+`serde_json 1.0.154` was affected by two newly published advisories:
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) and
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650).
+The workspace minimum and resolution are now `1.0.157`, which both
+advisories identify as patched. The yanked `pin-project-lite 0.2.18`
+was also replaced with `0.2.19`. The all-feature, all-platform dependency
+graph resolves one copy of each; no other locked package changed.
+
+On 2026-12-07, the checksum-verified workflow scanner, `cargo-audit 0.23.0`,
+loaded 1,627 advisories from a fresh database at
+`3fb8d8a3cefedbe6f98a6ecea0b2af55080e800b`. A comparison against that same
+database confirmed the original lockfile failed with two vulnerabilities
+and two warnings. The repaired lockfile passed with zero vulnerabilities
+across 248 dependencies and one allowed warning for the unmaintained
+`chrono 0.4.45` (no fixed release available). The RustSec workflow and
+required CI checks were not weakened.
+
+| Local qualification | Observed result |
+| --- | --- |
+| Offline Rust and MCP | Formatting, frozen build, workspace Clippy and tests, MCP wire, documentation tests and warnings, all-feature Clippy and tests passed with Rust 1.100.0. |
+| HTTP boundary | All 258 existing seeded mutation cases passed. |
+| Native AMD64 image bundle | Six images built with an isolated builder; archive checksum, architecture and image identities verified on both Docker engines. |
+| Rootful and rootless Phase 0 | Both passed service permissions, PostgreSQL TLS and restart, MCP wire, ripgrep confinement and isolation checks. |
+| Rootful and rootless Phase 5 | Both passed RFC search, original bytes, rights enforcement, generation-pinned continuations, publication, rollback and retirement. |
+| Rootful and rootless Phase 13 | Both passed the six Draft tools, scoped rights, metadata and pinned continuations, including current-denial and ordered replay checks. |
+| Rootless Minikube | Kubernetes 1.37.0 on Minikube 1.39.0 passed the focused Phase 5 paired fixture restore, native/hybrid status and pinned numbered-section reads. The cluster-scoped cleanup warning was confined to the disposable profile, which was deleted successfully. |
+| Documentation | Relative link and anchor checks passed. |
+
+Disposable Compose resources, test image tags, isolated builder and
+Minikube profile were removed; shared base caches were preserved. The
+repair changes no public contracts, schema, runtime permissions or serving
+mode boundaries. Hosted CI, native ARM64, live acquisition, release
+publication and production activation are not qualified by this replay.
+
 ## GHCR image publication
 
 The release workflow verifies signed tags and exact-commit main CI, builds native AMD64v3 and ARM64 service archives, and promotes the tested manifests to three fixed-version OCI indexes. The workflow publishes a digest receipt for Compose and verifies anonymous pulls. [Release procedure](ghcr-release.md)
