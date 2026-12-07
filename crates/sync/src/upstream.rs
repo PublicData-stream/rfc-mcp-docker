@@ -216,7 +216,7 @@ impl Upstream {
         ca: Option<reqwest::Certificate>,
     ) -> Result<Self> {
         let timeout = Duration::from_secs(https.request_timeout_seconds);
-        let mut builder = Client::builder()
+        let mut builder = rfc_mcp_docker::https_client_builder()
             .https_only(true)
             .no_proxy()
             .retry(reqwest::retry::never())
@@ -226,9 +226,7 @@ impl Upstream {
             .timeout(timeout)
             .user_agent("rfc-mcp-docker-sync/0.0.0");
         if let Some(ca) = ca {
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(ca);
+            builder = builder.tls_certs_only([ca]);
         }
         Ok(Self {
             https,

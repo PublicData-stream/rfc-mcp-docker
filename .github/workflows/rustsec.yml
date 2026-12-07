@@ -18,14 +18,16 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Audit the workspace lockfile
+      - name: Audit the workspace and ripgrep lockfiles
         shell: bash
         run: |
-          lockfile="$GITHUB_WORKSPACE/Cargo.lock"
-          if [[ ! -f "$lockfile" || -L "$lockfile" || ! -s "$lockfile" ]]; then
-            echo 'Expected a nonempty regular Cargo.lock in the checkout' >&2
-            exit 1
-          fi
+          lockfiles=("$GITHUB_WORKSPACE/Cargo.lock" "$GITHUB_WORKSPACE/vendor/ripgrep/Cargo.lock")
+          for lockfile in "${lockfiles[@]}"; do
+            if [[ ! -f "$lockfile" || -L "$lockfile" || ! -s "$lockfile" ]]; then
+              echo 'Expected nonempty regular Cargo lockfiles in the checkout' >&2
+              exit 1
+            fi
+          done
 
           work=$(mktemp -d /tmp/rfc-mcp-rustsec.XXXXXXXX)
           trap 'rm -rf -- "$work"' EXIT
@@ -42,4 +44,5 @@ jobs:
           printf '%s  %s\n' "$sha256" "$release.tgz" | sha256sum --check
           tar -xzf "$release.tgz" --strip-components=1 "$release/cargo-audit"
 
-          ./cargo-audit audit --color never --file "$lockfile" --db "$work/advisory-db"
+          ./cargo-audit audit --color never --file "${lockfiles[0]}" --db "$work/advisory-db"
+          ./cargo-audit audit --color never --file "${lockfiles[1]}" --db "$work/advisory-db" --no-fetch

@@ -464,6 +464,10 @@ async fn connect_transport(
     if roots.is_empty() {
         return Err("database CA file contains no certificates".into());
     }
+    #[allow(
+        deprecated,
+        reason = "Preserve the repository Ring-only TLS policy; PQ migration is separate"
+    )]
     let tls = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )

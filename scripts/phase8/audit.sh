@@ -13,9 +13,9 @@ mkdir "$out"
 work=$(mktemp -d /tmp/rfc-phase8-audit.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 
-scanner_version=0.76.2
+scanner_version=0.77.0
 archive=trivy_${scanner_version}_Linux-64bit.tar.gz
-checksum=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+checksum=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 if [[ -n ${RFC_PHASE8_TRIVY_ARCHIVE:-} ]]; then
     cp -- "$RFC_PHASE8_TRIVY_ARCHIVE" "$work/$archive"
 else

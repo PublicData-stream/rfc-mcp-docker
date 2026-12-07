@@ -97,21 +97,20 @@ pub(super) async fn https(
         let mut fixture = Url::parse("https://fixtures:8443")?;
         fixture.set_path(url.path());
         fixture.set_query(url.query());
-        let client = Client::builder()
+        let client = rfc_mcp_docker::https_client_builder()
             .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(30))
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(
+            .tls_certs_only([reqwest::Certificate::from_pem(&fs::read(
                 "/phase2/ca.crt",
-            )?)?)
+            )?)?])
             .build()?;
         return capture(upstream, client, fixture, limit, stop).await;
     }
     let ports = addresses(host, 443, stop).await?;
-    let client = Client::builder()
+    let client = rfc_mcp_docker::https_client_builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

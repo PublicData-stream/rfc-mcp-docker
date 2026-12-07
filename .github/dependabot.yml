@@ -8,9 +8,12 @@ updates:
   - package-ecosystem: "cargo"
     directories:
       - "/"
-      - "/crates/**/*"
+      - "/apps"
+      - "/crates/*"
     schedule:
       interval: "weekly"
+    allow:
+      - dependency-type: "all"
     groups:
       rust-dependencies:
         patterns: ["*"]
@@ -20,6 +23,11 @@ updates:
       - "/"
     schedule:
       interval: "weekly"
+    # PostgreSQL 18 imports must retain genuine 18 binaries. Major
+    # upgrades require an explicit migration and compatibility review.
+    ignore:
+      - dependency-name: "library/postgres"
+        update-types: ["version-update:semver-major"]
     groups:
       container-dependencies:
         patterns: ["*"]

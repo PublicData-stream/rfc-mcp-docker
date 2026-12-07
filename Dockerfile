@@ -1,5 +1,5 @@
 # Alpine image indexes, including the linux/amd64 and linux/arm64 manifests.
-FROM docker.io/library/rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 WORKDIR /src
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -48,7 +48,7 @@ RUN --network=none \
     cargo build --release --bin rfc-phase10-fixture --features phase10-fixtures --frozen \
     && cp /tmp/rust/target/release/rfc-phase10-fixture /out/
 
-FROM docker.io/library/rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS ripgrep
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS ripgrep
 WORKDIR /ripgrep
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -59,6 +59,7 @@ RUN set -eu; \
     echo '21002cba547651acf2ffb2f1e90010ee9533df3ce8819b171378d55a4f5953fd  /tmp/rg.tar.gz' | sha256sum -c -; \
     tar -xzf /tmp/rg.tar.gz --strip-components=1; \
     rm /tmp/rg.tar.gz
+COPY vendor/ripgrep/Cargo.lock Cargo.lock
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked cargo fetch --locked
 # An explicit target keeps static-link flags out of host procedural macros.
 RUN --network=none \
@@ -92,7 +93,7 @@ FROM scratch AS audit-inputs
 COPY --from=app-audit /audit /application
 COPY --from=ripgrep-audit /audit /ripgrep
 
-FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM docker.io/library/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 FROM runtime AS serve
 COPY --from=build /out/rfc-mcp-docker-serve /usr/local/bin/
@@ -146,7 +147,7 @@ FROM docker.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c7
 # Maintenance runs PostgreSQL tools directly as the postgres user.
 RUN rm -f /usr/local/bin/gosu
 
-FROM docker.io/library/postgres:19.0-alpine3.24@sha256:8b0ff4cdf221f0c53d7fcda681d3b461be725c492cd881c5ec9c0ad25023f188 AS maintenance
+FROM docker.io/library/postgres:19.0-alpine3.24@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS maintenance
 ARG TARGETARCH
 ARG RFC_MAINTENANCE_VERSION=0.0.0
 ENV RFC_MAINTENANCE_VERSION=$RFC_MAINTENANCE_VERSION
@@ -161,6 +162,11 @@ RUN set -eu; \
     printf '%s  %s\n' "$digest" "$package" | sha256sum -c -; \
     apk --no-logfile add --no-cache python3=3.14.10-r2 b3sum=1.8.5-r0; \
     apk --no-logfile add --no-network --no-cache "$package"; \
+    apk --no-logfile add --no-cache \
+        libffi=3.8.2-r0 xz-libs=5.8.5-r0 zstd-libs=1.6.0-r1 zstd=1.6.0-r1 \
+        libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
+        busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+        libapk=3.0.11-r0 apk-tools=3.0.11-r0; \
     rm "$package"; \
     rm -f /usr/local/bin/gosu
 COPY --from=postgres18 /usr/local/ /opt/postgresql18/
