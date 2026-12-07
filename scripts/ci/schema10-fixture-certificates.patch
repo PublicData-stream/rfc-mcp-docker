@@ -1,0 +1,12 @@
+--- a/scripts/phase0/integration.py
++++ b/scripts/phase0/integration.py
+@@ -59,2 +59,3 @@
+          "-addext", "keyUsage=critical,keyCertSign,cRLSign",
++         "-addext", "subjectKeyIdentifier=hash",
+          "-keyout", str(directory / f"{name}.key"), "-out", str(directory / f"{name}.crt")],
+@@ -68,3 +69,4 @@
+     cert = target / f"{name}.crt"
+-    extensions.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=serverAuth\n")
++    extensions.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=serverAuth\n"
++                          "authorityKeyIdentifier=keyid:always\n")
+     run([*CERT_COMMAND, "-subj", f"/CN={name}", "-keyout", str(key), "-out", str(request)],

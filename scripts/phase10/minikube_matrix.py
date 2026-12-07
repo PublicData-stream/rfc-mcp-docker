@@ -479,7 +479,14 @@ def minikube(args, work, seed, driver, archive):
     try:
         probe.run_matrix(seed, archive)
     except BaseException:
-        print(probe.kubectl("get", "pods", "-o", "wide"))
+        for command in (("get", "pods", "-o", "wide"),
+                        ("get", "endpointslices", "-o", "wide"),
+                        ("logs", "pod/serve", "--tail=40"),
+                        ("logs", "pod/postgres", "--tail=40")):
+            try:
+                print(probe.kubectl(*command), flush=True)
+            except (subprocess.SubprocessError, OSError):
+                pass  # Preserve the original fixture failure.
         raise
     finally:
         probe.close_matrix()

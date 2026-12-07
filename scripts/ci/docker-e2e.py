@@ -175,6 +175,10 @@ def run_case(args, docker):
     args.evidence.mkdir(parents=True)
     legacy = args.case in LEGACY_CASES
     with (historical_checkout() if legacy else nullcontext(ROOT)) as checkout:
+        if legacy:
+            # Keep strict host TLS validation when replaying historical fixtures.
+            patch = ROOT / "scripts" / "ci" / "schema10-fixture-certificates.patch"
+            run(["git", "-C", str(checkout), "apply", str(patch)])
         if args.case == "phase6-legacy":
             patch = ROOT / "scripts" / "ci" / "phase6-legacy-feed-mode.patch"
             run(["git", "-C", str(checkout), "apply", str(patch)])
