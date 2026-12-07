@@ -520,7 +520,7 @@ backup restoration.
 
 ## RustSec dependency checks
 
-The RustSec job audits the committed workspace `Cargo.lock` on every CI run and at 04:17 UTC daily on the default branch. `CI summary` requires RustSec, Rust checks, and Docker E2E to succeed before the release workflow can accept that commit's main-branch CI result.
+The RustSec job audits the committed workspace `Cargo.lock` and the repository-managed ripgrep build lock on every CI run and at 04:17 UTC daily on the default branch. `CI summary` requires RustSec, Rust checks, and Docker E2E to succeed before the release workflow can accept that commit's main-branch CI result.
 
 - On 2026-11-23, the checksum-verified `cargo-audit` 0.23.0 fetched fresh RustSec data and found zero vulnerabilities across 241 locked dependencies. The audit passed with one non-blocking unmaintained warning for `chrono 0.4.45`. [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)
 - `actionlint` passed. Local workflow probes rejected missing, empty, symlinked, malformed, and vulnerable lockfiles, an unavailable advisory database, and a corrupted scanner archive. The summary passed only when all three jobs succeeded across 64 status combinations.
@@ -3612,3 +3612,146 @@ failures without changing the native CI matrix or qualifying native ARM64
 runtime behavior. Hosted
 CI for the repaired revision, release publication and production activation
 remain unqualified. No source acquisition or schema change was needed.
+
+## December 2026 comprehensive dependency refresh
+
+The refresh starts from `6d6379c` and retains schema 21, the existing
+manifest formats, the anonymous Public Mode endpoint and rejection of
+Private Mode. No npm or pnpm manifests or lockfiles exist in the tracked
+repository. The workspace and worker are the two independent Rust graphs.
+
+| Input | Refreshed selection or hold |
+| --- | --- |
+| Compiler | Rust 1.100.1 in the workspace and both build stages. |
+| Workspace | 242 registry package entries before and after, with 45 old name/version pairs replaced or removed and 45 added or updated. Includes reqwest 0.13.5, rmcp 3.12.1, base64 0.23.1, Rustls 0.23.48 and tokio-postgres 0.7.19. |
+| Worker | Verified upstream ripgrep 16.0.0 source and a reviewed replacement lock with seven package updates, including serde_json 1.0.157. |
+| Remaining Cargo constraints | Axum 0.8.9 requires exactly matchit 0.8.4 (0.8.6 available); upstream ripgrep requires tikv-jemallocator 0.7.x (0.8.0 available). Fresh online resolver dry runs selected no additional compatible changes. |
+| Runtime | Alpine 3.25; rsync 3.5.2-r1 remains current. Rust and PostgreSQL official Alpine variants remain on 3.24 because matching 3.25 variants are not yet published. |
+| PostgreSQL | The 19.0 image index is refreshed; the real 18.7 helper is retained, rather than replacing it with 19.0. The current Alpine 3.24 repository still supplies make 4.4.1-r4, Python 3.14.10-r2, b3sum 1.8.5-r0 and libxml2 2.13.9-r5. The base PostgreSQL still has libxml2 2.13.9-r2, so the checksum-verified Maintenance package installation remains necessary. |
+| CI and audit | BuildKit 0.35.1, Trivy 0.77.0, Cargo Audit 0.23.0 and current action SHAs. |
+
+Reqwest 0.13 uses its Rustls platform verifier with native trust for
+ordinary HTTPS and explicitly exclusive fixture roots where previously
+configured. The shared builder installs Ring; the Cargo feature graph has
+neither native-tls, openssl-sys nor aws-lc-rs. Rustls now deprecates Ring
+for lack of post-quantum algorithms: the two explicitly scoped deprecation
+allowances preserve the existing provider policy rather than silently
+switching providers.
+
+On 2026-12-07, the checksum-verified Cargo Audit 0.23.0 loaded 1,627
+advisories at database revision `3fb8d8a3cefedbe6f98a6ecea0b2af55080e800b`.
+Both the workspace (248 entries including workspace packages) and
+ripgrep (64 entries) passed with no advisories or warnings; the previous
+unmaintained chrono dependency was removed. The existing audit policy
+is unchanged. The Dependabot alerts API returned HTTP 403, so its
+alert status is not established by this review.
+
+The frozen Rust gate, all-target/all-feature Clippy and all-feature tests,
+258-case HTTP mutation probe, actionlint, shell syntax and documentation
+links passed. Dependency-pin checks rejected deliberately inconsistent
+compiler, PostgreSQL helper, Compose, BuildKit and scanner pins. The
+container and platform qualifications are separate from these results.
+
+### Native runtime and recovery verification
+
+On the final AMD64 dependency set, the complete 20-case rootless CI
+Compose matrix and the selected rootful matrix (Phases 0, 1, 3, 5, 7,
+8, 13, 15 and automatic upgrade) passed. Phase 16 passed on both
+engines. The image bundle was built with separate current and
+historical schema-10 BuildKit instances, checksum-verified and loaded
+on the rootful engine.
+
+The first historical Phase 6 and bootstrap-quick runs failed because
+the old fixture certificates omitted the authority key identifier
+required by the current host TLS verifier. The historical host fixture
+patch adds the same subject and authority key identifiers as the
+current Phase 0 harness, without relaxing TLS verification or
+modifying the historical service images. Phase 2, legacy Phase 6 and
+bootstrap-quick all passed the fresh replay.
+
+The PostgreSQL 19 index refresh retained the same AMD64 and ARM64
+platform manifests. A separate populated rootless database replacement
+replayed the previous and new image pins against the same data,
+preserving the ordered UTF-8 rows, ICU collation version 153.136 and
+pg_trgm 1.6.
+
+The first Trivy scan identified fixable high-severity findings in
+Maintenance's inherited BusyBox and OpenSSL packages. The final image
+adds all eleven available newer installed-package pins from the
+signed Alpine 3.24 repositories, including BusyBox 1.37.0-r32,
+OpenSSL 3.5.10-r0 libraries, zstd 1.6.0-r1 and APK 3.0.11-r0.
+The checksum-verified libxml2 package remains in place. The final
+Maintenance image was built, image-ID-verified on both engines, and
+the affected Phase 7, 8, 15 and automatic-upgrade probes passed on
+both; Phase 10 additionally passed on rootless. The automatic-upgrade
+runs exercised supported historical schema upgrades and both real
+PostgreSQL 18 import layouts.
+
+### Supply-chain disposition
+
+Trivy 0.77.0 used vulnerability database schema 2 with data updated
+2026-12-07 13:03 UTC. The final native Serve, Sync, Feed and Maintenance
+images and the two Cargo lockfiles had zero vulnerability matches; the
+source and five audited images had zero secret matches. The exported
+application and ripgrep lock hashes matched the repository locks, and
+the actual stable release audit policy passed on the four service
+images and both compiled lock inventories. CycloneDX and license
+inventories were reviewed separately, including Alpine package
+licenses and the statically linked Rust graphs.
+
+The unchanged PostgreSQL 19 server platform image still reported one
+critical, 39 high, 38 medium, 12 low and one unknown match, including
+the previously recorded libxml2 and bundled Go binary findings.
+The official image has not yet incorporated the available package fixes;
+a different index digest does not fix its platform contents.
+The existing Compose production topology is unchanged and this
+upstream image remains a release/production review blocker. Do not
+interpret the service-image audit pass as approval to deploy it.
+
+### Minikube qualification
+
+A disposable rootless Docker Minikube 1.39.0 profile (Kubernetes
+1.37.0, containerd 2.3.4) passed the populated schema 20-to-21 upgrade
+and repeat startup, and the focused Phase 5 metadata, byte-coordinate
+and generation-pinned continuation smoke. The first broader mixed
+matrix returned a temporary search error immediately after restarting
+PostgreSQL and Serve following the schema upgrade. On a fresh profile
+the unmodified assertions passed the full mixed matrix, including
+fresh and populated storage, cursor replay, private Draft acquisition,
+format-7 and format-8 paired restore and newer restriction replay.
+The initial failure did not reproduce; the fixture now records more
+pod and endpoint diagnostics on failure. Both disposable profiles
+were deleted.
+
+### Cross-architecture and final disposition
+
+Emulated ARM64 GNU used Rust 1.100.1 and passed frozen all-target
+Clippy with default and all features, and all six storage blob tests
+(including link-count bounds, projection and shared-fence coverage).
+Separate ARM64 BuildKit compilation built all ten current Alpine/musl
+targets: Serve, Sync, Feed, Maintenance, upstream fixture, storage,
+publication, search, control and Draft fixtures. Image inspection
+confirmed linux/arm64. The exact four ARM64 service images and their
+compiled application/worker inventories also passed the stable
+release audit policy.
+
+| Service | Native AMD64 image ID | Emulated ARM64 image ID |
+| --- | --- | --- |
+| Serve | `sha256:98b9aba2255d776d4ad0d60383a2e5cf3aa24928f6d9ca57d567390eb74232d1` | `sha256:1f35e08d6a9187c0956b0592dc41ba169daf7684cff4889cce37d86c2360d5f2` |
+| Sync | `sha256:e636e9c0233740aa9675137a792dbb5d66af883bdc90ac28f86d2cf27f674358` | `sha256:589ee2b50a683eb5da9ef40d1db83a4f9289e61cb28e79bb1dd738bc7c542dd2` |
+| Feed | `sha256:8e2799dcfb37a7da43a4d0b48ef932c589ee63b163b0d6a1ca43a63d6069ac43` | `sha256:2793a6e65ed52c1e763cf38a13fb7823ec7f9ffda70c1875263b21463362836b` |
+| Maintenance | `sha256:91660bf044b429ab5e03f16f36726dcf7b34e36760645c84059998739150c53d` | `sha256:924ea097850c3b41b87b4ac4392d066dc262474950baffa9c4c513067a8e293b` |
+
+Both lockfiles were exported from the corresponding frozen build stages.
+The workspace SHA-256 is `acf494ef03443ebb15f5e0e5dfdd6d3707799dff218e2b5ecc46ad44911473ba`
+and the worker SHA-256 is `85d1b23dba6ce77986c35320807311f81ef4d6c0fd8c690c382bad0af783834f`.
+
+The dependency check and local offline qualification do not establish
+hosted CI results, native ARM64 runtime, live-source freshness,
+production capacity, release publication, or production activation.
+The PostgreSQL server image review remains open. No source acquisition,
+release tags, image publication, or production deployment occurred.
+
+The three isolated builders, candidate and historical test image tags,
+disposable Minikube profiles, private fixture data and temporary raw
+evidence were removed. Shared base images and caches were preserved.
