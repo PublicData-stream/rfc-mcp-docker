@@ -3793,3 +3793,21 @@ reproduces the scoped PostgreSQL and mirror checks. The later mixed-mode,
 Minikube, and capacity gates remain unqualified. Production traffic,
 deployment, hosted CI execution, and release publication were outside this
 qualification.
+
+### Generation fence test isolation (2026-12-12)
+
+On Linux AMD64, delaying the shared lock return and child execution in
+the parallel projection and crash-recovery tests reproduced the final
+retirement lock failure from CI run `48953694970`. The serial control
+passed. A test-only mutex now prevents the child from inheriting a shared
+lock during the assertion. The same parallel timing probe passed with the
+guard, as did 100 consecutive runs of all 16 all-feature storage tests
+with four test threads. Production locking and the immediate exclusive
+lock assertion are unchanged.
+
+The offline workspace gate, all-feature Clippy and tests, 258 HTTP
+mutations and Private ingress fixture passed. The Private RFC storage
+fixture initially stopped at a missing Docker snapshot on the shared
+engine. It passed on a clean disposable rootless engine using the pinned
+PostgreSQL image, including both Serve identities, Sync, journal replay
+and Private publication.

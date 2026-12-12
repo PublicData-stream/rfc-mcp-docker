@@ -977,7 +977,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
+    use std::sync::Mutex;
     use tempfile::{TempDir, tempdir_in};
+
+    // A child can inherit a shared flock until exec closes its copy of the
+    // descriptor. Keep subprocess creation out of the fence lifetime check.
+    static FENCE_AND_SPAWN: Mutex<()> = Mutex::new(());
 
     fn work() -> TempDir {
         tempdir_in("/tmp").unwrap()
@@ -1100,17 +1105,20 @@ mod tests {
             .unwrap();
         assert!(public_reader.open_blob(private.digest()).is_err());
         assert!(public_reader.generation_fence(two).is_err());
-        let lock = private_reader.generation_fence(two).unwrap();
-        let canonical_lock = canonical_reader.generation_fence(two).unwrap();
-        assert_eq!(
-            fs::fstat(&lock).unwrap().st_ino,
-            fs::fstat(&canonical_lock).unwrap().st_ino,
-        );
-        assert!(writer.try_retirement_fence(two).unwrap().is_none());
-        drop(lock);
-        assert!(writer.try_retirement_fence(two).unwrap().is_none());
-        drop(canonical_lock);
-        assert!(writer.try_retirement_fence(two).unwrap().is_some());
+        {
+            let _guard = FENCE_AND_SPAWN.lock().unwrap();
+            let lock = private_reader.generation_fence(two).unwrap();
+            let canonical_lock = canonical_reader.generation_fence(two).unwrap();
+            assert_eq!(
+                fs::fstat(&lock).unwrap().st_ino,
+                fs::fstat(&canonical_lock).unwrap().st_ino,
+            );
+            assert!(writer.try_retirement_fence(two).unwrap().is_none());
+            drop(lock);
+            assert!(writer.try_retirement_fence(two).unwrap().is_none());
+            drop(canonical_lock);
+            assert!(writer.try_retirement_fence(two).unwrap().is_some());
+        }
         assert!(
             BlobReader::open(root.path(), false)
                 .unwrap()
@@ -1201,12 +1209,15 @@ mod tests {
             Boundary::AfterDirectorySync,
         ] {
             let root = work();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "blob::tests::crash_helper", "--nocapture"])
-                .env("RFC_TEST_CRASH_MIRROR", root.path())
-                .env("RFC_TEST_CRASH_BOUNDARY", format!("{boundary:?}"))
-                .output()
-                .unwrap();
+            let output = {
+                let _guard = FENCE_AND_SPAWN.lock().unwrap();
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "blob::tests::crash_helper", "--nocapture"])
+                    .env("RFC_TEST_CRASH_MIRROR", root.path())
+                    .env("RFC_TEST_CRASH_BOUNDARY", format!("{boundary:?}"))
+                    .output()
+                    .unwrap()
+            };
             assert_eq!(output.status.code(), Some(86), "{output:?}");
             let expected = BlobDigest::hash(b"crash fixture");
             let path = root.path().join(relative_path(expected));
