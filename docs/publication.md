@@ -64,7 +64,7 @@ for the backup commands.
 ```sh
 umask 077
 docker compose --env-file "$RFC_ENV_FILE" exec -T postgres \
-    pg_dump -Fc --schema=rfc -U postgres -d rfc > "$BACKUP_DIR/corpus.dump"
+    pg_dump -Fc --schema='rfc*' -U postgres -d rfc > "$BACKUP_DIR/corpus.dump"
 docker compose --env-file "$RFC_ENV_FILE" exec -T postgres psql -XqAt -U postgres -d rfc \
     -c 'SELECT generation_id,publication_sequence FROM rfc.active_generation' > "$BACKUP_DIR/pointer"
 docker compose --env-file "$RFC_ENV_FILE" exec -T postgres psql -XqAt -U postgres -d rfc \

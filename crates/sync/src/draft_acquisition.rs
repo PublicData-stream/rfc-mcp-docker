@@ -1,7 +1,7 @@
 //! Durable, private Internet-Draft acquisition evidence.
 
 pub(crate) mod archive;
-mod ledger;
+pub(crate) mod ledger;
 mod source;
 mod staging;
 mod tracker;
@@ -882,6 +882,7 @@ async fn record_fixture_removal(
 ) -> Result<()> {
     let tx = writer.client.transaction().await?;
     crate::policy_cli::fence(&tx).await?;
+    ledger::verify_journal(&tx).await?;
     let expected = tx
         .query_one(
             "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
@@ -906,7 +907,7 @@ async fn record_fixture_removal(
         ],
     )
     .await?;
-    tx.commit().await?;
+    ledger::commit_policy(tx).await?;
     Ok(())
 }
 
@@ -997,9 +998,10 @@ pub async fn command(args: &[String]) -> Result<()> {
             let tx = writer.client.transaction().await?;
             tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='5s'").await?;
             crate::policy_cli::fence(&tx).await?;
+            ledger::verify_journal(&tx).await?;
             let epoch = tx.query_one("SELECT rfc.restrict_draft($1,$2,$3,$4)",
                 &[&id.name().as_str(), &i16::from(id.revision().get()), &reference, &expected]).await?.get::<_, i64>(0);
-            tx.commit().await?;
+            ledger::commit_policy(tx).await?;
             println!("{}", json!({"revision":id.to_string(),"rights_epoch":epoch}));
         }
         [verb, id, format, old, new, reference] if verb == "approve-correction" => {

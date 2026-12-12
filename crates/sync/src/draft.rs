@@ -795,6 +795,14 @@ async fn promote_inner(
         stored.verify_originals(&tx, &mirror).await?;
     }
     mirror.verify_generation_fence(generation)?;
+    crate::projection::prepare_generation(
+        &tx,
+        &mirror,
+        rfc_core::ServingMode::Public,
+        crate::projection::Corpus::Draft,
+        generation,
+    )
+    .await?;
     let assigned = tx
         .query_one(
             "SELECT rfc.draft_promote($1,$2,$3,$4,$5)",

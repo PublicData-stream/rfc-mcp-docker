@@ -27,11 +27,11 @@ const DOCUMENT: &str = "SELECT m.rfc_id::integer,m.title,m.stream,d.txt_digest::
     coalesce(p.method, o.verification_method) AS verification_method, p.algorithm AS verification_algorithm, sr.identity::bytea AS policy_identity,
     sr.evidence::text AS policy_evidence, m.metadata_identity::bytea AS policy_metadata,
     coalesce(cap.denied, 0) AS policy_denied
-    FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity=m.document_version
-    LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id
-    JOIN rfc.source_observations o ON o.identity=m.txt_observation
-    LEFT JOIN rfc.generation_source_evidence p ON (p.generation_id,p.rfc_id) = (m.generation_id,m.rfc_id)
+    FROM generation_documents m JOIN document_versions d ON d.identity=m.document_version
+    LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id
+    JOIN source_observations o ON o.identity=m.txt_observation
+    LEFT JOIN generation_source_evidence p ON (p.generation_id,p.rfc_id) = (m.generation_id,m.rfc_id)
     WHERE m.generation_id=$1 AND m.rfc_id=$2::integer";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -344,15 +344,15 @@ impl Search {
             let generation = generation(guard)?;
             let tx = guard.transaction();
             let count: Option<i32> = tx.query_opt(
-                "SELECT jsonb_array_length(catalog_only) FROM rfc.generation_ingestion WHERE generation_id=$1",
+                "SELECT jsonb_array_length(catalog_only) FROM generation_ingestion WHERE generation_id=$1",
                 &[&generation],
             ).await?.map(|row| row.get(0));
             let sql = format!("SELECT m.rfc_id::integer,m.title,m.stream,m.current_status,o.source_url,d.txt_digest::bytea,
                 coalesce(p.method, o.verification_method) AS verification_method, p.algorithm AS verification_algorithm
-                FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity=m.document_version
-                JOIN rfc.source_observations o ON o.identity=m.txt_observation
+                FROM generation_documents m JOIN document_versions d ON d.identity=m.document_version
+                JOIN source_observations o ON o.identity=m.txt_observation
                 LEFT JOIN LATERAL (
-                    SELECT method, algorithm FROM rfc.generation_source_evidence p
+                    SELECT method, algorithm FROM generation_source_evidence p
                     WHERE (p.generation_id,p.rfc_id) = (m.generation_id,m.rfc_id) LIMIT 1
                 ) p ON true
                 WHERE m.generation_id=$1 AND m.rfc_id {operator} $2::bigint
@@ -397,7 +397,7 @@ impl Search {
             let rows = guard.transaction().query(
                 "SELECT ordinal,section_id,parent_section_id,depth,display_number,heading_text,
                     start_byte::bigint,end_byte::bigint,heading_start_byte::bigint,heading_end_byte::bigint,parse_state::text
-                 FROM rfc.sections WHERE document_version=$1::bytea AND ordinal>$2::bigint
+                 FROM sections WHERE document_version=$1::bytea AND ordinal>$2::bigint
                     AND ($3::integer IS NULL OR depth<=$3) ORDER BY ordinal LIMIT $4",
                 &[&source.version, &after, &request.max_depth, &(limit + 1)],
             ).await?;
@@ -629,7 +629,7 @@ async fn select(
         Selector::Section(id) => {
             let row = tx
                 .query_opt(
-                    "SELECT start_byte::bigint,end_byte::bigint FROM rfc.sections
+                    "SELECT start_byte::bigint,end_byte::bigint FROM sections
                 WHERE document_version=$1::bytea AND section_id=$2",
                     &[&source.version, &id],
                 )
@@ -641,7 +641,7 @@ async fn select(
         Selector::Heading(heading) => {
             let candidates = tx
                 .query(
-                    "SELECT start_byte::bigint,end_byte::bigint,section_id FROM rfc.sections
+                    "SELECT start_byte::bigint,end_byte::bigint,section_id FROM sections
                 WHERE document_version=$1::bytea AND heading_text COLLATE pg_catalog.\"C\"=$2
                 ORDER BY ordinal LIMIT 10",
                     &[&source.version, &heading],
@@ -671,7 +671,7 @@ async fn select_number(
 ) -> Result<(i64, i64), SearchError> {
     let candidates = tx
         .query(
-            "SELECT start_byte::bigint,end_byte::bigint,section_id FROM rfc.sections
+            "SELECT start_byte::bigint,end_byte::bigint,section_id FROM sections
          WHERE document_version=$1::bytea AND display_number COLLATE pg_catalog.\"C\"=$2
          ORDER BY ordinal LIMIT 10",
             &[&version, &number],

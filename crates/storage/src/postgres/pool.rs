@@ -4,7 +4,7 @@ use super::{
     Client, DatabaseFiles, GenerationReadGuard, GenerationSelection, Result, RuntimeRole, active,
     connect_transport, read_generation, verify,
 };
-use rfc_core::GenerationId;
+use rfc_core::{GenerationId, ServingMode};
 use std::{
     fmt::{self, Write},
     io,
@@ -146,6 +146,7 @@ pub struct ServePool(Arc<Inner>);
 
 struct Inner {
     config: PoolConfig,
+    mode: ServingMode,
     lanes: [Arc<Lane>; 3],
     material_key: [u8; 32],
     accepting: AtomicBool,
@@ -249,6 +250,7 @@ type Material = blake3::Hash;
 
 struct Session {
     client: Option<Client>,
+    projected: bool,
     driver: AbortHandle,
     retire: Option<oneshot::Sender<Retirement>>,
     material: Material,
@@ -377,6 +379,10 @@ impl ServePool {
     }
 
     pub fn new(config: PoolConfig, notifications: bool) -> Result<Self> {
+        Self::for_mode(config, notifications, ServingMode::Public)
+    }
+
+    pub fn for_mode(config: PoolConfig, notifications: bool, mode: ServingMode) -> Result<Self> {
         let config = config.validate()?;
         let mut material_key = [0; 32];
         getrandom::fill(&mut material_key).map_err(io::Error::other)?;
@@ -398,6 +404,7 @@ impl ServePool {
         ));
         let pool = Self(Arc::new(Inner {
             config,
+            mode,
             lanes,
             material_key,
             accepting: AtomicBool::new(true),
@@ -480,9 +487,18 @@ impl ServePool {
     ) -> Result<T> {
         let mut lease = self.acquire(class, deadline).await?;
         let client = lease.session.client.as_mut().expect("leased client");
-        let result = timeout_at(deadline, read_generation(client, selection, operation))
-            .await
-            .map_err(|_| PoolError::Deadline)??;
+        let result = timeout_at(
+            deadline,
+            read_generation(
+                client,
+                self.0.mode,
+                lease.session.projected,
+                selection,
+                operation,
+            ),
+        )
+        .await
+        .map_err(|_| PoolError::Deadline)??;
         if !matches!(result, ReadOutcome::Interrupted(_)) {
             self.release(class, lease.session);
         }
@@ -524,19 +540,21 @@ impl ServePool {
     ) -> Result<Option<T>> {
         let class = PoolClass::Public;
         let mut lease = self.acquire(class, deadline).await?;
+        let projected = lease.session.projected;
         let client = lease.session.client.as_mut().expect("leased client");
         let result = timeout_at(deadline, async {
             let tx = client.build_transaction().read_only(true).start().await?;
-            tx.query_one(
-                "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)",
-                &[&crate::policy::RIGHTS_LOCK],
-            )
-            .await?;
-            let epoch: i64 = tx
-                .query_one(
-                    "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
-                    &[],
+            if projected {
+                tx.query_one("SELECT lock_policy()", &[]).await?;
+            } else {
+                tx.query_one(
+                    "SELECT pg_catalog.pg_advisory_xact_lock_shared($1)",
+                    &[&crate::policy::RIGHTS_LOCK],
                 )
+                .await?;
+            }
+            let epoch: i64 = tx
+                .query_one("SELECT rights_epoch FROM policy_state WHERE singleton", &[])
                 .await?
                 .try_get(0)?;
             let output = (epoch == expected).then(response);
@@ -570,7 +588,7 @@ impl ServePool {
         let lease = self.acquire(class, deadline).await?;
         let client = lease.session.client.as_ref().expect("leased client");
         let row = timeout_at(deadline, client.query_one(
-            "SELECT EXISTS (SELECT FROM rfc.draft_public_generations WHERE active_sequence IS NOT NULL
+            "SELECT EXISTS (SELECT FROM draft_public_generations WHERE active_sequence IS NOT NULL
                  AND (manifest_format = 9 OR $1::boolean))",
             &[&allow_sample],
         )).await.map_err(|_| PoolError::Deadline)??;
@@ -709,9 +727,10 @@ impl ServePool {
         let deadline = deadline.min(born + CONNECT_LIMIT);
         let mut stopping = self.0.stop_connecting.subscribe();
         let establish = async {
-            let (client, mut connection) = connect_transport(RuntimeRole::Serve, files)
-                .await
-                .map_err(|_| PoolError::Unavailable)?;
+            let (client, mut connection) =
+                connect_transport(RuntimeRole::for_mode(self.0.mode), files)
+                    .await
+                    .map_err(|_| PoolError::Unavailable)?;
             let (retire, retirement) = oneshot::channel::<Retirement>();
             let mut stop = self.0.stop_drivers.subscribe();
             let driver = tokio::spawn(async move {
@@ -730,6 +749,7 @@ impl ServePool {
             });
             let mut session = Session {
                 client: Some(client),
+                projected: false,
                 driver: driver.abort_handle(),
                 retire: Some(retire),
                 material,
@@ -769,26 +789,32 @@ impl ServePool {
         let client = session.client.as_mut().expect("session client");
         let result = timeout_at(deadline, async {
             let tx = client.build_transaction().read_only(true).start().await?;
-            match verify(&tx, RuntimeRole::Serve).await {
-                Ok(()) => {
+            match verify(&tx, RuntimeRole::for_mode(self.0.mode)).await {
+                Ok(projected) => {
                     tx.commit().await?;
-                    Ok::<_, tokio_postgres::Error>(None)
+                    Ok::<_, tokio_postgres::Error>(Ok(projected))
                 }
                 Err(error) => {
                     tx.rollback().await?;
-                    Ok(Some(error))
+                    Ok(Err(error))
                 }
             }
         })
         .await;
-        if matches!(result, Ok(Ok(None))) && session.healthy() {
+        if let Ok(Ok(Ok(projected))) = &result
+            && session.healthy()
+        {
+            session.projected = *projected;
             return Ok(());
         }
         self.0.metrics.verification_failures.fetch_add(1, Relaxed);
         match result {
             Err(_) => Err(PoolError::Deadline),
             Ok(Ok(rejection)) => {
-                let rejected = rejection.as_deref().and_then(|error| error.downcast_ref());
+                let rejected = rejection
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref());
                 session.begin_retirement(deadline);
                 Err(verification_error(rejected))
             }

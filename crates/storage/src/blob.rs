@@ -73,6 +73,18 @@ fn regular(root: &OwnedFd, path: &str) -> io::Result<File> {
     regular_links(root, path, 1, 1)
 }
 
+fn validate_projection_marker(file: impl Read, mode: ServingMode) -> io::Result<()> {
+    let mut marker = String::new();
+    file.take(16).read_to_string(&mut marker)?;
+    if marker != mode.as_str() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "serving projection mode differs",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::useless_conversion,
     reason = "Linux stat link counts are u32 on AArch64 and u64 on x86-64"
@@ -108,15 +120,80 @@ fn regular_links(root: &OwnedFd, path: &str, min_links: u64, max_links: u64) -> 
     )?))
 }
 
+// Validate every hard link to a canonical inode. Only the two exact
+// serving-projection paths may account for additional links. Candidate
+// files and unprojected reader paths still require a single link.
+fn canonical_regular(root: &OwnedFd, relative: &str) -> io::Result<File> {
+    let file = regular_links(root, relative, 1, 3)?;
+    let stat = fs::fstat(&file)?;
+    let mut expected = 1;
+    for mode in [ServingMode::Public, ServingMode::Private] {
+        let path = format!("serve/{}/{relative}", mode.as_str());
+        match regular_links(root, &path, 2, 3) {
+            Ok(projected) => {
+                let other = fs::fstat(&projected)?;
+                if (stat.st_dev, stat.st_ino) != (other.st_dev, other.st_ino) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "projection inode differs",
+                    ));
+                }
+                expected += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if expected != link_count(&stat) || (relative.starts_with("generation-locks/") && expected > 2)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unaccounted mirror link",
+        ));
+    }
+    Ok(file)
+}
+
 /// A read-only view of original blobs.
 pub struct BlobReader {
     root: OwnedFd,
-    projection: bool,
+    layout: ReadLayout,
+}
+
+enum ReadLayout {
+    Unprojected,
+    Canonical,
+    Projection,
 }
 
 impl BlobReader {
     /// Opens a mirror. Serving callers must require a read-only mount.
     pub fn open(path: &Path, require_read_only: bool) -> io::Result<Self> {
+        Self::open_layout(path, require_read_only, ReadLayout::Unprojected)
+    }
+
+    /// Opens Sync's canonical mirror, verifying additional links at their
+    /// exact projection paths before trusting an inode.
+    pub fn open_canonical(path: &Path) -> io::Result<Self> {
+        Self::open_layout(path, false, ReadLayout::Canonical)
+    }
+
+    /// Open the mode-bound volume used by the maintained Compose deployment.
+    /// Legacy Public fixtures can still use their unprojected mirror.
+    pub fn open_serve(path: &Path, mode: ServingMode) -> io::Result<Self> {
+        match std::env::var("RFC_MIRROR_LAYOUT") {
+            Ok(layout) if layout == "projection" => Self::open_projection(path, mode, true),
+            Err(std::env::VarError::NotPresent) if mode == ServingMode::Public => {
+                Self::open(path, true)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Serve mirror layout configuration",
+            )),
+        }
+    }
+
+    fn open_layout(path: &Path, require_read_only: bool, layout: ReadLayout) -> io::Result<Self> {
         let root = mirror(path)?;
         if require_read_only && !read_only(&root)? {
             return Err(io::Error::new(
@@ -125,10 +202,7 @@ impl BlobReader {
             ));
         }
         directory(&root, "blobs/blake3")?;
-        Ok(Self {
-            root,
-            projection: false,
-        })
+        Ok(Self { root, layout })
     }
 
     /// Open only a mode-bound serving projection. The deployment must mount
@@ -138,27 +212,18 @@ impl BlobReader {
         mode: ServingMode,
         require_read_only: bool,
     ) -> io::Result<Self> {
-        let mut reader = Self::open(path, require_read_only)?;
-        let mut marker = String::new();
-        regular(&reader.root, "serving-mode")?
-            .take(16)
-            .read_to_string(&mut marker)?;
-        if marker != mode.as_str() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "serving projection mode differs",
-            ));
-        }
-        reader.projection = true;
+        let reader = Self::open_layout(path, require_read_only, ReadLayout::Projection)?;
+        validate_projection_marker(regular(&reader.root, "serving-mode")?, mode)?;
         Ok(reader)
     }
 
-    /// Opens the canonical original bytes for bounded streaming.
+    /// Opens an original for bounded streaming.
     pub fn open_blob(&self, digest: BlobDigest) -> io::Result<File> {
-        if self.projection {
-            regular_links(&self.root, &relative_path(digest), 2, 3)
-        } else {
-            regular(&self.root, &relative_path(digest))
+        let path = relative_path(digest);
+        match self.layout {
+            ReadLayout::Unprojected => regular(&self.root, &path),
+            ReadLayout::Canonical => canonical_regular(&self.root, &path),
+            ReadLayout::Projection => regular_links(&self.root, &path, 2, 3),
         }
     }
 
@@ -176,11 +241,11 @@ impl BlobReader {
 
     pub fn generation_fence(&self, generation: GenerationId) -> io::Result<File> {
         let path = fence_path(generation);
-        let file = if self.projection {
-            regular_links(&self.root, &path, 2, 2)?
-        } else {
-            regular(&self.root, &path)?
-        };
+        let file = match self.layout {
+            ReadLayout::Unprojected => regular(&self.root, &path),
+            ReadLayout::Canonical => canonical_regular(&self.root, &path),
+            ReadLayout::Projection => regular_links(&self.root, &path, 2, 2),
+        }?;
         fs::flock(&file, FlockOperation::NonBlockingLockShared)?;
         Ok(file)
     }
@@ -351,9 +416,9 @@ impl BlobWriter {
             RESOLVE,
         ) {
             Ok(file) => fs::fsync(file)?,
-            Err(Errno::EXIST) => self
-                .canonical_regular(&fence_path(generation))?
-                .sync_all()?,
+            Err(Errno::EXIST) => {
+                canonical_regular(&self.root, &fence_path(generation))?.sync_all()?
+            }
             Err(error) => return Err(error.into()),
         }
         fs::fsync(&locks)?;
@@ -361,7 +426,7 @@ impl BlobWriter {
     }
 
     pub fn try_retirement_fence(&self, generation: GenerationId) -> io::Result<Option<File>> {
-        let file = self.canonical_regular(&fence_path(generation))?;
+        let file = canonical_regular(&self.root, &fence_path(generation))?;
         match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Some(file)),
             Err(Errno::WOULDBLOCK) => Ok(None),
@@ -370,7 +435,7 @@ impl BlobWriter {
     }
 
     pub fn verify_generation_fence(&self, generation: GenerationId) -> io::Result<()> {
-        self.canonical_regular(&fence_path(generation))?.sync_all()
+        canonical_regular(&self.root, &fence_path(generation))?.sync_all()
     }
 
     /// Verify canonical bytes and flush their existing name before publication.
@@ -387,8 +452,21 @@ impl BlobWriter {
 
     /// Inventory a canonical shard without following an entry supplied by the filesystem.
     pub fn inventory_shard(&self, index: u8) -> io::Result<Vec<BlobDigest>> {
+        Self::inventory_at(&self.blobs, index)
+    }
+
+    pub fn projection_inventory_shard(
+        &self,
+        mode: ServingMode,
+        index: u8,
+    ) -> io::Result<Vec<BlobDigest>> {
+        let path = format!("serve/{}/blobs/blake3", mode.as_str());
+        Self::inventory_at(&directory(&self.root, &path)?, index)
+    }
+
+    fn inventory_at(blobs: &OwnedFd, index: u8) -> io::Result<Vec<BlobDigest>> {
         let name = format!("{index:02x}");
-        let shard = match directory(&self.blobs, &name) {
+        let shard = match directory(blobs, &name) {
             Ok(shard) => shard,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
@@ -427,7 +505,7 @@ impl BlobWriter {
             byte_length: length,
         })?;
         self.unlink_projection(mode, &relative)?;
-        self.canonical_regular(&relative)?.sync_all()
+        canonical_regular(&self.root, &relative)?.sync_all()
     }
 
     fn unlink_projection(&self, mode: ServingMode, relative: &str) -> io::Result<()> {
@@ -459,7 +537,7 @@ impl BlobWriter {
             Err(error) => return Err(error),
         };
         let relative = relative_path(digest);
-        match self.canonical_regular(&relative) {
+        match canonical_regular(&self.root, &relative) {
             Ok(file) => {
                 let size = i64::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
                 self.verify_existing(DurableBlob {
@@ -660,41 +738,6 @@ impl BlobWriter {
         }
     }
 
-    /// Validate every hard link to a canonical inode. Only the two exact
-    /// serving-projection paths may account for additional links. Candidate
-    /// files and unprojected reader paths still require a single link.
-    fn canonical_regular(&self, relative: &str) -> io::Result<File> {
-        let file = regular_links(&self.root, relative, 1, 3)?;
-        let stat = fs::fstat(&file)?;
-        let mut expected = 1;
-        for mode in [ServingMode::Public, ServingMode::Private] {
-            let path = format!("serve/{}/{relative}", mode.as_str());
-            match regular_links(&self.root, &path, 2, 3) {
-                Ok(projected) => {
-                    let other = fs::fstat(&projected)?;
-                    if (stat.st_dev, stat.st_ino) != (other.st_dev, other.st_ino) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "projection inode differs",
-                        ));
-                    }
-                    expected += 1;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if expected != link_count(&stat)
-            || (relative.starts_with("generation-locks/") && expected > 2)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unaccounted mirror link",
-            ));
-        }
-        Ok(file)
-    }
-
     /// Durably prepare a mode projection under the existing mirror coordinator.
     /// The caller must supply only the exact, validated generation blob set,
     /// and must keep ingress closed until the projection and pointer agree.
@@ -705,7 +748,7 @@ impl BlobWriter {
         blobs: &[DurableBlob],
     ) -> io::Result<()> {
         let relative = fence_path(generation);
-        let file = self.canonical_regular(&relative)?;
+        let file = canonical_regular(&self.root, &relative)?;
         // A generation ID is globally allocated and belongs to one mode.
         let other = match mode {
             ServingMode::Public => ServingMode::Private,
@@ -731,9 +774,7 @@ impl BlobWriter {
                 "generation fence is not empty",
             ));
         }
-        let serve = ensure_directory(&self.root, "serve", PUBLIC_DIRECTORY)?;
-        let root = ensure_directory(&serve, mode.as_str(), PUBLIC_DIRECTORY)?;
-        self.prepare_projection_marker(&root, mode)?;
+        let root = self.prepare_projection_root(mode)?;
         let from = directory(&self.root, "generation-locks")?;
         let to = ensure_directory(&root, "generation-locks", PUBLIC_DIRECTORY)?;
         self.project_link(&from, &to, &generation.get().to_string(), &relative)?;
@@ -749,17 +790,37 @@ impl BlobWriter {
         Ok(())
     }
 
+    pub fn prepare_projection(&self, mode: ServingMode) -> io::Result<()> {
+        self.prepare_projection_root(mode)?;
+        Ok(())
+    }
+
+    pub fn projection_exists(&self, mode: ServingMode) -> io::Result<bool> {
+        let path = format!("serve/{}/serving-mode", mode.as_str());
+        match regular(&self.root, &path) {
+            Ok(file) => {
+                validate_projection_marker(file, mode)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn prepare_projection_root(&self, mode: ServingMode) -> io::Result<OwnedFd> {
+        let serve = ensure_directory(&self.root, "serve", PUBLIC_DIRECTORY)?;
+        let root = ensure_directory(&serve, mode.as_str(), PUBLIC_DIRECTORY)?;
+        let blobs = ensure_directory(&root, "blobs", PUBLIC_DIRECTORY)?;
+        ensure_directory(&blobs, "blake3", PUBLIC_DIRECTORY)?;
+        ensure_directory(&root, "generation-locks", PUBLIC_DIRECTORY)?;
+        self.prepare_projection_marker(&root, mode)?;
+        Ok(root)
+    }
+
     fn prepare_projection_marker(&self, root: &OwnedFd, mode: ServingMode) -> io::Result<()> {
         match regular(root, "serving-mode") {
-            Ok(mut file) => {
-                let mut marker = String::new();
-                (&mut file).take(16).read_to_string(&mut marker)?;
-                if marker != mode.as_str() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "projection mode differs",
-                    ));
-                }
+            Ok(file) => {
+                validate_projection_marker(&file, mode)?;
                 file.sync_all()?;
                 return fs::fsync(root).map_err(Into::into);
             }
@@ -793,13 +854,13 @@ impl BlobWriter {
             Ok(()) | Err(Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
         }
-        self.canonical_regular(relative)?.sync_all()?;
+        canonical_regular(&self.root, relative)?.sync_all()?;
         fs::fsync(to)?;
         Ok(())
     }
 
     fn verify_existing(&self, blob: DurableBlob) -> io::Result<()> {
-        let file = self.canonical_regular(&relative_path(blob.digest))?;
+        let file = canonical_regular(&self.root, &relative_path(blob.digest))?;
         verify_contents(file, blob)?.sync_all()
     }
 
@@ -1024,6 +1085,13 @@ mod tests {
             BlobReader::open_projection(&public_path, ServingMode::Public, false).unwrap();
         let private_reader =
             BlobReader::open_projection(&private_path, ServingMode::Private, false).unwrap();
+        let canonical_reader = BlobReader::open_canonical(root.path()).unwrap();
+        canonical_reader
+            .verify_blob(public.digest(), public.byte_length())
+            .unwrap();
+        canonical_reader
+            .verify_blob(private.digest(), private.byte_length())
+            .unwrap();
         public_reader
             .verify_blob(public.digest(), public.byte_length())
             .unwrap();
@@ -1033,8 +1101,15 @@ mod tests {
         assert!(public_reader.open_blob(private.digest()).is_err());
         assert!(public_reader.generation_fence(two).is_err());
         let lock = private_reader.generation_fence(two).unwrap();
+        let canonical_lock = canonical_reader.generation_fence(two).unwrap();
+        assert_eq!(
+            fs::fstat(&lock).unwrap().st_ino,
+            fs::fstat(&canonical_lock).unwrap().st_ino,
+        );
         assert!(writer.try_retirement_fence(two).unwrap().is_none());
         drop(lock);
+        assert!(writer.try_retirement_fence(two).unwrap().is_none());
+        drop(canonical_lock);
         assert!(writer.try_retirement_fence(two).unwrap().is_some());
         assert!(
             BlobReader::open(root.path(), false)
@@ -1057,6 +1132,7 @@ mod tests {
                 .verify_durable(private.digest(), private.byte_length())
                 .is_err()
         );
+        assert!(canonical_reader.open_blob(private.digest()).is_err());
         std::fs::remove_file(outside.path().join("unexpected")).unwrap();
         writer
             .remove_queued_blob(private.digest(), Some(private.byte_length()))

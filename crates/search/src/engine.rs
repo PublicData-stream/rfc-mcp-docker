@@ -754,7 +754,7 @@ impl Scan<'_> {
             notice_groups: Vec::new(),
         };
         page.coverage.catalog_only = tx.query_opt(
-            "SELECT jsonb_array_length(catalog_only) FROM rfc.generation_ingestion WHERE generation_id=$1",
+            "SELECT jsonb_array_length(catalog_only) FROM generation_ingestion WHERE generation_id=$1",
             &[&generation],
         ).await?.map(|row| row.get(0));
         let mut after = after;
@@ -897,7 +897,7 @@ impl Scan<'_> {
                 .try_get::<_, bool>(0)?
             && tx
                 .query_one(
-                    "SELECT read_enabled FROM rfc.byte_index_control WHERE singleton",
+                    "SELECT read_enabled FROM byte_index_control WHERE singleton",
                     &[],
                 )
                 .await?

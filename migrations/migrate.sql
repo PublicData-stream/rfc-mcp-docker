@@ -180,6 +180,17 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 21) AND NOT
 \ir 0021-serving-mode.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (21);
 \endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 22) AND NOT :skip_drafts AS apply_v22
+\gset
+\if :apply_v22
+RESET ROLE;
+\ir 0022-serving-role.inc
+SET LOCAL ROLE rfc_owner;
+\ir 0022-restrictions.inc
+\ir 0022-serving-mode.sql
+\ir 0022-private-rfc.inc
+INSERT INTO rfc.schema_migrations (version) VALUES (22);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

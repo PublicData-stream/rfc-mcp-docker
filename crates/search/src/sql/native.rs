@@ -29,12 +29,12 @@ pub(crate) const HYDRATE: &str = "SELECT m.rfc_id::integer,
     p.algorithm AS verification_algorithm,sr.identity::bytea AS policy_identity,
     sr.evidence::text AS policy_evidence,m.metadata_identity::bytea AS policy_metadata,
     coalesce(cap.denied,0) AS policy_denied
-    FROM rfc.generation_documents m
-    JOIN rfc.document_versions d ON d.identity=m.document_version
-    JOIN rfc.source_observations o ON o.identity=m.txt_observation
-    LEFT JOIN rfc.generation_source_evidence p ON (p.generation_id,p.rfc_id)=(m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_rights sr ON $3::boolean AND (sr.generation_id,sr.rfc_id)=(m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON $3::boolean AND cap.rfc_id=m.rfc_id
+    FROM generation_documents m
+    JOIN document_versions d ON d.identity=m.document_version
+    JOIN source_observations o ON o.identity=m.txt_observation
+    LEFT JOIN generation_source_evidence p ON (p.generation_id,p.rfc_id)=(m.generation_id,m.rfc_id)
+    LEFT JOIN source_rights sr ON $3::boolean AND (sr.generation_id,sr.rfc_id)=(m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON $3::boolean AND cap.rfc_id=m.rfc_id
     WHERE m.generation_id=$1 AND m.rfc_id=ANY($2::integer[])
     ORDER BY m.rfc_id";
 
@@ -54,16 +54,16 @@ const TITLE_TERMS: &str = "ARRAY(
     ) COLLATE pg_catalog.\"C\"";
 
 const RIGHTS: &str = "
-    JOIN rfc.document_versions d ON d.identity=m.document_version
-    LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id)=(m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id";
+    JOIN document_versions d ON d.identity=m.document_version
+    LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id)=(m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id";
 
 const POSTINGS: &str = "
     eligible_versions AS (SELECT DISTINCT document_version FROM members WHERE text_available),
     lexeme_hits AS (
         SELECT p.document_version,q.slot
         FROM query_lexemes q
-        JOIN rfc.document_lexemes p ON p.lexeme=q.lexeme COLLATE pg_catalog.\"C\"
+        JOIN document_lexemes p ON p.lexeme=q.lexeme COLLATE pg_catalog.\"C\"
         JOIN eligible_versions v ON v.document_version=p.document_version
         GROUP BY p.document_version,q.slot,q.required
         HAVING count(*)=q.required
@@ -92,13 +92,13 @@ const RELATIONS: &str = "
     edges AS (
         SELECT e.source_rfc AS rfc_id,q.slot,e.kind=ANY(q.kinds) AS matched
         FROM relation_input q
-        JOIN rfc.rfc_relations e ON e.generation_id=$1 AND e.target_rfc=q.target
+        JOIN rfc_relations e ON e.generation_id=$1 AND e.target_rfc=q.target
         WHERE NOT q.incoming AND e.source_rfc>$2::integer
           AND (e.kind=ANY(q.kinds) OR (q.kind IN (1,2) AND e.kind='unclassified_reference'))
         UNION ALL
         SELECT e.target_rfc,q.slot,e.kind=ANY(q.kinds) AS matched
         FROM relation_input q
-        JOIN rfc.rfc_relations e ON e.generation_id=$1 AND e.source_rfc=q.target
+        JOIN rfc_relations e ON e.generation_id=$1 AND e.source_rfc=q.target
         WHERE q.incoming AND e.target_rfc>$2::integer
           AND (e.kind=ANY(q.kinds) OR (q.kind IN (1,2) AND e.kind='unclassified_reference'))
     ),
@@ -109,13 +109,13 @@ const RELATIONS: &str = "
     ),
     document_coverage AS (
         SELECT rfc_id,array_agg(family) AS complete
-        FROM rfc.relation_coverage
+        FROM relation_coverage
         WHERE generation_id=$1 AND scope='document' AND state='complete' AND rfc_id>$2::integer
         GROUP BY rfc_id
     ),
     inverse_coverage AS (
         SELECT ARRAY(SELECT q.slot
-            FROM relation_input q JOIN rfc.relation_coverage c
+            FROM relation_input q JOIN relation_coverage c
             ON c.generation_id=$1 AND c.scope='document' AND c.rfc_id=q.target
                 AND c.family=q.family AND c.state='complete'
             WHERE q.incoming) AS complete
@@ -123,11 +123,11 @@ const RELATIONS: &str = "
 
 const OBSOLESCENCE: &str = "
     obsoleted AS (
-        SELECT DISTINCT target_rfc AS rfc_id FROM rfc.rfc_relations
+        SELECT DISTINCT target_rfc AS rfc_id FROM rfc_relations
         WHERE generation_id=$1 AND kind='obsoletes' AND target_rfc>$2::integer
     ),
     catalog_coverage AS (
-        SELECT EXISTS (SELECT FROM rfc.relation_coverage
+        SELECT EXISTS (SELECT FROM relation_coverage
             WHERE generation_id=$1 AND scope='catalog' AND rfc_id IS NULL
                 AND family='obsoletes' AND state='complete') AS complete
     )";
@@ -162,7 +162,7 @@ const TITLE_COVERAGE: &str = ",
         SELECT width_bucket(m.rfc_id::bigint-1, ids) AS bucket, count(*) AS evaluated,
             0::bigint AS unknown, 0::bigint AS unknown_text, 0::bigint AS unknown_relationships,
             0::bigint AS unknown_metadata
-        FROM rfc.generation_documents m CROSS JOIN boundaries
+        FROM generation_documents m CROSS JOIN boundaries
         WHERE m.generation_id=$1 AND m.rfc_id>$2::integer
           AND m.rfc_id<=coalesce(ids[($3::bigint+1)::integer]::integer,2147483647)
         GROUP BY 1
@@ -235,7 +235,7 @@ impl Plan {
         if fulltext {
             sql.push_str(TEXT_STATUS);
         }
-        sql.push_str(" FROM rfc.generation_documents m");
+        sql.push_str(" FROM generation_documents m");
         if fulltext {
             sql.push_str(RIGHTS);
         }
@@ -373,7 +373,7 @@ impl Plan {
         let mut sql = String::from(
             "WITH selected AS MATERIALIZED (
             SELECT m.rfc_id,CASE WHEN $4::boolean THEN f.predicates END AS predicates
-            FROM rfc.generation_documents m",
+            FROM generation_documents m",
         );
         if tokenize {
             write!(

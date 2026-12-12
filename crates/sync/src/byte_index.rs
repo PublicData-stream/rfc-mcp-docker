@@ -60,7 +60,7 @@ async fn sweep(writer: &mut Writer, shutdown: &Shutdown, reader: &Arc<Semaphore>
     if !writer.byte_index_available().await? {
         return Ok(());
     }
-    let mirror = BlobReader::open(&mirror_root(), false)?;
+    let mirror = BlobReader::open_canonical(&mirror_root())?;
     let pending = writer
         .client
         .query("SELECT * FROM rfc.byte_index_next()", &[])

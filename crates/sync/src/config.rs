@@ -339,6 +339,20 @@ impl SyncConfig {
         Ok(())
     }
 
+    pub(crate) fn serves(&self, mode: ServingMode) -> bool {
+        self.serving_modes
+            .iter()
+            .any(|value| value == mode.as_str())
+    }
+
+    pub(crate) fn primary_mode(&self) -> ServingMode {
+        if self.serves(ServingMode::Public) {
+            ServingMode::Public
+        } else {
+            ServingMode::Private
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         self.validate_modes()?;
         let i = &self.ingestion;

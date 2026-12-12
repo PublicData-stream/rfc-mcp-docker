@@ -1,11 +1,33 @@
 use crate::Writer;
 use crate::daemon::finish_published_job;
 use crate::diagnostics::{self, Diagnostic, Level, Phase};
-use rfc_core::{BlobDigest, GenerationId};
+use rfc_core::{BlobDigest, GenerationId, ServingMode};
 use rfc_storage::{
     blob::BlobWriter,
     postgres::{Result, mirror_root, verify_stored_manifest},
 };
+use tokio_postgres::GenericClient;
+
+pub(crate) async fn lane_pointer(
+    db: &impl GenericClient,
+    mode: ServingMode,
+) -> Result<(Option<i64>, i64)> {
+    let table = lane_table(mode);
+    let row = db
+        .query_one(
+            &format!("SELECT generation_id,publication_sequence FROM {table}"),
+            &[],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+pub(crate) fn lane_table(mode: ServingMode) -> &'static str {
+    match mode {
+        ServingMode::Public => "rfc.active_generation WHERE singleton",
+        ServingMode::Private => "rfc.private_publication_lanes WHERE corpus='rfc' AND enabled",
+    }
+}
 
 /// Promote a verified full candidate or roll back to a retained generation.
 pub async fn promote(generation: GenerationId, expected: i64, rollback: bool) -> Result<i64> {
@@ -127,6 +149,14 @@ pub(crate) async fn promote_locked(
     } else {
         mirror.prepare_generation_fence(generation)?;
     }
+    crate::projection::prepare_generation(
+        &writer.client,
+        &mirror,
+        rfc_core::ServingMode::Public,
+        crate::projection::Corpus::Rfc,
+        generation,
+    )
+    .await?;
     rfc_storage::fixture_boundary("before_promotion");
     let tx = writer.client.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = '120s'")
@@ -144,5 +174,99 @@ pub(crate) async fn promote_locked(
     rfc_storage::fixture_boundary("before_publication_commit");
     tx.commit().await?;
     rfc_storage::fixture_boundary("after_publication_commit");
+    Ok(sequence)
+}
+
+pub(crate) async fn promote_private_locked(
+    writer: &mut Writer,
+    generation: GenerationId,
+    expected: i64,
+    rollback: bool,
+    job: Option<i64>,
+) -> Result<i64> {
+    let id = i64::try_from(generation.get())?;
+    let target_state = if rollback { "retained" } else { "ready" };
+    let tx = writer
+        .client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await?;
+    tx.batch_execute("SET LOCAL statement_timeout='120s'")
+        .await?;
+    let (_, current) = lane_pointer(&tx, ServingMode::Private).await?;
+    if current != expected {
+        let next = expected
+            .checked_add(1)
+            .ok_or("invalid Private publication sequence")?;
+        let action = if rollback { "rollback" } else { "publish" };
+        let committed = tx.query_opt(
+            "SELECT event.publication_sequence FROM rfc.private_rfc_outbox event
+             JOIN rfc.generations g ON (g.id,g.manifest_digest)=(event.generation_id,event.manifest_digest)
+             WHERE event.publication_sequence=$1 AND event.generation_id=$2 AND event.action=$3
+               AND g.serving_mode='private'",
+            &[&next,&id,&action],
+        ).await?;
+        return committed
+            .map(|row| row.try_get(0))
+            .transpose()?
+            .ok_or_else(|| "Private publication sequence conflict".into());
+    }
+    let snapshot = tx
+        .query_one(
+            "SELECT manifest_digest::bytea FROM rfc.generations
+         WHERE id=$1 AND serving_mode='private' AND manifest_format=6 AND state=$2",
+            &[&id, &target_state],
+        )
+        .await?;
+    let digest = verify_stored_manifest(&tx, generation).await?;
+    if snapshot.try_get::<_, &[u8]>(0)? != digest.as_bytes() {
+        return Err("Private RFC manifest differs from its validated inputs".into());
+    }
+    let mirror = BlobWriter::open(&mirror_root())?;
+    let originals = tx
+        .query(
+            "SELECT b.digest::bytea,b.byte_length::bigint,b.integrity_state
+         FROM rfc.generation_blobs($1) AS root(digest) JOIN rfc.blobs b USING (digest)
+         ORDER BY b.digest",
+            &[&id],
+        )
+        .await?;
+    for row in originals {
+        if row.try_get::<_, &str>(2)? != "verified" {
+            return Err("Private RFC source blob is not verified".into());
+        }
+        let digest = BlobDigest::from_bytes(row.try_get::<_, &[u8]>(0)?.try_into()?);
+        mirror.verify_durable(digest, row.try_get(1)?)?;
+    }
+    if rollback {
+        mirror.verify_generation_fence(generation)?;
+    } else {
+        mirror.prepare_generation_fence(generation)?;
+    }
+    crate::projection::prepare_generation(
+        &tx,
+        &mirror,
+        ServingMode::Private,
+        crate::projection::Corpus::Rfc,
+        generation,
+    )
+    .await?;
+    tx.commit().await?;
+
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='120s'")
+        .await?;
+    let sequence = tx
+        .query_one(
+            "SELECT rfc.promote_private_rfc($1,$2,$3,$4)",
+            &[&id, &expected, &rollback, &digest.as_bytes().as_slice()],
+        )
+        .await?
+        .try_get(0)?;
+    if let Some(job) = job {
+        finish_published_job(&tx, job).await?;
+    }
+    tx.commit().await?;
     Ok(sequence)
 }

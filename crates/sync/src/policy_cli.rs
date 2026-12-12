@@ -18,9 +18,13 @@ use std::collections::{BTreeMap, HashMap};
 use tokio_postgres::{GenericClient, Row};
 
 const USAGE: &str = "policy audit [--generation ID] [--format text|json] [--status unresolved]\n\
+    policy init-ledger\n\
     policy explain --rfc ID [--generation ID]\n\
     policy (explain|audit|approve) --draft REVISION\n\
     policy approve-metadata --draft REVISION --evidence DIGEST --review-ref REF\n\
+    policy restriction-evidence --epoch EPOCH\n\
+    policy clarify-restriction --epoch EPOCH --evidence DIGEST --domain DOMAIN --reviewer NAME \
+        --review-ref REF --expect-epoch EPOCH --expect-clarifications COUNT\n\
     policy restrict --draft REVISION --deny OPERATION --reason CODE --review-ref REF --expect-epoch EPOCH\n\
     policy refresh\n\
     policy restrict --rfc ID (--ceiling POLICY | --deny OPERATION) --reason CODE --review-ref REF --expect-epoch EPOCH";
@@ -53,6 +57,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if command == "init-ledger" && args.len() == 1 {
+        return crate::draft_acquisition::ledger::initialize_journal().await;
+    }
     let mut flags = BTreeMap::new();
     for pair in args[1..].chunks(2) {
         if pair.len() != 2
@@ -63,6 +70,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
     }
     let take = |flags: &mut BTreeMap<_, _>, key| flags.remove(key).ok_or(USAGE);
+    if matches!(command, "restriction-evidence" | "clarify-restriction") {
+        return restriction_command(command, flags).await;
+    }
     let generation = flags.remove("--generation").map(str::parse).transpose()?;
     if let Some(revision) = flags.remove("--draft") {
         let id = rfc_core::DraftRevisionId::new(revision).ok_or(USAGE)?;
@@ -126,6 +136,75 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         _ => return Err(USAGE.into()),
     }
+    Ok(())
+}
+
+async fn restriction_command(command: &str, mut flags: BTreeMap<&str, &str>) -> Result<()> {
+    let epoch = flags.remove("--epoch").ok_or(USAGE)?.parse::<i64>()?;
+    if epoch <= 0 {
+        return Err(USAGE.into());
+    }
+    let mut writer = Writer::connect().await?;
+    let tx = writer.client.transaction().await?;
+    fence(&tx).await?;
+    crate::draft_acquisition::ledger::verify_journal(&tx).await?;
+
+    let output = if command == "restriction-evidence" && flags.is_empty() {
+        tx.query_one(
+            "SELECT jsonb_build_object('restriction',to_jsonb(o)-'evidence',
+                       'evidence',encode(o.evidence,'hex'),'effective_domain',e.domain,
+                       'rights_epoch',s.rights_epoch,'clarifications',
+                       (SELECT coalesce(max(sequence),0) FROM rfc.restriction_clarifications))::text
+             FROM rfc.original_restriction_evidence o
+             JOIN rfc.effective_restriction_domains e USING (epoch,corpus)
+             CROSS JOIN rfc.policy_state s WHERE o.epoch=$1",
+            &[&epoch],
+        )
+        .await?
+        .try_get::<_, String>(0)?
+    } else if command == "clarify-restriction" {
+        let evidence =
+            BlobDigest::from_hex(flags.remove("--evidence").ok_or(USAGE)?).ok_or(USAGE)?;
+        let domain = flags.remove("--domain").ok_or(USAGE)?;
+        let reviewer = flags.remove("--reviewer").ok_or(USAGE)?;
+        let reference = flags.remove("--review-ref").ok_or(USAGE)?;
+        let expected = flags
+            .remove("--expect-epoch")
+            .ok_or(USAGE)?
+            .parse::<i64>()?;
+        let clarifications = flags
+            .remove("--expect-clarifications")
+            .ok_or(USAGE)?
+            .parse::<i64>()?;
+        if !flags.is_empty()
+            || !matches!(domain, "license" | "safety" | "unclassified")
+            || reviewer.chars().any(char::is_control)
+            || reference.chars().any(char::is_control)
+        {
+            return Err(USAGE.into());
+        }
+        tx.batch_execute("SET LOCAL synchronous_commit=on").await?;
+        let sequence: i64 = tx
+            .query_one(
+                "SELECT rfc.clarify_restriction($1,$2,$3,$4,$5,$6,$7)",
+                &[
+                    &epoch,
+                    &evidence.as_bytes().as_slice(),
+                    &domain,
+                    &reviewer,
+                    &reference,
+                    &expected,
+                    &clarifications,
+                ],
+            )
+            .await?
+            .try_get(0)?;
+        json!({"restriction_epoch":epoch,"clarification_sequence":sequence}).to_string()
+    } else {
+        return Err(USAGE.into());
+    };
+    crate::draft_acquisition::ledger::commit_policy(tx).await?;
+    println!("{output}");
     Ok(())
 }
 
@@ -209,6 +288,12 @@ pub(crate) async fn fence(db: &impl GenericClient) -> Result<()> {
 
 async fn refresh(only_if_missing: bool) -> Result<()> {
     let mut writer = Writer::connect().await?;
+    if only_if_missing && std::env::var_os("RFC_POLICY_JOURNAL_DIR").is_some() {
+        let tx = writer.client.transaction().await?;
+        fence(&tx).await?;
+        crate::draft_acquisition::ledger::verify_journal(&tx).await?;
+        tx.commit().await?;
+    }
     if only_if_missing
         && !writer
             .client
@@ -218,6 +303,7 @@ async fn refresh(only_if_missing: bool) -> Result<()> {
                    JOIN rfc.generations g ON g.id = d.generation_id
                    LEFT JOIN rfc.source_rights r ON (r.generation_id, r.rfc_id) = (d.generation_id, d.rfc_id)
                    WHERE g.state IN ('published', 'retained') AND r.generation_id IS NULL
+                     AND coalesce(to_jsonb(g)->>'serving_mode','public')='public'
                  )",
                 &[],
             )
@@ -228,14 +314,15 @@ async fn refresh(only_if_missing: bool) -> Result<()> {
         return Ok(());
     }
     let _coordinator = writer.acquire_coordinator().await?;
-    let reader = BlobReader::open(&mirror_root(), false)?;
+    let reader = BlobReader::open_canonical(&mirror_root())?;
     let tx = writer.client.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit = on")
         .await?;
     fence(&tx).await?;
     let generations = tx
         .query(
-            "SELECT id FROM rfc.generations WHERE state IN ('published','retained') ORDER BY id",
+            "SELECT id FROM rfc.generations g WHERE state IN ('published','retained')
+             AND coalesce(to_jsonb(g)->>'serving_mode','public')='public' ORDER BY id",
             &[],
         )
         .await?;
@@ -320,6 +407,7 @@ async fn restrict(
     tx.batch_execute("SET LOCAL synchronous_commit = on")
         .await?;
     fence(&tx).await?;
+    crate::draft_acquisition::ledger::verify_journal(&tx).await?;
     let epoch: i64 = tx
         .query_one(
             "SELECT rfc.deny_source_rights($1::integer,$2::integer,$3,$4,$5)",
@@ -327,7 +415,7 @@ async fn restrict(
         )
         .await?
         .try_get(0)?;
-    tx.commit().await?;
+    crate::draft_acquisition::ledger::commit_policy(tx).await?;
     println!("RFC {} restricted at rights epoch {epoch}", rfc.get());
     Ok(())
 }

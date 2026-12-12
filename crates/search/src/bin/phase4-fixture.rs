@@ -108,7 +108,7 @@ async fn ready(id: i64) -> RepositoryResult<()> {
     }
     let tx = client.transaction().await?;
     tx.query_one(
-        "SELECT id FROM rfc.generations WHERE id=$1 AND state='building' FOR NO KEY UPDATE",
+        "SELECT id FROM generations WHERE id=$1 AND state='building' FOR NO KEY UPDATE",
         &[&id],
     )
     .await?;
@@ -117,7 +117,7 @@ async fn ready(id: i64) -> RepositoryResult<()> {
     let (bytes, digest) = manifest.encode();
     let updated = tx
         .execute(
-            "UPDATE rfc.generations SET state='ready',manifest_format=$2,manifest_bytes=$3,
+            "UPDATE generations SET state='ready',manifest_format=$2,manifest_bytes=$3,
         manifest_digest=$4::bytea WHERE id=$1",
             &[&id, &format, &bytes, &digest.as_bytes().as_slice()],
         )

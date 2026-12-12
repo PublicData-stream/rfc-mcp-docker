@@ -24,10 +24,10 @@ pub(crate) const WINDOW: &str = "SELECT m.rfc_id::integer AS rfc_id, d.byte_leng
     coalesce(sr.evidence->>'search'='true',false) AND (coalesce(cap.denied,0) & 8) = 0
         AND coalesce(b.integrity_state='verified',false) AS permitted,
     d.txt_digest::bytea AS digest
-    FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity=m.document_version
-    LEFT JOIN rfc.blobs b ON b.digest=d.txt_digest AND b.byte_length=d.byte_length
-    LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id
+    FROM generation_documents m JOIN document_versions d ON d.identity=m.document_version
+    LEFT JOIN blobs b ON b.digest=d.txt_digest AND b.byte_length=d.byte_length
+    LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id
     WHERE m.generation_id=$1 AND m.rfc_id>$2::integer
     ORDER BY m.rfc_id LIMIT $3";
 
@@ -37,10 +37,10 @@ pub(crate) fn indexed_window() -> String {
         SELECT b.*, ARRAY(
             SELECT DISTINCT g.slot FROM grams g
             WHERE b.permitted AND s.checksum IS NOT NULL
-              AND NOT EXISTS (SELECT FROM rfc.byte_index_postings p
+              AND NOT EXISTS (SELECT FROM byte_index_postings p
                               WHERE p.format_version=1 AND p.posting_id=s.posting_id AND p.gram=g.gram)
         )
-        FROM batch b LEFT JOIN rfc.byte_index_state s
+        FROM batch b LEFT JOIN byte_index_state s
             ON b.permitted AND s.txt_digest=b.digest AND s.format_version=1 AND s.byte_length=b.byte_length
         ORDER BY b.rfc_id")
 }
@@ -287,9 +287,9 @@ impl Plan {
             CASE WHEN octet_length(m.title)+coalesce(octet_length(m.stream),0)<=262144 THEN m.title END,
             CASE WHEN octet_length(m.stream)<=262144 THEN m.stream END,
             d.txt_digest::bytea,d.byte_length::bigint,d.encoding,d.notice_policy,d.notice_state::text,
-            (SELECT o.source_url FROM rfc.source_observations o WHERE o.identity=m.txt_observation LIMIT 1),
+            (SELECT o.source_url FROM source_observations o WHERE o.identity=m.txt_observation LIMIT 1),
             m.document_version::bytea,
-            coalesce(p.method, (SELECT o.verification_method FROM rfc.source_observations o
+            coalesce(p.method, (SELECT o.verification_method FROM source_observations o
                 WHERE o.identity=m.txt_observation LIMIT 1)) AS verification_method,
             p.algorithm AS verification_algorithm, sr.identity::bytea AS policy_identity,
     sr.evidence::text AS policy_evidence, m.metadata_identity::bytea AS policy_metadata,
@@ -330,7 +330,7 @@ impl Plan {
                     write!(sql, "(CASE WHEN (coalesce(cap.denied,0) & 8) = 0 AND sr.evidence->>'search'='true' AND d.index_version='rfc-original-bytes-pg19-1'
                         AND d.line_starts IS NOT NULL AND d.encoding='utf8' THEN
                         CASE WHEN NOT EXISTS (SELECT FROM pg_catalog.unnest(${parameter}::text[]) term(lexeme)
-                            WHERE NOT EXISTS (SELECT FROM rfc.document_lexemes lexeme
+                            WHERE NOT EXISTS (SELECT FROM document_lexemes lexeme
                                 WHERE lexeme.document_version=m.document_version
                                 AND lexeme.lexeme=term.lexeme COLLATE pg_catalog.\"C\"))
                         THEN true WHEN d.indexing_state='complete' THEN false END END)").unwrap();
@@ -347,21 +347,21 @@ impl Plan {
                     if !value {
                         sql.push_str("NOT ");
                     }
-                    sql.push_str("(CASE WHEN (SELECT true FROM rfc.rfc_relations e
+                    sql.push_str("(CASE WHEN (SELECT true FROM rfc_relations e
                         WHERE e.generation_id=m.generation_id AND e.target_rfc=m.rfc_id AND e.kind='obsoletes'
-                        LIMIT 1) THEN true WHEN (SELECT c.state='complete' FROM rfc.relation_coverage c
+                        LIMIT 1) THEN true WHEN (SELECT c.state='complete' FROM relation_coverage c
                         WHERE c.generation_id=m.generation_id AND c.scope='catalog' AND c.rfc_id IS NULL
                         AND c.family='obsoletes' LIMIT 1) THEN false END)");
                 }
             }
         }
         sql.push_str(
-            "] AS predicates FROM rfc.generation_documents m
-            JOIN rfc.document_versions d ON d.identity=m.document_version
-            LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id
+            "] AS predicates FROM generation_documents m
+            JOIN document_versions d ON d.identity=m.document_version
+            LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id
             LEFT JOIN LATERAL (
-                SELECT method, algorithm FROM rfc.generation_source_evidence p
+                SELECT method, algorithm FROM generation_source_evidence p
                 WHERE (p.generation_id,p.rfc_id) = (m.generation_id,m.rfc_id) LIMIT 1
             ) p ON true
             LEFT JOIN ROWS FROM (pg_catalog.unnest($4::integer[]), pg_catalog.unnest($5::bytea[]))
@@ -398,16 +398,16 @@ fn write_relation(sql: &mut String, family: Family, direction: Direction, parame
     };
     write!(
         sql,
-        "(CASE WHEN (SELECT true FROM rfc.rfc_relations e
+        "(CASE WHEN (SELECT true FROM rfc_relations e
         WHERE e.generation_id=m.generation_id AND e.source_rfc={source} AND e.target_rfc={target}
         AND e.kind IN ({kinds}) LIMIT 1) THEN true
-        WHEN (SELECT c.state='complete' FROM rfc.relation_coverage c
+        WHEN (SELECT c.state='complete' FROM relation_coverage c
         WHERE c.generation_id=m.generation_id AND c.scope='document' AND c.rfc_id={source}
         AND c.family='{coverage}' LIMIT 1)"
     )
     .unwrap();
     if matches!(family, Family::Normative | Family::Informative) {
-        write!(sql, " AND (SELECT true FROM rfc.rfc_relations e
+        write!(sql, " AND (SELECT true FROM rfc_relations e
             WHERE e.generation_id=m.generation_id AND e.source_rfc={source} AND e.target_rfc={target}
             AND e.kind='unclassified_reference' LIMIT 1) IS NULL").unwrap();
     }

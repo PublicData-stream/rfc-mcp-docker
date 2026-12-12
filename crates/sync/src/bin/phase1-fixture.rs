@@ -18,6 +18,16 @@ const TXT: &[(i32, &[u8])] = &[
     (8174, include_bytes!("../../../../fixtures/rfc/rfc8174.txt")),
 ];
 const CATALOG: &[u8] = b"synthetic catalog: 8174 updates 2119\n";
+const PRIVATE_TXT: [(i32, &[u8]); 2] = [
+    (
+        2119,
+        b"Synthetic private fixture\r\n\r\nOriginal bytes MUST remain intact.\r\n",
+    ),
+    (
+        8174,
+        b"Second synthetic private fixture\n\nLink evidence links RFC 2119.\x0c\n",
+    ),
+];
 const CAP: usize = 64 * 1024;
 const TIME: i64 = 1_795_320_000_000_000;
 const FAMILIES: [&str; 4] = [
@@ -31,9 +41,13 @@ const FAMILIES: [&str; 4] = [
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [command] if command == "populate" => populate().await?,
+        [command] if command == "populate" => populate(false).await?,
+        [command] if command == "populate-private" => populate(true).await?,
         [command, id] if command == "verify" => {
             verify(GenerationId::new(id.parse()?).ok_or("invalid ID")?).await?
+        }
+        [command, id] if command == "verify-canonical" => {
+            verify_canonical(GenerationId::new(id.parse()?).ok_or("invalid ID")?).await?
         }
         [command, rel] if command == "install" => {
             let writer = BlobWriter::open(&mirror_root())?;
@@ -50,24 +64,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn populate() -> Result<()> {
+async fn populate(private: bool) -> Result<()> {
     let store = BlobWriter::open(&mirror_root())?;
     let mut writer = Writer::connect().await?;
     let _coordinator = writer.fixture_coordinator().await?;
     let catalog = store.install(CATALOG, CAP as u64)?.blob();
     writer.register_blob(catalog).await?;
     let mut texts = Vec::new();
-    for &(number, bytes) in TXT {
+    let originals = if private { &PRIVATE_TXT } else { TXT };
+    for &(number, bytes) in originals {
         let blob = store.install(bytes, CAP as u64)?.blob();
         writer.register_blob(blob).await?;
         texts.push((number, bytes, blob));
     }
     let mut previous = None;
     let started = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?;
-    for _ in 0..2 {
-        let candidate = writer
-            .begin("fixture-parser-v1", "fixture-index-v1")
-            .await?;
+    for _ in 0..if private { 1 } else { 2 } {
+        let candidate = if private {
+            writer
+                .fixture_private_candidate("fixture-parser-v1", "fixture-index-v1")
+                .await?
+        } else {
+            writer
+                .begin("fixture-parser-v1", "fixture-index-v1")
+                .await?
+        };
         let observation = candidate
             .observe(&Observation {
                 kind: "catalog",
@@ -81,7 +102,12 @@ async fn populate() -> Result<()> {
             })
             .await?;
         candidate
-            .fixture_catalog(observation, &[2119, 8174], started)
+            .fixture_scope(
+                observation,
+                &[2119, 8174],
+                started,
+                if private { "full" } else { "sample" },
+            )
             .await?;
         for &(number, bytes, blob) in &texts {
             let rfc = RfcNumber::new(number).unwrap();
@@ -142,18 +168,21 @@ async fn populate() -> Result<()> {
                     txt,
                 )
                 .await?;
-            candidate
-                .member(&Membership {
-                    rfc,
-                    version,
-                    catalog: observation,
-                    txt,
-                    title: "Fixture",
-                    stream: None,
-                    publication_date: None,
-                    status: None,
-                })
-                .await?;
+            let membership = Membership {
+                rfc,
+                version,
+                catalog: observation,
+                txt,
+                title: "Fixture",
+                stream: None,
+                publication_date: None,
+                status: None,
+            };
+            if private {
+                candidate.fixture_private_member(&membership).await?;
+            } else {
+                candidate.member(&membership).await?;
+            }
             for family in FAMILIES {
                 candidate
                     .coverage(Some(rfc), family, Coverage::Partial)
@@ -187,7 +216,13 @@ async fn populate() -> Result<()> {
         for family in FAMILIES {
             candidate.coverage(None, family, Coverage::Partial).await?;
         }
-        let (id, digest) = candidate.ready().await?;
+        let (id, digest) = if private {
+            let (id, digest) = candidate.fixture_private_ready().await?;
+            assert_eq!(writer.fixture_publish_private(id).await?, 1);
+            (id, digest)
+        } else {
+            candidate.ready().await?
+        };
         if let Some(previous) = previous {
             assert_eq!(
                 previous, digest,
@@ -203,9 +238,31 @@ async fn populate() -> Result<()> {
 async fn verify(id: GenerationId) -> Result<()> {
     let mut reader = Reader::connect().await?;
     assert_eq!(reader.active().await?, (None, 0));
-    let manifest = reader.verify_manifest(id).await?;
-    let store = BlobReader::open(&mirror_root(), true)?;
-    let db = connect(RuntimeRole::Serve).await?;
+    let account = connect(RuntimeRole::Serve).await?;
+    let projected: bool = account
+        .query_one(
+            "SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version=22)",
+            &[],
+        )
+        .await?
+        .try_get(0)?;
+    let ready = reader.verify_manifest(id).await;
+    if projected {
+        assert!(
+            ready.is_err(),
+            "a ready candidate leaked through the Serve read boundary"
+        );
+    } else {
+        ready?;
+    }
+    println!("checked {}", id.get());
+    Ok(())
+}
+
+async fn verify_canonical(id: GenerationId) -> Result<()> {
+    let store = BlobReader::open_canonical(&mirror_root())?;
+    let db = connect(RuntimeRole::Sync).await?;
+    let manifest = rfc_storage::postgres::verify_stored_manifest(&db, id).await?;
     let generation = i64::try_from(id.get())?;
     let policy = db
         .query_one(

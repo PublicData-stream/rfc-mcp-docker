@@ -116,17 +116,28 @@ async fn recover(
     let collect = matches!(operation, Maintenance::Collect);
     let mut after = -1i64;
     loop {
-        let rows = writer.client.query(
-            "WITH ranked AS (
-                SELECT id, retired_at, row_number() OVER (ORDER BY last_publication_sequence DESC) AS rank
-                FROM rfc.generations WHERE state = 'retained'
+        let rows = writer
+            .client
+            .query(
+                "WITH ranked AS (
+                SELECT id, retired_at, row_number() OVER (
+                    PARTITION BY coalesce(to_jsonb(g)->>'serving_mode','public')
+                    ORDER BY last_publication_sequence DESC) AS rank
+                FROM rfc.generations g WHERE state = 'retained'
              ), eligible AS (
                 SELECT id, false AS retained FROM rfc.generations WHERE state = 'failed'
                 UNION ALL SELECT id, true FROM ranked WHERE $1 AND rank > $2::integer
                     AND retired_at <= clock_timestamp() - make_interval(hours => $3::integer)
              ) SELECT id, retained FROM eligible WHERE id > $4 ORDER BY id LIMIT $5",
-            &[&collect, &retention.count, &retention.hours, &after, &RETIRE_BATCH],
-        ).await?;
+                &[
+                    &collect,
+                    &retention.count,
+                    &retention.hours,
+                    &after,
+                    &RETIRE_BATCH,
+                ],
+            )
+            .await?;
         if rows.is_empty() {
             break;
         }
@@ -250,6 +261,7 @@ async fn collect_blobs(
     mirror: &BlobWriter,
     report: &mut Report,
 ) -> Result<()> {
+    crate::projection::recover_links(&writer.client, mirror).await?;
     let tx = writer.client.transaction().await?;
     tx.batch_execute(DURABLE_TRANSACTION).await?;
     tx.query_one("SELECT rfc.mark_unreachable_blobs()", &[])
@@ -367,6 +379,21 @@ async fn retire(
     };
     rfc_storage::fixture_boundary("retirement_locked");
     let lifecycle = match corpus {
+        Corpus::Rfc if !discard => {
+            let private: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM rfc.generations g
+                  WHERE g.id=$1 AND to_jsonb(g)->>'serving_mode'='private')",
+                    &[&id],
+                )
+                .await?
+                .try_get(0)?;
+            if private {
+                "SELECT rfc.retire_private_rfc($1, $2, $3, $4)"
+            } else {
+                "SELECT rfc.retire_generation($1, $2, $3, $4)"
+            }
+        }
         Corpus::Rfc => "SELECT rfc.retire_generation($1, $2, $3, $4)",
         Corpus::InternetDraft => "SELECT rfc.draft_retire($1, $2, $3, $4)",
     };

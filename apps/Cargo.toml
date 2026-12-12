@@ -19,11 +19,14 @@ hyper = { version = "1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "service"] }
 libc.workspace = true
 reqwest.workspace = true
+ring = "0.17.14"
 rustls.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6.1"
 tokio = { workspace = true, features = ["io-util", "signal", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml.workspace = true
 
 rfc-core = { path = "../crates/core" }
@@ -35,3 +38,4 @@ rfc-test-support = { path = "../crates/test-support" }
 
 [features]
 phase6-fixtures = []
+phase16-fixtures = []

@@ -708,7 +708,7 @@ async fn verify_page(
     if rows.is_empty() {
         return Ok(None);
     }
-    let mirror = rfc_storage::blob::BlobReader::open(&mirror_root(), false)?;
+    let mirror = rfc_storage::blob::BlobReader::open_canonical(&mirror_root())?;
     let mut verified = after;
     for row in rows {
         stop.check()?;
@@ -802,7 +802,7 @@ pub(super) async fn reuse(
     {
         return Ok(None);
     }
-    let reader = rfc_storage::blob::BlobReader::open(&mirror_root(), false)?;
+    let reader = rfc_storage::blob::BlobReader::open_canonical(&mirror_root())?;
     let mut bytes = Vec::new();
     reader
         .open_blob(expected)?

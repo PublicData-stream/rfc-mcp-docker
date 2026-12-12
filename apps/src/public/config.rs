@@ -18,6 +18,7 @@ const CONFIG_BYTES: u64 = 16 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct FileSettings {
     serving_mode: Option<String>,
+    pub(super) private_auth: Option<super::private_auth::Settings>,
     pub(super) client_ip_header: Option<String>,
     pub(super) client_ip_header_mode: Option<String>,
     #[serde(default)]
@@ -28,13 +29,18 @@ pub(super) struct FileSettings {
 }
 
 impl FileSettings {
+    pub(super) fn mode(&self) -> io::Result<ServingMode> {
+        ServingMode::parse(self.serving_mode.as_deref().unwrap_or("public"))
+            .ok_or_else(|| invalid("serving_mode"))
+    }
+
     fn validate_mode(&self) -> io::Result<()> {
-        match ServingMode::parse(self.serving_mode.as_deref().unwrap_or("public")) {
-            Some(ServingMode::Public) => Ok(()),
+        match self.mode()? {
+            ServingMode::Public if self.private_auth.is_none() => Ok(()),
+            ServingMode::Public => Err(invalid("Public Serve cannot configure private_auth")),
             // Do not enable a license-bypassing listener until its database,
             // mirror and authentication boundaries have been implemented.
-            Some(ServingMode::Private) => Err(invalid("private serving mode is not available")),
-            None => Err(invalid("serving_mode")),
+            ServingMode::Private => Err(invalid("private serving mode is not available")),
         }
     }
 }
@@ -126,12 +132,7 @@ fn override_value<T: str::FromStr>(name: &str, fallback: T) -> io::Result<T> {
 }
 
 pub(super) fn load() -> io::Result<(FileSettings, PoolConfig)> {
-    let mut file = optional_env(CONFIG_FILE)?
-        .as_deref()
-        .map(Path::new)
-        .map(read_settings)
-        .transpose()?
-        .unwrap_or_default();
+    let mut file = load_file()?;
     file.validate_mode()?;
     let pool = file
         .database
@@ -140,6 +141,25 @@ pub(super) fn load() -> io::Result<(FileSettings, PoolConfig)> {
         .unwrap_or_default()
         .load()?;
     Ok((file, pool))
+}
+
+fn load_file() -> io::Result<FileSettings> {
+    Ok(optional_env(CONFIG_FILE)?
+        .as_deref()
+        .map(Path::new)
+        .map(read_settings)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(super) fn private_auth_settings() -> io::Result<super::private_auth::Settings> {
+    let file = load_file()?;
+    if file.serving_mode.as_deref() != Some("private") {
+        return Err(invalid(
+            "private ingress preflight requires serving_mode=private",
+        ));
+    }
+    file.private_auth.ok_or_else(|| invalid("private_auth"))
 }
 
 pub(super) fn optional_env(name: &str) -> io::Result<Option<String>> {

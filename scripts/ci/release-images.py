@@ -189,6 +189,8 @@ def build(args):
         run(*buildx, "--target", "phase3-fixture", "--tag", f"{prefix}-publication-fixture", "--load", str(source))
         run(sys.executable, "-B", str(ROOT / "scripts/ci/docker-e2e.py"), "--context", args.context,
             "--image-prefix", prefix, "run", "auto-upgrade", str(args.evidence / "auto-upgrade"))
+        run(sys.executable, "-B", str(ROOT / "scripts/ci/docker-e2e.py"), "--context", args.context,
+            "--image-prefix", prefix, "run", "phase16-storage", str(args.evidence / "phase16-storage"))
         inputs = args.evidence / "rust"
         run(*buildx, "--target", "audit-inputs", "--output", f"type=local,dest={inputs}", str(source))
         run("bash", str(ROOT / "scripts/ci/audit-release-images.sh"), args.context, args.kind,

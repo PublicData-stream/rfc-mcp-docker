@@ -73,7 +73,7 @@ fn hash(
 }
 
 pub(super) fn snapshot(path: &Path, inputs: &[Input], stop: &Shutdown) -> Result<()> {
-    let canonical = BlobReader::open(&mirror_root(), false)?;
+    let canonical = BlobReader::open_canonical(&mirror_root())?;
     super::private_dir(&path.join("txt"))?;
     {
         let mut names = OpenOptions::new()

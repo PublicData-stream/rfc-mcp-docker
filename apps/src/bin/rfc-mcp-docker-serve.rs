@@ -53,6 +53,10 @@ fn main() -> ProbeResult {
 async fn run(args: &[String]) -> ProbeResult {
     match args {
         [] => public::run().await,
+        [option] if option == "--check-private-ingress" => public::check_private_ingress(),
+        [option] if option == "--refresh-oidc-keys" => public::refresh_oidc_keys().await,
+        #[cfg(feature = "phase16-fixtures")]
+        [option] if option == "--phase16-ingress-fixture" => public::ingress_fixture().await,
         [option] if option == "--storage-schema-version" => {
             println!("{STORAGE_SCHEMA_VERSION}");
             Ok(())
@@ -68,13 +72,16 @@ async fn run(args: &[String]) -> ProbeResult {
         [option] if option == "--check-storage-schema" => {
             check_storage_schema(RuntimeRole::Serve).await
         }
+        [option] if option == "--check-private-storage-schema" => {
+            check_storage_schema(RuntimeRole::ServePrivate).await
+        }
         [option] if option == "--version" => {
             println!("rfc-mcp-docker-serve {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         [option] if option == "--phase1-check-storage" => {
             let reader = Reader::connect().await?;
-            BlobReader::open(&mirror_root(), true)?;
+            BlobReader::open_serve(&mirror_root(), rfc_core::ServingMode::Public)?;
             let (active, mut sequence) = reader.active().await?;
             if active.is_some() {
                 sequence = reader

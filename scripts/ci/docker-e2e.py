@@ -47,6 +47,7 @@ CASE_FIXTURES = {
     "phase13": ("draft-fixture",),
     "phase14": ("publication-fixture", "draft-fixture"),
     "phase15": ("publication-fixture", "draft-fixture"),
+    "phase16-storage": (),
 }
 ARCH_NAMES = {"x86_64": "amd64", "aarch64": "arm64", "amd64": "amd64", "arm64": "arm64"}
 
@@ -196,7 +197,9 @@ def run_probe(args, docker, checkout, image_prefix):
         script = scripts / "https-discovery" / "automatic_upgrade.py"
     prefix_option = "--project" if args.case == "phase0" else "--image-prefix"
     command = [sys.executable, "-B", str(script), "--context", args.context, prefix_option, image_prefix]
-    if args.case == "phase8":
+    if args.case == "phase16-storage":
+        command = [sys.executable, "-B", str(scripts / "phase16" / "storage_foundation.py"), "--context", args.context]
+    elif args.case == "phase8":
         command.extend(("--evidence", str(args.evidence)))
     elif args.case == "bootstrap-quick":
         command.extend(("--phase8", "quick", "--evidence", str(args.evidence / "bootstrap-quick")))

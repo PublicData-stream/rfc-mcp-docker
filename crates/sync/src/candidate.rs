@@ -13,7 +13,7 @@ use crate::{
     upstream::{Capture, Source, TXT_LIMIT, XML_LIMIT},
     xml,
 };
-use rfc_core::{BlobDigest, ByteRange, Coverage, GenerationId, Relation, RfcNumber};
+use rfc_core::{BlobDigest, ByteRange, Coverage, GenerationId, Relation, RfcNumber, ServingMode};
 use rfc_storage::{
     blob::{BlobReader, BlobWriter},
     manifest::identity,
@@ -29,8 +29,11 @@ const FAMILIES: [&str; 4] = [
     "obsoletes",
 ];
 
+#[derive(Clone)]
 pub(crate) struct Selection<'a> {
     pub scope: Scope,
+    pub mode: ServingMode,
+    pub owns_audit: bool,
     pub context: Context,
     pub inventory: &'a str,
     pub sequence: i64,
@@ -51,7 +54,9 @@ pub(crate) async fn seal(
     shutdown: &Shutdown,
 ) -> Result<(GenerationId, BlobDigest)> {
     shutdown.check()?;
-    let generation = writer.start_ingestion(PARSER, INDEX, job).await?;
+    let generation = writer
+        .start_ingestion(PARSER, INDEX, selection.mode, job)
+        .await?;
     let result = build(writer, generation, selection, audit, shutdown).await;
     if result.is_err() && writer.fail(generation).await.is_err() {
         crate::diagnostics::event(
@@ -84,7 +89,7 @@ async fn build(
         .filter(|(_, entry)| !entry.has_txt)
         .map(|(id, entry)| (id.get(), entry))
         .collect::<Vec<_>>();
-    let reader = Arc::new(BlobReader::open(&mirror_root(), false)?);
+    let reader = Arc::new(BlobReader::open_canonical(&mirror_root())?);
 
     let (before_blob, after_blob) = {
         let before = selection.before.bytes.clone();
@@ -245,10 +250,12 @@ async fn build(
         };
         candidate.coverage(None, family, state).await?;
     }
-    let manifest = candidate.prepare_readiness().await?;
+    let manifest = candidate.prepare_mode_readiness(selection.mode).await?;
     shutdown.check()?;
-    selection.context.remove(&candidate.tx, None).await?;
-    audit.prepare(candidate.generation())?;
+    if selection.owns_audit {
+        selection.context.remove(&candidate.tx, None).await?;
+        audit.prepare(candidate.generation())?;
+    }
     candidate.commit_readiness(manifest).await
 }
 

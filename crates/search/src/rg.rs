@@ -37,12 +37,12 @@ const SOURCES: &str = "SELECT m.rfc_id::integer,m.title,m.stream,d.txt_digest::b
     coalesce(p.method, o.verification_method) AS verification_method, p.algorithm AS verification_algorithm, sr.identity::bytea AS policy_identity,
     sr.evidence::text AS policy_evidence, m.metadata_identity::bytea AS policy_metadata,
     coalesce(cap.denied, 0) AS policy_denied
-    FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity=m.document_version
-    LEFT JOIN rfc.source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
-    LEFT JOIN rfc.source_restrictions cap ON cap.rfc_id=m.rfc_id
-    JOIN rfc.source_observations o ON o.identity=m.txt_observation
+    FROM generation_documents m JOIN document_versions d ON d.identity=m.document_version
+    LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
+    LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id
+    JOIN source_observations o ON o.identity=m.txt_observation
     LEFT JOIN LATERAL (
-        SELECT method, algorithm FROM rfc.generation_source_evidence p
+        SELECT method, algorithm FROM generation_source_evidence p
         WHERE (p.generation_id,p.rfc_id) = (m.generation_id,m.rfc_id) LIMIT 1
     ) p ON true
     WHERE m.generation_id=$1 AND m.rfc_id >= $2::integer

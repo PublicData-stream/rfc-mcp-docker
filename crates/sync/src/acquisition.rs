@@ -907,7 +907,7 @@ impl Worker {
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(path)?,
-                None => BlobReader::open(&mirror_root(), false)?.open_blob(original.digest)?,
+                None => BlobReader::open_canonical(&mirror_root())?.open_blob(original.digest)?,
             };
             if original.length == 0
                 || original.length > source.limit() as u64
@@ -1181,13 +1181,13 @@ impl Receipt {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pair {
     pub txt: Option<Part>,
     pub xml: Option<Part>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Part {
     pub original: Option<String>,
     pub version: Option<String>,
@@ -1202,6 +1202,7 @@ pub(crate) struct Part {
     invalid_utf8: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Join {
     pub pairs: BTreeMap<u32, Pair>,
     unmatched: usize,

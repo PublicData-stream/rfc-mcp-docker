@@ -24,7 +24,7 @@ SERVE, SYNC, FEED = ("rfc-mcp-docker-" + role for role in ("serve", "sync", "fee
 PSQL = ("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "rfc")
 DUMP_AND_DECODE = """
 set -o pipefail
-pg_dump -Fc --schema=rfc --lock-wait-timeout=5000 -U postgres -d rfc | "$@"
+pg_dump -Fc --schema='rfc*' --lock-wait-timeout=5000 -U postgres -d rfc | "$@"
 """
 HISTORY = "SELECT version FROM rfc.schema_migrations ORDER BY version"
 SERVE_TEMP_LIMIT = "serve-resource-limits.sql"
@@ -339,7 +339,7 @@ def apply_preflight(stack):
     if running:
         raise ValueError(f"stop these services and their one-shot commands: {', '.join(sorted(running))}")
     stack.verify_images()
-    checks = ("serve-db-preflight", "sync-db-preflight", "sync-rights-preflight")
+    checks = ("serve-db-preflight", "sync-db-preflight", "sync-rights-preflight", "sync-projection-preflight")
     try:
         run_compose(stack, "up", "-d", "--pull", "never", *checks)
         for service in checks:
@@ -818,7 +818,7 @@ def snapshot_backup(stack):
             try:
                 verifier.stdin.write(header)
                 verifier.stdin.flush()
-                subprocess.run(stack.exec("pg_dump", "-Fc", "--schema=rfc", "--lock-wait-timeout=5000",
+                subprocess.run(stack.exec("pg_dump", "-Fc", "--schema=rfc*", "--lock-wait-timeout=5000",
                                           "--snapshot", snapshot, "-U", "postgres", "-d", "rfc"),
                                stdout=verifier.stdin, check=True, timeout=1200)
                 verifier.stdin.close()

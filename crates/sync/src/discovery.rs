@@ -16,7 +16,7 @@ use crate::{
     upstream::{Capture, MAX_CATALOG_ENTRIES, Source, TXT_LIMIT, Upstream, XML_LIMIT},
     xml,
 };
-use rfc_core::{BlobDigest, GenerationId, RfcNumber};
+use rfc_core::{BlobDigest, GenerationId, RfcNumber, ServingMode};
 use rfc_mcp_docker::control::SyncRequested;
 use rfc_storage::{
     blob::{BlobReader, BlobWriter},
@@ -253,6 +253,7 @@ async fn execute_with_fixture(
     fixture_rules: Option<Arc<FixtureRules>>,
 ) -> Result<Execution> {
     let started = Instant::now();
+    let mode = config.primary_mode();
     let (scope, job) = (run.scope(), run.job());
     let upstream = upstream.for_run(run.clone());
     let mut report = Report {
@@ -272,7 +273,7 @@ async fn execute_with_fixture(
         config.preflight()?;
         run.phase(Phase::Recovery);
         let resumed = if let Some(job) = job {
-            resume_candidate(&writer, job, &mut report).await?
+            resume_candidate(&writer, mode, job, &mut report).await?
         } else {
             false
         };
@@ -311,8 +312,22 @@ async fn execute_with_fixture(
                 .ok_or("candidate has no publication sequence")?;
             shutdown.check()?;
             run.phase(Phase::Publication);
-            let sequence =
-                publication::promote_locked(&mut writer, generation, expected, false, job).await?;
+            let sequence = match mode {
+                ServingMode::Public => {
+                    publication::promote_locked(&mut writer, generation, expected, false, job)
+                        .await?
+                }
+                ServingMode::Private => {
+                    publication::promote_private_locked(
+                        &mut writer,
+                        generation,
+                        expected,
+                        false,
+                        job,
+                    )
+                    .await?
+                }
+            };
             report.published_sequence = Some(sequence);
         }
         Result::Ok(outcome)
@@ -354,17 +369,26 @@ async fn execute_with_fixture(
     })
 }
 
-async fn resume_candidate(writer: &Writer, job: i64, report: &mut Report) -> Result<bool> {
+async fn resume_candidate(
+    writer: &Writer,
+    mode: ServingMode,
+    job: i64,
+    report: &mut Report,
+) -> Result<bool> {
+    let lane = publication::lane_table(mode);
     let row = writer
         .client
         .query_opt(
-            "SELECT g.id, encode(g.manifest_digest, 'hex'), a.expected_sequence, a.expires_us,
+            &format!(
+                "SELECT g.id, encode(g.manifest_digest, 'hex'), a.expected_sequence, a.expires_us,
                 encode(a.selection, 'hex'), cardinality(a.expected_rfc_ids), live.generation_id
          FROM rfc.sync_jobs j JOIN rfc.generations g ON g.id = j.generation_id
-         JOIN rfc.generation_audit a ON a.generation_id = g.id CROSS JOIN rfc.active_generation live
-         WHERE j.id = $1 AND j.state = 'running' AND g.state = 'ready' AND live.singleton
+         JOIN rfc.generation_audit a ON a.generation_id = g.id
+         CROSS JOIN (SELECT generation_id,publication_sequence FROM {lane}) live
+         WHERE j.id = $1 AND j.state = 'running' AND g.state = 'ready'
            AND a.expected_sequence = live.publication_sequence
-           AND a.expires_us > extract(epoch FROM clock_timestamp()) * 1000000",
+           AND a.expires_us > extract(epoch FROM clock_timestamp()) * 1000000"
+            ),
             &[&job],
         )
         .await?;
@@ -390,24 +414,23 @@ async fn discover(
     (scope, fixture_rules): (Scope, Option<Arc<FixtureRules>>),
     report: &mut Report,
 ) -> Result<Outcome> {
+    let mode = config.primary_mode();
     let (active, sequence, priors, hints) = {
         let _stage = upstream.metrics().span(Stage::Database);
-        shutdown.until(deadline, async {
-            let row = writer.client.query_one(
-                "SELECT generation_id, publication_sequence FROM rfc.active_generation WHERE singleton",
-                &[],
-            ).await?;
-            let active: Option<i64> = row.try_get(0)?;
-            let priors = match active {
-                Some(generation) => load_prior(writer, generation).await?,
-                None => BTreeMap::new(),
-            };
-            let hints = match report.job_id {
-                Some(job) => load_hints(writer, job).await?,
-                None => BTreeSet::new(),
-            };
-            Ok((active, row.try_get::<_, i64>(1)?, priors, hints))
-        }).await?
+        shutdown
+            .until(deadline, async {
+                let (active, sequence) = publication::lane_pointer(&writer.client, mode).await?;
+                let priors = match active {
+                    Some(generation) => load_prior(writer, generation).await?,
+                    None => BTreeMap::new(),
+                };
+                let hints = match report.job_id {
+                    Some(job) => load_hints(writer, job).await?,
+                    None => BTreeSet::new(),
+                };
+                Ok((active, sequence, priors, hints))
+            })
+            .await?
     };
     report.active_generation_id = active;
     report.publication_sequence = sequence;
@@ -655,6 +678,8 @@ async fn discover(
         run.phase(Phase::CandidateValidation);
         let candidate_selection = candidate::Selection {
             scope,
+            mode,
+            owns_audit: true,
             context: checkpoint,
             inventory: report
                 .inventory_digest
@@ -669,6 +694,11 @@ async fn discover(
             documents,
             batch_size: config.ingestion.database.batch_size as usize,
         };
+        let private_selection = (mode == ServingMode::Public
+            && scope == Scope::Full
+            && report.job_id.is_some()
+            && config.serves(ServingMode::Private))
+        .then(|| candidate_selection.clone());
         let (_, expires) = audited.window();
         let (generation, manifest) = candidate::seal(
             writer,
@@ -683,6 +713,27 @@ async fn discover(
         report.expected_publication_sequence = Some(sequence);
         report.promotion_deadline_us = Some(expires);
         report.acquisition.membership_committed = report.expected_txt;
+        if let Some(mut private_selection) = private_selection {
+            let attempt = async {
+                private_selection.mode = ServingMode::Private;
+                private_selection.owns_audit = false;
+                let (_, sequence) =
+                    publication::lane_pointer(&writer.client, ServingMode::Private).await?;
+                private_selection.sequence = sequence;
+                let (private, _) =
+                    candidate::seal(writer, private_selection, &mut audited, None, shutdown)
+                        .await?;
+                publication::promote_private_locked(writer, private, sequence, false, None).await
+            }
+            .await;
+            if let Err(error) = attempt {
+                run.event(
+                    Level::Warn,
+                    "private_rfc_publication_deferred",
+                    || json!({"diagnostic":run.diagnose(&*error)}),
+                );
+            }
+        }
         if audited.commit().is_err() {
             run.event(
                 Level::Warn,
@@ -897,7 +948,7 @@ fn verify_local(
     shutdown: &Shutdown,
     deadline: Instant,
 ) -> Result<u64> {
-    let reader = BlobReader::open(&mirror_root(), false)?;
+    let reader = BlobReader::open_canonical(&mirror_root())?;
     let mut unspent = available;
     for (digest, length) in objects {
         shutdown.check()?;

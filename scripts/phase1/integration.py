@@ -160,6 +160,7 @@ def failed(command, environment, expected):
 
 
 def exercise_roles(project, generation):
+    projected = project.sql("SELECT max(version)>=22 FROM rfc.schema_migrations") == "t"
     assert project.sql("SHOW default_transaction_read_only", SERVE) == "on"
     assert project.sql("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", SERVE) == "t"
     assert project.sql("SELECT count(*) FROM pg_authid WHERE rolname IN ('rfc_serve','rfc_sync') "
@@ -171,8 +172,10 @@ def exercise_roles(project, generation):
                        "SELECT has_function_privilege('rfc_serve','rfc.acl_probe()','EXECUTE'); ROLLBACK") == "f"
     assert project.sql("SELECT current_setting('server_encoding') || ':' || datlocale || ':' || datlocprovider::text "
                        "FROM pg_database WHERE datname = current_database()") == "UTF8:und:i"
-    assert project.sql("SELECT count(*) FROM rfc.text_chunks WHERE "
-                       "search_vector @@ plainto_tsquery('pg_catalog.simple', 'MUST')", SERVE) == "2"
+    fts = "SELECT count(*) FROM rfc.text_chunks WHERE search_vector @@ plainto_tsquery('pg_catalog.simple', 'MUST')"
+    assert project.sql(fts, SYNC if projected else SERVE) == "2"
+    if projected:
+        project.denied_sql(fts, SERVE)
     for query in (
         "INSERT INTO rfc.rfc_identities VALUES (1)",
         "UPDATE rfc.generation_documents SET title = 'denied'",
@@ -213,16 +216,17 @@ def exercise_roles(project, generation):
     for query in immutable:
         project.denied_sql(query, SYNC, "23514")
     for outcome in ("COMMIT", "ROLLBACK"):
-        lock = f"SELECT pg_try_advisory_xact_lock({generation}::bigint)"
+        lock = f"SELECT pg_try_advisory_xact_lock({-4 if projected else generation}::bigint)"
+        reader_lock = "rfc_public_read.lock_policy()" if projected else f"pg_advisory_xact_lock_shared({generation}::bigint)"
         with subprocess.Popen(project.psql(SERVE), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, env=project.env) as reader:
             try:
                 reader.stdin.write("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;\n")
                 reader.stdin.write("SET LOCAL idle_in_transaction_session_timeout = '15s';\n"
-                                   f"SELECT pg_advisory_xact_lock_shared({generation}::bigint);\n")
+                                   f"SELECT {reader_lock};\n")
                 reader.stdin.flush()
                 assert select.select([reader.stdout], [], [], 6)[0], "reader lock timed out"
-                assert reader.stdout.readline().rstrip("\n") == ""
+                assert reader.stdout.readline().strip() == ""
                 assert project.sql(lock, SYNC) == "f"
                 reader.stdin.write(f"{outcome};\n")
                 reader.stdin.close()
@@ -330,7 +334,8 @@ def restore(source, fresh, manifests, work):
     for service in ("serve", "sync"):
         fresh.check(service)
     for generation, digest in manifests:
-        assert fresh.fixture("serve", "verify", generation) == f"verified {generation} {digest}"
+        assert fresh.fixture("serve", "verify", generation) == f"checked {generation}"
+        assert fresh.fixture("sync", "verify-canonical", generation) == f"verified {generation} {digest}"
     exercise_roles(fresh, manifests[0][0])
     exercise_isolation(fresh)
     print("Fresh PostgreSQL and mirror restore verified all fixture digests, ranges and manifests")
@@ -376,14 +381,15 @@ def main():
             assert first_id != second_id and first_digest == second_digest
             print(f"Fixture manifest {manifests[0][1]} for two ready generations", flush=True)
             for generation, digest in manifests:
-                assert source.fixture("serve", "verify", generation) == f"verified {generation} {digest}"
+                assert source.fixture("serve", "verify", generation) == f"checked {generation}"
+                assert source.fixture("sync", "verify-canonical", generation) == f"verified {generation} {digest}"
             exercise_roles(source, manifests[0][0])
             exercise_config(source)
             exercise_isolation(source)
             exercise_files(source)
             source.run("up", "-d", "--force-recreate", "--wait", "--wait-timeout", "65", "postgres", timeout=100)
             for generation, digest in manifests:
-                assert source.fixture("serve", "verify", generation) == f"verified {generation} {digest}"
+                assert source.fixture("serve", "verify", generation) == f"checked {generation}"
             fresh = Project(work / "restored", driver, args.image_prefix, docker, f"{work.name}-restored")
             try:
                 fresh.start()

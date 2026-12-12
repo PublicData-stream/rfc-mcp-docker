@@ -61,6 +61,10 @@ jobs:
           cargo test --workspace --all-features --frozen
       - name: Exercise the HTTP parser with seeded mutations
         run: python3 -B scripts/phase8/http-smoke.py
+      - name: Exercise the Private ingress fixture
+        run: |
+          cargo build -p rfc-mcp-docker --bin rfc-mcp-docker-serve --features phase16-fixtures --frozen
+          python3 -B scripts/phase16/private_ingress.py --serve "$CARGO_TARGET_DIR/debug/rfc-mcp-docker-serve"
 
   docker-e2e:
     name: Docker E2E (${{ matrix.arch }})
@@ -70,10 +74,10 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-26.04
-            cases: '["phase0","phase1","phase2","phase3","phase4","phase5","phase6","phase6-legacy","phase7","phase8","bootstrap-quick","https-publication","https-faults","auto-upgrade","phase10","phase11","phase12","phase13","phase14","phase15"]'
+            cases: '["phase0","phase1","phase2","phase3","phase4","phase5","phase6","phase6-legacy","phase7","phase8","bootstrap-quick","https-publication","https-faults","auto-upgrade","phase10","phase11","phase12","phase13","phase14","phase15","phase16-storage"]'
           - arch: arm64
             runner: ubuntu-26.04-arm
-            cases: '["phase0","phase5","phase7","https-faults","auto-upgrade","phase10","phase11","phase12","phase13","phase14","phase15"]'
+            cases: '["phase0","phase5","phase7","https-faults","auto-upgrade","phase10","phase11","phase12","phase13","phase14","phase15","phase16-storage"]'
     uses: ./.github/workflows/docker-e2e.yml
     with:
       arch: ${{ matrix.arch }}

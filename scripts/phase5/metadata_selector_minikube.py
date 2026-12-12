@@ -48,7 +48,7 @@ def smoke(args, phase5):
                 first = int(seed.reconcile()["generation_id"])
                 seed.activate(first, 0)
                 second, changed = phase5.stage_numbered_candidate(seed, sources, status_change=True)
-                expected = json.loads(seed.invoke("serve", "verify-restore"))
+                expected = json.loads(seed.invoke("sync", "verify-restore"))
                 phase8["dump"](seed.command(), seed.env, archive)
                 seed.run("stop", "fixtures", "postgres", timeout=50)
                 probe.prepare_inputs(seed, rfc_only=True)
@@ -70,7 +70,7 @@ def smoke(args, phase5):
                           ))
                 return probe.done(name)
 
-            assert json.loads(driver_pod("verify-pair", "serve", 10001, False, "verify-restore")) == expected
+            assert json.loads(driver_pod("verify-pair", "sync", 10002, False, "verify-restore")) == expected
             probe.pod("fixtures", f"{args.image_prefix}-fixtures", 10004, ["/bin/sleep", "1800"])
             probe.kubectl("wait", "--for=condition=Ready", "pod/fixtures", "--timeout=60s")
             probe.applications()

@@ -212,3 +212,33 @@ historic evidence conflicts remain effective. `private_safety_state` reports
 the latest non-license restriction epoch without changing the existing public
 rights epoch. An audited domain-clarification workflow and private enforcement
 are still required before enabling Private Mode.
+
+### Schema 22 restriction clarification
+
+Use the private Sync CLI to inspect the exact restriction, evidence digest,
+and current ledger head.
+
+~~~sh
+rfc-mcp-docker-sync policy restriction-evidence --epoch "$RESTRICTION_EPOCH"
+rfc-mcp-docker-sync policy clarify-restriction --epoch "$RESTRICTION_EPOCH" \
+  --evidence "$EVIDENCE" --domain license --reviewer "$REVIEWER" \
+  --review-ref "$REFERENCE" --expect-epoch "$RIGHTS_EPOCH" \
+  --expect-clarifications "$CLARIFICATION_SEQUENCE"
+~~~
+
+Only historically unclassified restrictions are eligible. The ledger links
+the decision to the original mask and evidence, the authenticated Sync
+identity, and the named reviewer. Public Mode continues to apply the
+original mask. A clarification advances the Private safety epoch. An
+additional safety hold can cover an operation already denied on license
+grounds.
+
+Set `RFC_POLICY_JOURNAL_DIR` on the operator command and startup rights
+preflight to a private directory on independently protected storage. On a
+fresh or verified current database, use `policy init-ledger` once to record
+the trusted head. A policy change durably writes `pending.json` before
+committing and keeps `head.json` until the database confirms the transition.
+On restore, replay the trusted pending record when present and the trusted
+head otherwise. `draft replay-ledger` checks the supplied ledger against the
+independent journal when configured. Run `policy refresh-startup` to verify
+the database and finalize any committed transition before opening ingress.

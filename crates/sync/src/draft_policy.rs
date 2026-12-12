@@ -166,6 +166,7 @@ pub(crate) async fn run(
             let tx = writer.client.transaction().await?;
             tx.batch_execute("SET LOCAL synchronous_commit=on").await?;
             crate::policy_cli::fence(&tx).await?;
+            crate::draft_acquisition::ledger::verify_journal(&tx).await?;
             let epoch: i64 = tx
                 .query_one(
                     "SELECT rfc.deny_draft_rights($1,$2,$3,$4,$5,$6)",
@@ -173,7 +174,7 @@ pub(crate) async fn run(
                 )
                 .await?
                 .try_get(0)?;
-            tx.commit().await?;
+            crate::draft_acquisition::ledger::commit_policy(tx).await?;
             println!(
                 "{}",
                 json!({"revision":id.to_string(),"rights_epoch":epoch})

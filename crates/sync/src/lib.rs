@@ -1,6 +1,8 @@
 //! Candidate-writing repository for the synchronization executable.
 
-use rfc_core::{BlobDigest, ByteRange, Coverage, GenerationId, Relation, RfcNumber, SectionId};
+use rfc_core::{
+    BlobDigest, ByteRange, Coverage, GenerationId, Relation, RfcNumber, SectionId, ServingMode,
+};
 use rfc_storage::{
     blob::{BlobWriter, DurableBlob},
     manifest::identity,
@@ -31,6 +33,8 @@ mod metrics;
 mod monitor;
 mod parse;
 mod policy;
+mod projection;
+pub use projection::prepare_public as prepare_public_projection;
 pub mod policy_cli;
 mod publication;
 mod recovery;
@@ -124,22 +128,38 @@ impl Writer {
         &mut self,
         parser: &str,
         index: &str,
+        mode: ServingMode,
         job: Option<i64>,
     ) -> Result<GenerationId> {
         rfc_storage::fixture_boundary("before_candidate_insert");
         let tx = self.client.transaction().await?;
-        let row = tx.query_one(
-            "INSERT INTO rfc.generations (parser_version, index_version) VALUES ($1, $2) RETURNING id",
-            &[&parser, &index],
-        ).await?;
+        let insert = match mode {
+            ServingMode::Public => {
+                "INSERT INTO rfc.generations (parser_version,index_version) VALUES ($1,$2) RETURNING id"
+            }
+            ServingMode::Private => {
+                "INSERT INTO rfc.generations (parser_version,index_version,serving_mode) VALUES ($1,$2,'private') RETURNING id"
+            }
+        };
+        let row = tx.query_one(insert, &[&parser, &index]).await?;
         let id: i64 = row.try_get(0)?;
         if let Some(job) = job {
-            let attached = tx.execute(
-                "UPDATE rfc.sync_jobs SET generation_id = $2,
-                    expected_publication_sequence = (SELECT publication_sequence FROM rfc.active_generation WHERE singleton)
-                 WHERE id = $1 AND state = 'running'",
-                &[&job, &id],
-            ).await?;
+            let pointer = match mode {
+                ServingMode::Public => "rfc.active_generation WHERE singleton",
+                ServingMode::Private => {
+                    "rfc.private_publication_lanes WHERE corpus='rfc' AND enabled"
+                }
+            };
+            let attached = tx
+                .execute(
+                    &format!(
+                        "UPDATE rfc.sync_jobs SET generation_id = $2,
+                    expected_publication_sequence = (SELECT publication_sequence FROM {pointer})
+                 WHERE id = $1 AND state = 'running'"
+                    ),
+                    &[&job, &id],
+                )
+                .await?;
             if attached != 1 {
                 return Err("synchronization job is no longer running".into());
             }
@@ -438,13 +458,29 @@ impl Candidate<'_> {
     }
 
     async fn prepare_readiness(&self) -> Result<BlobDigest> {
+        self.prepare_mode_readiness(ServingMode::Public).await
+    }
+
+    async fn prepare_mode_readiness(&self, mode: ServingMode) -> Result<BlobDigest> {
         rfc_storage::fixture_boundary("before_readiness");
         let generation = self.generation();
         self.tx.query_one("SELECT id FROM rfc.generations WHERE id = $1 AND state = 'building' FOR NO KEY UPDATE",
             &[&generation]).await?;
         let manifest = load_manifest(&self.tx, self.id).await?;
-        let format = manifest.version();
-        let (bytes, digest) = manifest.encode();
+        let (format, bytes, digest) = match mode {
+            ServingMode::Public => {
+                let format = manifest.version();
+                let (bytes, digest) = manifest.encode();
+                (format, bytes, digest)
+            }
+            ServingMode::Private => {
+                use rfc_storage::serving::rfc;
+                let mirror = BlobWriter::open(&mirror_root())?;
+                let approvals = rfc::record(&self.tx, self.id, &mirror).await?;
+                let (bytes, digest) = rfc::encode(manifest, self.id, approvals)?;
+                (rfc::FORMAT, bytes, digest)
+            }
+        };
         self.tx.execute(
             "UPDATE rfc.generations SET state = 'ready', manifest_format = $2, manifest_bytes = $3, manifest_digest = $4::bytea WHERE id = $1",
             &[&generation, &format, &bytes, &digest.as_bytes().as_slice()],

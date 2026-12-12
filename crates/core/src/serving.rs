@@ -24,6 +24,21 @@ impl ServingMode {
             _ => None,
         }
     }
+
+    /// Keep the historical Public signing key and separate Private cursors
+    /// even if an operator accidentally provisions matching secret bytes.
+    pub fn cursor_key(self, secret: [u8; 48]) -> [u8; 48] {
+        match self {
+            Self::Public => secret,
+            Self::Private => {
+                let mut key = [0; 48];
+                let mut hasher =
+                    blake3::Hasher::new_derive_key("RFC MCP Private cursor signing v1");
+                hasher.update(&secret).finalize_xof().fill(&mut key);
+                key
+            }
+        }
+    }
 }
 
 impl fmt::Display for ServingMode {
@@ -45,5 +60,15 @@ mod tests {
         for value in ["", "Private", "private ", "both", "unknown"] {
             assert_eq!(ServingMode::parse(value), None);
         }
+    }
+
+    #[test]
+    fn cursor_keys_preserve_public_and_bind_private_to_its_mode() {
+        let secret = [31; 48];
+        assert_eq!(ServingMode::Public.cursor_key(secret), secret);
+        let private = ServingMode::Private.cursor_key(secret);
+        assert_ne!(private, secret);
+        assert_eq!(private, ServingMode::Private.cursor_key(secret));
+        assert_ne!(private, ServingMode::Private.cursor_key([30; 48]));
     }
 }

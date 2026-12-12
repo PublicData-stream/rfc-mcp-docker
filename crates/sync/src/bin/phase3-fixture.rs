@@ -81,8 +81,8 @@ async fn main() -> Result<()> {
 // The caller keeps writers stopped for the entire verification.
 async fn verify_restore() -> Result<()> {
     const CAP: usize = 64 * 1024 * 1024;
-    let db = connect(RuntimeRole::Serve).await?;
-    let store = BlobReader::open(&mirror_root(), true)?;
+    let db = connect(RuntimeRole::Sync).await?;
+    let store = BlobReader::open_canonical(&mirror_root())?;
     let mut inventory = BTreeMap::new();
     for row in db
         .query(

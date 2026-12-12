@@ -131,7 +131,7 @@ impl<'a> DraftReadGuard<'a> {
         {
             return Err("Draft generation is unavailable".into());
         }
-        let mirror = BlobReader::open(&mirror_root(), false)?;
+        let mirror = BlobReader::open_canonical(&mirror_root())?;
         let fence = mirror.generation_fence(generation)?;
         tx.query_one(
             "SELECT id FROM rfc.draft_generations WHERE id = $1 AND state IN ('published', 'retained')",
@@ -159,7 +159,7 @@ impl<'a> DraftReadGuard<'a> {
         let Some(row) = tx
             .query_opt(
                 "SELECT id,coalesce(active_sequence,last_publication_sequence)
-            FROM rfc.draft_public_generations
+            FROM draft_public_generations
             WHERE (($1::bigint IS NULL AND active_sequence IS NOT NULL) OR id=$1)
                   AND (manifest_format = 9 OR $2::boolean)",
                 &[&requested, &allow_sample],
@@ -181,10 +181,11 @@ impl<'a> DraftReadGuard<'a> {
             return Ok(None);
         }
         let (mirror, fence) = loop {
-            let result = BlobReader::open(&mirror_root(), true).and_then(|mirror| {
-                let fence = mirror.generation_fence(generation)?;
-                Ok((mirror, fence))
-            });
+            let result = BlobReader::open_serve(&mirror_root(), rfc_core::ServingMode::Public)
+                .and_then(|mirror| {
+                    let fence = mirror.generation_fence(generation)?;
+                    Ok((mirror, fence))
+                });
             match result {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -192,10 +193,10 @@ impl<'a> DraftReadGuard<'a> {
                 ready => break ready?,
             }
         };
-        let row = tx.query_opt("SELECT rights_epoch FROM rfc.policy_state WHERE singleton
-            AND EXISTS (SELECT FROM rfc.draft_public_generations WHERE id=$1
+        let row = tx.query_opt("SELECT rights_epoch FROM policy_state WHERE singleton
+            AND EXISTS (SELECT FROM draft_public_generations WHERE id=$1
                 AND ($2::boolean OR active_sequence IS NOT NULL))
-            AND ($2::boolean OR EXISTS (SELECT FROM rfc.draft_public_revisions WHERE generation_id=$1))",
+            AND ($2::boolean OR EXISTS (SELECT FROM draft_public_revisions WHERE generation_id=$1))",
             &[&raw, &pinned.is_some()]).await?;
         let Some(row) = row else {
             tx.rollback().await?;
@@ -239,7 +240,7 @@ impl<'a> DraftReadGuard<'a> {
         let rows = self
             .tx
             .query(
-                "SELECT name,revision,facts::text FROM rfc.draft_public_revisions
+                "SELECT name,revision,facts::text FROM draft_public_revisions
             WHERE generation_id=$1 AND ($2::text IS NULL OR name=$2)
                 AND (name,revision)>($3::text,$4)
             ORDER BY name,revision LIMIT $5",
@@ -261,7 +262,7 @@ impl<'a> DraftReadGuard<'a> {
         let generation = i64::try_from(self.generation.get())?;
         self.tx
             .query_opt(
-                "SELECT facts::text FROM rfc.draft_public_revisions
+                "SELECT facts::text FROM draft_public_revisions
             WHERE (generation_id,name,revision)=($1,$2,$3)",
                 &[
                     &generation,
@@ -278,7 +279,7 @@ impl<'a> DraftReadGuard<'a> {
         let generation = i64::try_from(self.generation.get())?;
         self.tx
             .query_opt(
-                "SELECT byte_length::bigint FROM rfc.draft_public_artifacts
+                "SELECT byte_length::bigint FROM draft_public_artifacts
             WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')",
                 &[
                     &generation,
@@ -365,10 +366,7 @@ impl DraftReadGuard<'_> {
     pub async fn rights_epoch(&self) -> Result<i64> {
         Ok(self
             .tx
-            .query_one(
-                "SELECT rights_epoch FROM rfc.policy_state WHERE singleton",
-                &[],
-            )
+            .query_one("SELECT rights_epoch FROM policy_state WHERE singleton", &[])
             .await?
             .try_get(0)?)
     }
@@ -397,7 +395,7 @@ impl DraftReadGuard<'_> {
     ) -> Result<Option<AuthorizedMember>> {
         let sql = if self.public_sequence.is_some() {
             "SELECT decision::text,approval::bytea,digest::bytea,byte_length::bigint,denied,indexes::text,operations
-             FROM rfc.draft_public_artifacts WHERE (generation_id,name,revision,format)=($1,$2,$3,$4)"
+             FROM draft_public_artifacts WHERE (generation_id,name,revision,format)=($1,$2,$3,$4)"
         } else {
             "SELECT p.decision::text, p.identity::bytea,a.digest::bytea,a.byte_length::bigint,
                     rfc.draft_denied(m.name,m.revision), m.indexes::text, m.operations

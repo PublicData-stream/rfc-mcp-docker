@@ -16,7 +16,7 @@ x-db-client: &db-client
   RFC_DB_PASSWORD_FILE: /run/secrets/db_password
 
 x-schema-target: &schema-target
-  RFC_STORAGE_SCHEMA_TARGET: "21"
+  RFC_STORAGE_SCHEMA_TARGET: "22"
 
 x-sync-staging: &sync-staging
   volumes:
@@ -111,14 +111,21 @@ services:
     <<: *db-preflight
     depends_on:
       postgres: {condition: service_healthy}
-      sync-db-preflight: {condition: service_completed_successfully}
+      sync-projection-preflight: {condition: service_completed_successfully}
     image: ${RFC_SERVE_IMAGE:?Set RFC_SERVE_IMAGE}
     user: "10001:10001"
-    environment: *db-client
+    environment:
+      <<: *db-client
+      RFC_MIRROR_LAYOUT: projection
     secrets:
       - {source: db_ca, target: db_ca}
       - {source: serve_database_password, target: db_password}
-    volumes: [mirror:/mirror:ro]
+    volumes:
+      - type: volume
+        source: mirror
+        target: /mirror
+        read_only: true
+        volume: {nocopy: true, subpath: serve/public}
     networks: [db_read]
 
   sync-db-preflight:
@@ -149,6 +156,21 @@ services:
     volumes: [mirror:/mirror:rw]
     networks: [db_write]
 
+  sync-projection-preflight:
+    <<: *db-preflight
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    mem_limit: 2g
+    command: [--prepare-public-projection]
+    depends_on:
+      sync-rights-preflight: {condition: service_completed_successfully}
+    environment: *db-client
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: sync_database_password, target: db_password}
+    volumes: [mirror:/mirror:rw]
+    networks: [db_write]
+
   rfc-mcp-docker-serve:
     <<: *runtime
     image: ${RFC_SERVE_IMAGE:?Set RFC_SERVE_IMAGE}
@@ -159,6 +181,7 @@ services:
     depends_on: *db-verified
     environment:
       <<: *db-client
+      RFC_MIRROR_LAYOUT: projection
       RFC_MCP_BIND: ${RFC_INGRESS_SERVE_IP:?Set RFC_INGRESS_SERVE_IP}:8780
       RFC_MCP_HOSTS: ${RFC_MCP_HOSTS:?Set RFC_MCP_HOSTS}
       RFC_MCP_ORIGINS: ${RFC_MCP_ORIGINS:-}
@@ -177,7 +200,11 @@ services:
       RFC_SYNC_SERVE_KEY_ID: ${RFC_SYNC_SERVE_KEY_ID:?Set RFC_SYNC_SERVE_KEY_ID}
       RFC_SYNC_SERVE_KEY_FILE: /run/secrets/notify_key
     volumes:
-      - mirror:/mirror:ro
+      - type: volume
+        source: mirror
+        target: /mirror
+        read_only: true
+        volume: {nocopy: true, subpath: serve/public}
     secrets:
       - {source: db_ca, target: db_ca}
       - {source: serve_database_password, target: db_password}

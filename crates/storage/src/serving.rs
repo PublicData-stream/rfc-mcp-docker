@@ -7,6 +7,8 @@ use crate::manifest::identity;
 use rfc_core::{BlobDigest, GenerationId, ServingMode};
 use serde::{Deserialize, Serialize};
 
+pub mod rfc;
+
 pub const PRIVATE_APPROVAL_BASIS: &str = "private_mode_auto";
 
 /// Approval for one exact artifact or metadata representation. The observation

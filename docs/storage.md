@@ -2,9 +2,16 @@
 
 ## Mirror layout and durability
 
-The mirror is a Linux filesystem exposed through a Docker Compose named volume. Give sync UID 10002 write access to its root and mount it read-only for serve UID 10001. Feed has no mirror mount. Provision the mirror root for sync ownership with mode 0755. Sync creates the private `staging` and `quarantine` directories with mode 0700. Canonical files have mode 0444.
+The mirror is a Linux filesystem exposed through a Docker Compose named volume. Give Sync UID 10002 write access to its root. In the maintained Schema 22 configuration, Public Serve UID 10001 mounts only the read-only Public subtree. Feed has no mirror mount. Provision the mirror root for Sync ownership with mode 0755. Sync creates the private `staging` and `quarantine` directories with mode 0700. Canonical files have mode 0444.
 
 Use the [mirror volume examples](deployment.md#mirror-volume) for Docker-managed or bind-backed storage. Sync keeps in-flight originals and the shared HTTPS lease in the private spool, and rsync audit receipts and quarantine in the separate audit filesystem. Keep matched PostgreSQL and canonical mirror backups when changing volume backing or qualifying older application versions. [Private staging setup](deployment.md#private-sync-staging) · [Backup and restore](publication.md#backup-and-restore)
+
+The projection preflight prepares the mode marker and served originals for
+protected generations in `serve/public`. Sync validates that each canonical
+hard link occupies its exact projection path. A projected generation fence
+uses the same locked inode as its canonical name. Backups copy canonical
+originals once. Reconstruct the serving projection during startup after a
+verified restore.
 
 ```text
 /mirror/

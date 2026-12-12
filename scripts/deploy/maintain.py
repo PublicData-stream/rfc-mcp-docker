@@ -27,7 +27,7 @@ TARGET = ROOT / "19/docker"
 RECEIPT = ".rfc-pg18-import.json"
 MANAGED = ROOT / ".rfc-managed-system-id"
 SECRET_DIR = Path("/run/secrets")
-ROLES = ("postgres", "rfc_serve", "rfc_sync")
+ROLES = ("postgres", "rfc_serve", "rfc_sync", "rfc_serve_private")
 INVENTORY = {
     "pointer": "SELECT generation_id,publication_sequence FROM rfc.active_generation",
     "readable": "SELECT id FROM rfc.generations WHERE state IN ('published','retained') ORDER BY id",
@@ -232,8 +232,10 @@ def bootstrap(socket, *, create_database=True, verifiers=None):
     sql(socket, args=("-f", str(MIGRATIONS / "roles.sql")))
     for role in ROLES:
         if verifiers is None:
+            if role == "rfc_serve_private" and not (SECRET_DIR / role).is_file():
+                continue
             role_password(socket, role, role)
-        elif verifiers[role]:
+        elif verifiers.get(role):
             verifier = verifiers[role]
             require(re.fullmatch(r"SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+",
                                  verifier), f"{role} requires a SCRAM password verifier")
@@ -292,6 +294,14 @@ def read_inventory(query, history, *, include_draft_jobs=True):
                   AND b.receipt <> rfc.draft_archive_batch_digest(b.generation_id,b.members,b.selection)
             )
         """).strip() == "t", "Draft archive batch differs from its evidence")
+    if 22 in history:
+        queries |= {
+            "private_lanes": "SELECT to_jsonb(l) FROM rfc.private_publication_lanes l ORDER BY corpus",
+            "private_rfc_approvals": "SELECT to_jsonb(a) FROM rfc.private_rfc_approvals a ORDER BY generation_id,rfc_id,representation",
+            "private_rfc_outbox": "SELECT to_jsonb(o) FROM rfc.private_rfc_outbox o ORDER BY publication_sequence",
+            "private_safety_epoch": "SELECT safety_epoch FROM rfc.private_safety_state",
+            "restriction_clarifications": "SELECT to_jsonb(r) FROM rfc.restriction_clarifications r ORDER BY sequence",
+        }
     files = {name: query(statement) for name, statement in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
@@ -388,8 +398,15 @@ SELECT p.oid::regprocedure, pg_get_userbyid(p.proowner), coalesce(p.proacl::text
 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='rfc'
 ORDER BY p.oid::regprocedure::text COLLATE "C"
 """)
+    projections = sql(socket, """
+SELECT n.nspname,c.relname,coalesce(c.relacl::text,''),pg_get_viewdef(c.oid,false)
+FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname IN ('rfc_public_read','rfc_private_read') AND c.relkind='v'
+ORDER BY n.nspname COLLATE "C", c.relname COLLATE "C"
+""")
     state = {name: hashlib.sha256(value.encode()).hexdigest()
              for name, value in (("relations", catalog), ("columns", shape),
+                                 ("serving projection views", projections),
                                  ("routine grants", routines), ("runtime roles", role_state(socket)))}
     for row in catalog.splitlines():
         kind, relation, *_ = row.split("|")
@@ -444,12 +461,14 @@ def backup(source, restore, source_major, source_id, history, files):
         for name, value in files.items():
             (partial / name).write_text(value)
         run([tool("pg_dump"), "-h", str(source), "-U", "postgres", "-d", "rfc", "-Fc",
-             "--schema=rfc", "--lock-wait-timeout=5000", "-f", str(archive)])
+             "--schema=rfc", *(('--schema=rfc_public_read', '--schema=rfc_private_read') if 22 in history else ()),
+             "--lock-wait-timeout=5000", "-f", str(archive)])
         copy_blobs(partial, files["blobs"])
         if 15 in history:
             copy_generation_fences(partial, files)
         verifiers = dict(row.split("|", 1) for row in sql(source,
-            "SELECT rolname,rolpassword FROM pg_authid WHERE rolname IN ('postgres','rfc_serve','rfc_sync')").splitlines())
+            "SELECT rolname,rolpassword FROM pg_authid WHERE rolname IN "
+            "('postgres','rfc_serve','rfc_sync','rfc_serve_private')").splitlines())
         bootstrap(restore, verifiers=verifiers)
         run([tool("pg_restore"), "-h", str(restore), "-U", "postgres", "-d", "rfc",
              "--exit-on-error", "--single-transaction", str(archive)])
@@ -468,7 +487,7 @@ def backup(source, restore, source_major, source_id, history, files):
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 6 if 20 in history else 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
+            "inventory_version": 7 if 22 in history else 6 if 20 in history else 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

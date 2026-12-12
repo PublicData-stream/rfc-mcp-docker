@@ -13,7 +13,7 @@ use axum::{
     Extension, Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{StatusCode, header, uri::Authority},
+    http::{Method, StatusCode, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -46,6 +46,7 @@ use rmcp::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -56,8 +57,13 @@ use tokio::{
 mod client_ip;
 #[path = "public/config.rs"]
 mod config;
+#[path = "public/private_auth.rs"]
+mod private_auth;
 
 use client_ip::ClientIp;
+use private_auth::{Authentication, PeerCertificate};
+
+const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
 const RESPONSE_LIMIT: usize = 256 * 1024;
 const SEARCH_TAIL_RESERVE: usize = 4096;
@@ -380,6 +386,7 @@ struct Admission {
     client_ip: ClientIp,
     hosts: Vec<Authority>,
     origins: Vec<String>,
+    authentication: Option<Authentication>,
     requests: AtomicU64,
     rejected: AtomicU64,
     responses: AtomicU64,
@@ -393,6 +400,7 @@ impl Admission {
         hosts: Vec<Authority>,
         origins: Vec<String>,
         draft: config::DraftSettings,
+        authentication: Option<Authentication>,
     ) -> Self {
         Self {
             rg,
@@ -404,6 +412,7 @@ impl Admission {
             client_ip,
             hosts,
             origins,
+            authentication,
             requests: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             responses: AtomicU64::new(0),
@@ -497,6 +506,29 @@ async fn admit(
     if !admission.take(source, now) {
         return admission.overloaded();
     }
+    let mut credential = None;
+    if let Some(authentication) = &admission.authentication {
+        let has_query = request.uri().query().is_some();
+        if request.method() == Method::GET
+            && request.uri().path() == RESOURCE_METADATA
+            && !has_query
+        {
+            return authentication.discovery();
+        }
+        if !authentication.authorized(&request) {
+            return authentication.reject();
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(value) = request.headers().get(header::AUTHORIZATION) {
+            let mut value = value.clone();
+            value.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, value);
+        }
+        credential = Some((
+            headers,
+            request.extensions().get::<PeerCertificate>().cloned(),
+        ));
+    }
     let deadline = now + REQUEST_TIMEOUT;
     let rights = Arc::new(Mutex::new(None));
     request.extensions_mut().insert(RequestBudget {
@@ -509,6 +541,12 @@ async fn admit(
         let Ok(body) = to_bytes(body, RESPONSE_LIMIT).await else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
+        if let (Some(authentication), Some((headers, peer))) =
+            (&admission.authentication, &credential)
+            && !authentication.authorized_parts(headers, peer.as_ref(), false)
+        {
+            return authentication.reject();
+        }
         parts.headers.insert(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-store"),
@@ -527,9 +565,16 @@ async fn admit(
         if let Some(rights) = rights {
             rfc_storage::fixture_boundary("before_policy_response");
             let protocol = parts.headers.get("mcp-protocol-version").cloned();
+            let authentication = admission.authentication.clone();
             let response = admission
                 .pool
                 .authorize_response(rights.epoch, deadline, move || {
+                    if let (Some(authentication), Some((headers, peer))) =
+                        (&authentication, &credential)
+                        && !authentication.authorized_parts(headers, peer.as_ref(), false)
+                    {
+                        return authentication.reject();
+                    }
                     Response::from_parts(parts, Body::from(body))
                 })
                 .await;
@@ -665,6 +710,45 @@ fn settings(name: &str) -> io::Result<Vec<String>> {
         .collect()
 }
 
+pub fn check_private_ingress() -> ProbeResult {
+    Authentication::load(config::private_auth_settings()?)?;
+    println!("Private ingress configuration verified");
+    Ok(())
+}
+
+pub async fn refresh_oidc_keys() -> ProbeResult {
+    private_auth::refresh_oidc_keys(config::private_auth_settings()?).await?;
+    println!("Private OIDC key snapshot refreshed");
+    Ok(())
+}
+
+#[cfg(feature = "phase16-fixtures")]
+pub async fn ingress_fixture() -> ProbeResult {
+    let authentication = Authentication::load(config::private_auth_settings()?)?;
+    let router = super::mcp::router()
+        .route(RESOURCE_METADATA, get(|| async { StatusCode::NOT_FOUND }))
+        .route_layer(middleware::from_fn_with_state(
+            authentication.clone(),
+            async |State(auth): State<Authentication>, request: Request, next: Next| {
+                if request.method() == Method::GET
+                    && request.uri().path() == RESOURCE_METADATA
+                    && request.uri().query().is_none()
+                {
+                    return auth.discovery();
+                }
+                if !auth.authorized(&request) {
+                    return auth.reject();
+                }
+                next.run(request).await
+            },
+        ));
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    println!("{}", listener.local_addr()?.port());
+    let (_stop, stopped) = watch::channel(false);
+    serve_http(listener, router, true, stopped, Some(authentication)).await?;
+    Ok(())
+}
+
 pub async fn run() -> ProbeResult {
     let public_addr: SocketAddr = setting("RFC_MCP_BIND", "127.0.0.1:8780")?
         .parse()
@@ -701,7 +785,13 @@ pub async fn run() -> ProbeResult {
                 .map_err(|_| invalid("RFC_MCP_TRUSTED_PROXIES"))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let (settings, pool_config) = config::load()?;
+    let (mut settings, pool_config) = config::load()?;
+    let mode = settings.mode()?;
+    let authentication = settings
+        .private_auth
+        .take()
+        .map(Authentication::load)
+        .transpose()?;
     let search_settings = settings.search;
     let draft = settings.draft;
     let client_ip = ClientIp::load(proxies, settings)?;
@@ -724,7 +814,8 @@ pub async fn run() -> ProbeResult {
     let pub_listener = TcpListener::bind(public_addr).await?;
     let admin_listener = TcpListener::bind(admin_addr).await?;
     eprintln!("RFC MCP listening on {}", pub_listener.local_addr()?);
-    let pool = ServePool::new(pool_config, notification.is_some())?;
+    let key = mode.cursor_key(key);
+    let pool = ServePool::for_mode(pool_config, notification.is_some(), mode)?;
     if draft.expose && pool.public_capacity() < 2 {
         return Err(invalid("Draft exposure requires at least two public database slots").into());
     }
@@ -736,13 +827,17 @@ pub async fn run() -> ProbeResult {
         allowed,
         origins.clone(),
         draft,
+        authentication.clone(),
     ));
-    let public = super::mcp::transport(
+    let mut public = super::mcp::transport(
         Mcp::new(&key, rg.clone(), pool.clone(), search_settings, draft)?,
         Some(hosts),
         origins,
-    )
-    .route_layer(middleware::from_fn_with_state(admission.clone(), admit));
+    );
+    if authentication.is_some() {
+        public = public.route(RESOURCE_METADATA, get(|| async { StatusCode::NOT_FOUND }));
+    }
+    let public = public.route_layer(middleware::from_fn_with_state(admission.clone(), admit));
     let admin = Router::new()
         .route("/live", get(|| async { StatusCode::OK }))
         .route("/ready", get(ready))
@@ -756,10 +851,13 @@ pub async fn run() -> ProbeResult {
             tokio::try_join!(
                 async {
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        serve_http(pub_listener, public, true, stopped.clone()).await?,
+                        serve_http(pub_listener, public, true, stopped.clone(), authentication)
+                            .await?,
                     )
                 },
-                async { Ok(serve_http(admin_listener, admin, false, stopped.clone()).await?) },
+                async {
+                    Ok(serve_http(admin_listener, admin, false, stopped.clone(), None).await?)
+                },
                 async {
                     if let Some((listener, keys)) = notification {
                         let pool = pool.clone();
@@ -850,6 +948,7 @@ async fn serve_http(
     router: Router,
     public: bool,
     mut stop: watch::Receiver<bool>,
+    authentication: Option<Authentication>,
 ) -> io::Result<()> {
     let connections = Arc::new(Semaphore::new(CONNECTIONS));
     let mut requests = JoinSet::new();
@@ -866,30 +965,58 @@ async fn serve_http(
         let router = router
             .clone()
             .layer(Extension(Peer(peer.ip().to_canonical())));
-        let mut stopping = stop.clone();
+        let stopping = stop.clone();
+        let authentication = authentication.clone();
         requests.spawn(async move {
             let _permit = permit;
-            let service = TowerToHyperService::new(router);
-            let mut builder = http1::Builder::new();
-            if public {
-                builder
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(HEADER_TIMEOUT)
-                    .max_buf_size(32 * 1024);
-            }
-            let connection = builder.serve_connection(TokioIo::new(stream), service);
-            tokio::pin!(connection);
-            tokio::select! {
-                biased;
-                _ = async { let _ = stopping.wait_for(|stopped| *stopped).await; } => {
-                    connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
-                }
-                _ = &mut connection => (),
+            if let Some(authentication) = authentication {
+                let Ok(Ok(stream)) =
+                    timeout(HEADER_TIMEOUT, authentication.tls.accept(stream)).await
+                else {
+                    return;
+                };
+                let peer = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(PeerCertificate::verified_chain);
+                let router = match peer {
+                    Some(peer) => router.layer(Extension(peer)),
+                    None => router,
+                };
+                serve_connection(stream, router, public, stopping).await;
+            } else {
+                serve_connection(stream, router, public, stopping).await;
             }
         });
     }
     drop(listener);
     while requests.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    router: Router,
+    public: bool,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let service = TowerToHyperService::new(router);
+    let mut builder = http1::Builder::new();
+    if public {
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_TIMEOUT)
+            .max_buf_size(32 * 1024);
+    }
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        _ = async { let _ = stopping.wait_for(|stopped| *stopped).await; } => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+        _ = &mut connection => (),
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
     blob::BlobReader,
     manifest::{Audit, Coverage, Edge, Ingestion, Manifest, Member},
 };
-use rfc_core::{BlobDigest, ByteRange, GenerationId, RfcNumber};
+use rfc_core::{BlobDigest, ByteRange, GenerationId, RfcNumber, ServingMode};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::env;
 use std::fs::File;
@@ -22,8 +22,8 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 21] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+const SCHEMA_VERSIONS: [i32; 22] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
 ];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
@@ -53,11 +53,36 @@ const PUBLIC_READS: &[&str] = &[
     "source_rights",
     "source_restrictions",
 ];
+const SERVING_PROJECTION: &[&str] = &[
+    "active_generation",
+    "blobs",
+    "byte_index_control",
+    "byte_index_postings",
+    "byte_index_state",
+    "document_lexemes",
+    "document_versions",
+    "edge_evidence",
+    "generation_audit",
+    "generation_documents",
+    "generation_ingestion",
+    "generation_policy",
+    "generation_source_evidence",
+    "generations",
+    "policy_receipts",
+    "policy_state",
+    "relation_coverage",
+    "rfc_relations",
+    "sections",
+    "source_observations",
+    "source_restrictions",
+    "source_rights",
+];
 
 /// Expected role for the executable opening a storage repository.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum RuntimeRole {
     Serve,
+    ServePrivate,
     Sync,
 }
 
@@ -65,16 +90,60 @@ impl RuntimeRole {
     fn name(self) -> &'static str {
         match self {
             Self::Serve => "rfc_serve",
+            Self::ServePrivate => "rfc_serve_private",
             Self::Sync => "rfc_sync",
         }
     }
 
+    fn read_schema(self) -> &'static str {
+        match self {
+            Self::Serve => "rfc_public_read",
+            Self::ServePrivate => "rfc_private_read",
+            Self::Sync => "",
+        }
+    }
+
+    pub fn for_mode(mode: ServingMode) -> Self {
+        match mode {
+            ServingMode::Public => Self::Serve,
+            ServingMode::Private => Self::ServePrivate,
+        }
+    }
+
     fn privileges(self, schema: usize) -> Vec<String> {
+        if schema >= 22 && self != Self::Sync {
+            let projection = self.read_schema();
+            let mut grants = vec![
+                "schema_migrations:SELECT".to_owned(),
+                format!("{projection}.lock_generation(bigint):EXECUTE"),
+                format!("{projection}.lock_policy():EXECUTE"),
+            ];
+            grants.extend(
+                SERVING_PROJECTION
+                    .iter()
+                    .map(|name| format!("{projection}.{name}:SELECT")),
+            );
+            if self == Self::Serve {
+                grants.extend(
+                    [
+                        "rfc_public_read.draft_public_generations:SELECT",
+                        "rfc_public_read.draft_public_revisions:SELECT",
+                        "rfc_public_read.draft_public_artifacts:SELECT",
+                        "draft_read_lock(bigint):EXECUTE",
+                        "draft_denied(text,smallint):EXECUTE",
+                        "observe_draft_publication(bigint,bigint,bytea,text):EXECUTE",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+            return grants;
+        }
         let mut grants: Vec<_> = PUBLIC_READS
             .iter()
             .map(|name| format!("{name}:SELECT"))
             .collect();
         match self {
+            Self::ServePrivate => unreachable!("Private Serve requires projected storage"),
             Self::Serve => grants.extend(
                 [
                     "pg_advisory_xact_lock_shared(bigint):EXECUTE",
@@ -186,6 +255,7 @@ impl RuntimeRole {
         }
         if schema >= 14 {
             let additional: &[&str] = match self {
+                Self::ServePrivate => unreachable!("Private Serve requires projected storage"),
                 Self::Serve => &[
                     "byte_index_control:SELECT",
                     "byte_index_state:SELECT",
@@ -280,6 +350,7 @@ impl RuntimeRole {
         }
         if schema >= 18 {
             let extra: &[&str] = match self {
+                Self::ServePrivate => unreachable!("Private Serve requires projected storage"),
                 Self::Serve => &[
                     "draft_public_generations:SELECT",
                     "draft_public_revisions:SELECT",
@@ -298,6 +369,7 @@ impl RuntimeRole {
         }
         if schema >= 19 {
             let extra: &[&str] = match self {
+                Self::ServePrivate => unreachable!("Private Serve requires projected storage"),
                 Self::Serve => &["observe_draft_publication(bigint,bigint,bytea,text):EXECUTE"],
                 Self::Sync => &[
                     "draft_outbox.attempts:UPDATE",
@@ -312,6 +384,23 @@ impl RuntimeRole {
             grants.extend(
                 ["restriction_domains:SELECT", "private_safety_state:SELECT"].map(str::to_owned),
             );
+        }
+        if schema >= 22 && self == Self::Sync {
+            grants.extend([
+                "private_publication_lanes:SELECT",
+                "private_rfc_approvals:INSERT",
+                "private_rfc_approvals:SELECT",
+                "private_rfc_members:SELECT",
+                "generations.serving_mode:INSERT",
+                "private_rfc_outbox:SELECT",
+                "promote_private_rfc(bigint,bigint,boolean,bytea):EXECUTE",
+                "retire_private_rfc(bigint,integer,integer,boolean):EXECUTE",
+                "original_restriction_evidence:SELECT",
+                "effective_restriction_domains:SELECT",
+                "restriction_clarifications:SELECT",
+                "clarify_restriction(bigint,bytea,text,text,text,bigint,bigint):EXECUTE",
+                "record_restriction_clarification(bigint,bytea,text,text,text,bigint,bigint,timestamp with time zone):EXECUTE",
+            ].map(str::to_owned));
         }
         if schema >= 20 && matches!(self, Self::Sync) {
             grants.extend(
@@ -347,7 +436,7 @@ pub async fn connect(role: RuntimeRole) -> Result<Client> {
     Ok(open_session(role).await?.0)
 }
 
-async fn open_session(role: RuntimeRole) -> Result<(Client, tokio::task::JoinHandle<()>)> {
+async fn open_session(role: RuntimeRole) -> Result<(Client, tokio::task::JoinHandle<()>, bool)> {
     let deadline = Instant::now() + Duration::from_secs(10);
     timeout_at(deadline, connect_and_verify(role, deadline)).await?
 }
@@ -355,7 +444,7 @@ async fn open_session(role: RuntimeRole) -> Result<(Client, tokio::task::JoinHan
 async fn connect_and_verify(
     role: RuntimeRole,
     deadline: Instant,
-) -> Result<(Client, tokio::task::JoinHandle<()>)> {
+) -> Result<(Client, tokio::task::JoinHandle<()>, bool)> {
     let (client, connection) = connect_transport(role, DatabaseFiles::read()?).await?;
     struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
     impl Drop for AbortOnDrop {
@@ -368,20 +457,27 @@ async fn connect_and_verify(
     let mut driver = AbortOnDrop(Some(tokio::spawn(async move {
         let _ = connection.await;
     })));
-    if let Err(error) = verify(&client, role).await {
-        drop(client);
-        let connection = driver.0.as_mut().expect("driver is present");
-        if timeout_at(deadline, connection).await.is_ok() {
-            driver.0.take();
+    let projected = match verify(&client, role).await {
+        Ok(projected) => projected,
+        Err(error) => {
+            drop(client);
+            let connection = driver.0.as_mut().expect("driver is present");
+            if timeout_at(deadline, connection).await.is_ok() {
+                driver.0.take();
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
-    Ok((client, driver.0.take().expect("driver is present")))
+    };
+    Ok((
+        client,
+        driver.0.take().expect("driver is present"),
+        projected,
+    ))
 }
 
 /// Check storage as the runtime role without opening the mirror or starting services.
 pub async fn check_storage_schema(role: RuntimeRole) -> Result<()> {
-    let (client, mut driver) = open_session(role).await.map_err(|error| {
+    let (client, mut driver, _) = open_session(role).await.map_err(|error| {
         format!(
             "{} database preflight failed: {error}. Verify the image and database, then follow the initialization or upgrade procedure in docs/deployment.md.",
             role.name()
@@ -477,7 +573,7 @@ async fn connect_transport(
     let mut options = String::from(
         "-csearch_path=pg_catalog,rfc -cstatement_timeout=5000 -clock_timeout=3000 -cidle_in_transaction_session_timeout=10000",
     );
-    if role == RuntimeRole::Serve {
+    if role != RuntimeRole::Sync {
         // PostgreSQL must check the socket even while a read is blocked on a lock.
         options.push_str(" -cclient_connection_check_interval=100ms");
     }
@@ -494,7 +590,7 @@ async fn connect_transport(
         .await?)
 }
 
-async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
+async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<bool> {
     let valid: bool = client.query_one(
         "SELECT current_user::text = $1 AND session_user::text = $1 AND current_database() = 'rfc'
           AND current_setting('server_version_num')::integer / 10000 = 19
@@ -510,12 +606,12 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
           AND NOT EXISTS (SELECT FROM pg_namespace WHERE has_schema_privilege(oid, 'CREATE'))
           AND NOT EXISTS (
               SELECT FROM pg_namespace
-              WHERE nspname !~ '^pg_' AND nspname NOT IN ('rfc', 'information_schema')
+                WHERE nspname !~ '^pg_' AND nspname NOT IN ('rfc', 'information_schema', $3)
                 AND has_schema_privilege(oid, 'USAGE')
           )
           AND coalesce((SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()), false)
          FROM pg_roles r WHERE r.rolname = current_user",
-        &[&role.name(), &(role == RuntimeRole::Serve)],
+        &[&role.name(), &(role != RuntimeRole::Sync), &role.read_schema()],
     ).await?.get(0);
     if !valid {
         return Err(
@@ -533,7 +629,13 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         .map(|row| row.get(0))
         .collect();
     let schema = versions.len();
-    if !(13..=SCHEMA_VERSIONS.len()).contains(&schema) || versions != SCHEMA_VERSIONS[..schema] {
+    let minimum = if role == RuntimeRole::ServePrivate {
+        22
+    } else {
+        13
+    };
+    if !(minimum..=SCHEMA_VERSIONS.len()).contains(&schema) || versions != SCHEMA_VERSIONS[..schema]
+    {
         return Err(format!(
             "unsupported storage schema version for {}: expected {:?}, observed {:?}",
             role.name(),
@@ -542,7 +644,7 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         )
         .into());
     }
-    if role == RuntimeRole::Serve
+    if role != RuntimeRole::Sync
         && !client
             .query_one(
                 "SELECT setting::integer BETWEEN 0 AND 32768
@@ -580,14 +682,30 @@ async fn verify(client: &impl GenericClient, role: RuntimeRole) -> Result<()> {
         )
         .into());
     }
-    Ok(())
+    let projected = schema >= 22 && role != RuntimeRole::Sync;
+    if projected {
+        let projection = role.read_schema();
+        let has_access: bool = client.query_one(
+            "SELECT has_schema_privilege($1, 'USAGE') AND NOT has_schema_privilege($1, 'USAGE WITH GRANT OPTION')",
+            &[&projection],
+        ).await?.try_get(0)?;
+        if !has_access {
+            return Err("Serve projection schema privileges are incorrect".into());
+        }
+        client
+            .batch_execute(&format!("SET search_path = pg_catalog, {projection}, rfc"))
+            .await?;
+    }
+    Ok(projected)
 }
 
 const PRIVILEGE_CHECK: &str = "
 WITH relations AS (
-    SELECT c.oid, c.relname, c.relkind
+    SELECT c.oid, CASE WHEN n.nspname='rfc' THEN c.relname::text
+                      ELSE n.nspname || '.' || c.relname END AS relname, c.relkind
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'rfc' AND c.relkind IN ('r','p','v','m','f','S')
+    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      AND c.relkind IN ('r','p','v','m','f','S')
 ), actual AS (
     SELECT relname || ':' || privilege FROM relations
     CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN']) privilege
@@ -606,7 +724,7 @@ WITH relations AS (
     SELECT p.oid::regprocedure::text || ':EXECUTE'
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE has_function_privilege(p.oid, 'EXECUTE') AND (
-        n.nspname = 'rfc' OR (n.nspname = 'pg_catalog' AND
+        (n.nspname !~ '^pg_' AND n.nspname <> 'information_schema') OR (n.nspname = 'pg_catalog' AND
             (p.proname LIKE 'pg%advisory%lock%' OR p.proname IN
              ('pg_notify','lo_create','lo_creat','lo_from_bytea','lo_import','lo_export','lo_open','lo_put',
               'lowrite','lo_truncate','lo_truncate64','lo_unlink','pg_read_file','pg_read_binary_file',
@@ -631,6 +749,8 @@ ORDER BY 1";
 pub struct Reader {
     client: Client,
     driver: tokio::task::JoinHandle<()>,
+    projected: bool,
+    mode: ServingMode,
 }
 
 impl Drop for Reader {
@@ -681,6 +801,7 @@ pub struct GenerationReadGuard<'a> {
     generation: GenerationId,
     sequence: i64,
     rights_epoch: i64,
+    mode: ServingMode,
 }
 
 /// An original file selected through generation membership. The mirror fence
@@ -729,6 +850,10 @@ impl GenerationReadGuard<'_> {
         self.rights_epoch
     }
 
+    pub fn mode(&self) -> ServingMode {
+        self.mode
+    }
+
     /// Bind generation-scoped metadata queries to `generation()`.
     pub fn transaction(&self) -> &Transaction<'_> {
         &self.tx
@@ -740,8 +865,8 @@ impl GenerationReadGuard<'_> {
         let row = self
             .tx
             .query_opt(
-                "SELECT d.txt_digest::bytea FROM rfc.generation_documents m
-             JOIN rfc.document_versions d ON d.identity = m.document_version
+                "SELECT d.txt_digest::bytea FROM generation_documents m
+             JOIN document_versions d ON d.identity = m.document_version
              WHERE m.generation_id = $1 AND m.rfc_id = $2::integer",
                 &[&generation, &number],
             )
@@ -829,8 +954,17 @@ impl GenerationReadGuard<'_> {
 
 impl Reader {
     pub async fn connect() -> Result<Self> {
-        let (client, driver) = open_session(RuntimeRole::Serve).await?;
-        Ok(Self { client, driver })
+        Self::connect_mode(ServingMode::Public).await
+    }
+
+    pub async fn connect_mode(mode: ServingMode) -> Result<Self> {
+        let (client, driver, projected) = open_session(RuntimeRole::for_mode(mode)).await?;
+        Ok(Self {
+            client,
+            driver,
+            projected,
+            mode,
+        })
     }
 
     /// Returns the current pointer and its independent monotonic sequence.
@@ -844,9 +978,13 @@ impl Reader {
         selection: GenerationSelection,
         operation: impl for<'a, 'b> AsyncFnOnce(&'a GenerationReadGuard<'b>) -> Result<T>,
     ) -> Result<T> {
-        let operation = read_generation(&mut self.client, selection, async |guard| {
-            operation(guard).await.map(ReadOutcome::Complete)
-        });
+        let operation = read_generation(
+            &mut self.client,
+            self.mode,
+            self.projected,
+            selection,
+            async |guard| operation(guard).await.map(ReadOutcome::Complete),
+        );
         tokio::select! {
             result = timeout(READ_DEADLINE, operation) => result??.into_result(),
             _ = &mut self.driver => Err("generation read session closed".into()),
@@ -863,10 +1001,11 @@ impl Reader {
             .read_only(true)
             .start()
             .await?;
-        tx.query_one("SELECT pg_advisory_xact_lock_shared($1)", &[&id])
-            .await?;
+        if !lock_generation(&tx, id, self.projected).await? {
+            return Err(GenerationUnavailable.into());
+        }
         tx.query_one(
-            "SELECT id FROM rfc.generations WHERE id = $1 AND state = 'ready'",
+            "SELECT id FROM generations WHERE id = $1 AND state = 'ready'",
             &[&id],
         )
         .await?;
@@ -879,7 +1018,7 @@ impl Reader {
 async fn active(db: &impl GenericClient) -> Result<(Option<GenerationId>, i64)> {
     let row = db
         .query_one(
-            "SELECT generation_id, publication_sequence FROM rfc.active_generation WHERE singleton",
+            "SELECT generation_id, publication_sequence FROM active_generation WHERE singleton",
             &[],
         )
         .await?;
@@ -892,6 +1031,8 @@ async fn active(db: &impl GenericClient) -> Result<(Option<GenerationId>, i64)> 
 
 async fn read_generation<T>(
     client: &mut Client,
+    mode: ServingMode,
+    projected: bool,
     selection: GenerationSelection,
     operation: impl for<'a, 'b> AsyncFnOnce(&'a GenerationReadGuard<'b>) -> Result<ReadOutcome<T>>,
 ) -> Result<ReadOutcome<T>> {
@@ -904,7 +1045,7 @@ async fn read_generation<T>(
             .await?;
         let (id, resolved_sequence) = match selection {
             GenerationSelection::Active => {
-                let row = tx.query_one("SELECT generation_id, publication_sequence FROM rfc.active_generation WHERE singleton", &[]).await?;
+                let row = tx.query_one("SELECT generation_id, publication_sequence FROM active_generation WHERE singleton", &[]).await?;
                 let Some(id) = row.try_get::<_, Option<i64>>(0)? else {
                     tx.rollback().await?;
                     return Ok(ReadOutcome::Rejected(GenerationUnavailable.into()));
@@ -915,10 +1056,15 @@ async fn read_generation<T>(
         };
         let generation = GenerationId::new(id).ok_or("invalid generation ID")?;
         crate::fixture_boundary("reader_resolved");
-        tx.query_one("SELECT pg_advisory_xact_lock_shared($1)", &[&id])
-            .await?;
+        if !lock_generation(&tx, id, projected).await? {
+            tx.rollback().await?;
+            if attempt == 1 || matches!(selection, GenerationSelection::Pinned(_)) {
+                return Ok(ReadOutcome::Rejected(GenerationUnavailable.into()));
+            }
+            continue;
+        }
         let mirror = loop {
-            let result = BlobReader::open(&mirror_root(), true).and_then(|mirror| {
+            let result = BlobReader::open_serve(&mirror_root(), mode).and_then(|mirror| {
                 let fence = mirror.generation_fence(generation)?;
                 Ok((mirror, fence))
             });
@@ -941,8 +1087,8 @@ async fn read_generation<T>(
         let row = tx
             .query_opt(
                 "SELECT last_publication_sequence,
-                        (SELECT rights_epoch FROM rfc.policy_state WHERE singleton)
-                 FROM rfc.generations WHERE id = $1 AND state IN ('published', 'retained')",
+                        (SELECT rights_epoch FROM policy_state WHERE singleton)
+                 FROM generations WHERE id = $1 AND state IN ('published', 'retained')",
                 &[&id],
             )
             .await?;
@@ -959,6 +1105,7 @@ async fn read_generation<T>(
                 generation,
                 sequence,
                 rights_epoch,
+                mode,
             };
             return match operation(&guard).await? {
                 ReadOutcome::Complete(result) => {
@@ -980,17 +1127,37 @@ async fn read_generation<T>(
     unreachable!("generation attempts are bounded")
 }
 
+async fn lock_generation(db: &impl GenericClient, id: i64, projected: bool) -> Result<bool> {
+    if projected {
+        Ok(db
+            .query_one("SELECT lock_generation($1)", &[&id])
+            .await?
+            .try_get(0)?)
+    } else {
+        db.query_one("SELECT pg_catalog.pg_advisory_xact_lock_shared($1)", &[&id])
+            .await?;
+        Ok(true)
+    }
+}
+
 pub async fn verify_stored_manifest(
     db: &impl GenericClient,
     generation: GenerationId,
 ) -> Result<BlobDigest> {
     let id = i64::try_from(generation.get())?;
     let row = db.query_one(
-        "SELECT manifest_format, manifest_bytes, manifest_digest::bytea FROM rfc.generations WHERE id = $1", &[&id],
+        "SELECT manifest_format, manifest_bytes, manifest_digest::bytea FROM generations WHERE id = $1", &[&id],
     ).await?;
     let manifest = load_manifest(db, generation).await?;
-    let format = manifest.version();
-    let (actual, digest) = manifest.encode();
+    let (format, actual, digest) = if row.try_get::<_, i32>(0)? == crate::serving::rfc::FORMAT {
+        let approvals = crate::serving::rfc::verify(db, generation).await?;
+        let (bytes, digest) = crate::serving::rfc::encode(manifest, generation, approvals)?;
+        (crate::serving::rfc::FORMAT, bytes, digest)
+    } else {
+        let format = manifest.version();
+        let (bytes, digest) = manifest.encode();
+        (format, bytes, digest)
+    };
     if row.try_get::<_, i32>(0)? != format
         || row.try_get::<_, Vec<u8>>(1)? != actual
         || row.try_get::<_, &[u8]>(2)? != digest.as_bytes()
@@ -1005,7 +1172,7 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
     let id = i64::try_from(generation.get())?;
     let versions = db
         .query_one(
-            "SELECT parser_version, index_version FROM rfc.generations WHERE id = $1",
+            "SELECT parser_version, index_version FROM generations WHERE id = $1",
             &[&id],
         )
         .await?;
@@ -1013,7 +1180,7 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
     for row in db.query(
         "SELECT gd.rfc_id::integer, encode(d.txt_digest, 'hex'), encode(gd.document_version, 'hex'),
                 encode(gd.metadata_identity, 'hex')
-         FROM rfc.generation_documents gd JOIN rfc.document_versions d ON d.identity = gd.document_version
+         FROM generation_documents gd JOIN document_versions d ON d.identity = gd.document_version
          WHERE gd.generation_id = $1", &[&id],
     ).await? {
         members.push(Member(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?));
@@ -1023,7 +1190,7 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
         .query(
             "SELECT r.source_rfc::integer, r.kind, r.target_rfc::integer,
                 array_agg(encode(e.evidence, 'hex')) FILTER (WHERE e.evidence IS NOT NULL)
-         FROM rfc.rfc_relations r LEFT JOIN rfc.edge_evidence e
+         FROM rfc_relations r LEFT JOIN edge_evidence e
          USING (generation_id, source_rfc, kind, target_rfc)
          WHERE r.generation_id = $1 GROUP BY r.source_rfc, r.kind, r.target_rfc",
             &[&id],
@@ -1042,13 +1209,13 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
     }
     let mut coverage = Vec::new();
     for row in db.query(
-        "SELECT scope, rfc_id::integer, family, state::text FROM rfc.relation_coverage WHERE generation_id = $1", &[&id],
+        "SELECT scope, rfc_id::integer, family, state::text FROM relation_coverage WHERE generation_id = $1", &[&id],
     ).await? {
         coverage.push(Coverage(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?));
     }
     let ingestion = db.query_opt(
         "SELECT scope, encode(catalog_before, 'hex'), encode(catalog_after, 'hex'), policy_registry, catalog_only::text
-         FROM rfc.generation_ingestion WHERE generation_id = $1", &[&id],
+         FROM generation_ingestion WHERE generation_id = $1", &[&id],
     ).await?.map(|row| -> Result<Ingestion> {
         Ok(Ingestion(row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?,
             serde_json::from_str(row.try_get::<_, &str>(4)?)?))
@@ -1057,7 +1224,7 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
         .query_opt(
             "SELECT jsonb_build_array(encode(selection, 'hex'), encode(inventory, 'hex'), policy,
             expected_rfc_ids, expected_sequence, started_us, expires_us)::text, fixture
-         FROM rfc.generation_audit WHERE generation_id = $1",
+         FROM generation_audit WHERE generation_id = $1",
             &[&id],
         )
         .await?
@@ -1068,7 +1235,7 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
                 encode(txt_digest, 'hex'), byte_length, method, encode(receipt, 'hex'), rsync_url,
                 started_us, observed_us, checksum_choice, algorithm, encode(rsync_observation, 'hex'),
                 rfcxml_outcome, encode(rfcxml_observation, 'hex'), rfcxml_audit)::text
-             FROM rfc.generation_source_evidence WHERE generation_id = $1 ORDER BY rfc_id", &[&id],
+             FROM generation_source_evidence WHERE generation_id = $1 ORDER BY rfc_id", &[&id],
         ).await? {
             proofs.push(serde_json::from_str(row.try_get::<_, &str>(0)?)?);
         }
@@ -1087,28 +1254,34 @@ pub async fn load_manifest(db: &impl GenericClient, generation: GenerationId) ->
     let policy = db
         .query_opt(
             "SELECT encode(registry_digest, 'hex'), classifier, fixture
-         FROM rfc.generation_policy WHERE generation_id = $1",
+         FROM generation_policy WHERE generation_id = $1",
             &[&id],
         )
         .await?
         .map(|row| -> Result<_> { Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)) })
         .transpose()?;
     if let Some((registry, classifier, _)) = &policy {
-        for row in db.query(
-            "SELECT m.rfc_id::integer, d.txt_digest::bytea, d.notice_policy,
+        for row in db
+            .query(
+                "SELECT m.rfc_id::integer, d.txt_digest::bytea, d.notice_policy,
                     d.policy_receipt::bytea, p.receipt::text
-             FROM rfc.generation_documents m JOIN rfc.document_versions d ON d.identity = m.document_version
-             LEFT JOIN rfc.policy_receipts p ON p.identity = d.policy_receipt
-             WHERE m.generation_id = $1", &[&id],
-        ).await? {
+             FROM generation_documents m JOIN document_versions d ON d.identity = m.document_version
+             LEFT JOIN policy_receipts p ON p.identity = d.policy_receipt
+             WHERE m.generation_id = $1",
+                &[&id],
+            )
+            .await?
+        {
             let receipt: crate::policy::Receipt = serde_json::from_str(row.try_get::<_, &str>(4)?)?;
             let original = BlobDigest::from_bytes(row.try_get::<_, &[u8]>(1)?.try_into()?);
             if receipt.rfc != u32::try_from(row.try_get::<_, i32>(0)?)?
                 || receipt.source_digest != original.to_string()
                 || receipt.decision.name() != row.try_get::<_, &str>(2)?
-                || receipt.registry_digest != *registry || receipt.classifier != *classifier
+                || receipt.registry_digest != *registry
+                || receipt.classifier != *classifier
                 || receipt.digest()?.as_bytes().as_slice() != row.try_get::<_, &[u8]>(3)?
-                || (receipt.decision == crate::policy::Policy::ExcerptAllowed && !receipt.eligible_for_excerpt())
+                || (receipt.decision == crate::policy::Policy::ExcerptAllowed
+                    && !receipt.eligible_for_excerpt())
             {
                 return Err("generation contains invalid policy decision evidence".into());
             }

@@ -63,7 +63,7 @@ def project(work, args, driver, fixture_type=phase5.Project):
 
 def dump(command, env, path):
     with path.open("wb") as output:
-        subprocess.run([*command, "exec", "-T", "postgres", "pg_dump", "-Fc", "--schema=rfc",
+        subprocess.run([*command, "exec", "-T", "postgres", "pg_dump", "-Fc", "--schema=rfc*",
                         "-U", "postgres", "-d", "rfc"], env=env, stdout=output,
                        check=True, timeout=90)
 
@@ -189,7 +189,7 @@ def prepare_backup(root, args, driver, backup):
         with phase7.deployment(work, seed, args.image_prefix) as stack:
             stack.provision()
             stack.restore(work / "fixture.dump")
-            baseline_verify = json.loads(driver_call(stack, driver, SERVE, "verify-restore"))
+            baseline_verify = json.loads(driver_call(stack, driver, SYNC, "verify-restore"))
             assert set(baseline_verify["manifests"]) == {str(first), str(second), str(ready)}
             stack.open(SERVE, "test-proxy")
             assert stack.admin("/ready") == ""
@@ -248,7 +248,7 @@ def restore(root, args, driver, backup, baseline, baseline_verify):
                 driver_call(stack, driver, SYNC, "restore-fence", generation)
             assert stack.sql("-c", POINTER_QUERY) == inventory["pointer"]
             assert stack.sql("-c", READABLE_QUERY).splitlines() == inventory["readable"]
-            actual = json.loads(driver_call(stack, driver, SERVE, "verify-restore"))
+            actual = json.loads(driver_call(stack, driver, SYNC, "verify-restore"))
             assert actual == baseline_verify, (actual, baseline_verify)
             stack.open(SERVE, "test-proxy")
             assert stack.admin("/ready") == ""

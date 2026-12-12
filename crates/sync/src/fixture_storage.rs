@@ -1,15 +1,36 @@
 //! Synthetic inputs for the low-level storage integration driver.
 
 use crate::{
-    Candidate, Document, IndexedText, Observation, Writer, discovery::POLICY, persist_document,
+    Candidate, Document, IndexedText, Membership, Observation, Writer, discovery::POLICY,
+    persist_document,
 };
-use rfc_core::{BlobDigest, Coverage};
-use rfc_storage::{manifest::identity, postgres::Result};
+use rfc_core::{BlobDigest, Coverage, GenerationId, ServingMode};
+use rfc_storage::{
+    blob::BlobWriter,
+    manifest::identity,
+    postgres::{Result, mirror_root},
+};
 use std::os::fd::OwnedFd;
 
 impl Writer {
     pub async fn fixture_coordinator(&self) -> Result<OwnedFd> {
         self.acquire_coordinator().await
+    }
+
+    pub async fn fixture_private_candidate(
+        &mut self,
+        parser: &str,
+        index: &str,
+    ) -> Result<Candidate<'_>> {
+        let id = self
+            .start_ingestion(parser, index, ServingMode::Private, None)
+            .await?;
+        self.batch(id).await
+    }
+
+    pub async fn fixture_publish_private(&mut self, generation: GenerationId) -> Result<i64> {
+        BlobWriter::open(&mirror_root())?.prepare_projection(ServingMode::Private)?;
+        crate::publication::promote_private_locked(self, generation, 0, false, None).await
     }
 }
 
@@ -20,6 +41,17 @@ impl Candidate<'_> {
         ids: &[i32],
         started: i64,
     ) -> Result<()> {
+        self.fixture_scope(observation, ids, started, "sample")
+            .await
+    }
+
+    pub async fn fixture_scope(
+        &self,
+        observation: BlobDigest,
+        ids: &[i32],
+        started: i64,
+        scope: &str,
+    ) -> Result<()> {
         let catalog = observation.as_bytes().as_slice();
         let selection = identity(
             "rfc-storage-fixture-selection-v1",
@@ -29,8 +61,8 @@ impl Candidate<'_> {
             .execute(
                 "INSERT INTO rfc.generation_ingestion
              (generation_id, scope, catalog_before, catalog_after, catalog_only)
-             VALUES ($1, 'sample', $2::bytea, $2::bytea, '[]')",
-                &[&self.generation(), &catalog],
+             VALUES ($1, $3, $2::bytea, $2::bytea, '[]')",
+                &[&self.generation(), &catalog, &scope],
             )
             .await?;
         self.tx
@@ -47,6 +79,15 @@ impl Candidate<'_> {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn fixture_private_member(&self, member: &Membership<'_>) -> Result<BlobDigest> {
+        self.member_with_sources(member, None, None, true).await
+    }
+
+    pub async fn fixture_private_ready(self) -> Result<(GenerationId, BlobDigest)> {
+        let digest = self.prepare_mode_readiness(ServingMode::Private).await?;
+        self.commit_readiness(digest).await
     }
 
     pub async fn fixture_capture(&self, observation: &Observation<'_>) -> Result<BlobDigest> {
