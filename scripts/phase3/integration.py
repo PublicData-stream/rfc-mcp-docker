@@ -494,6 +494,11 @@ def backup_restore(project, fresh, work):
     with dump.open("rb") as data:
         subprocess.run(fresh.command("exec", "-T", "postgres", "pg_restore", "--exit-on-error", "-d", "rfc"),
                        env=fresh.env, stdin=data, check=True, timeout=40)
+    schema = int(fresh.sql("SELECT max(version) FROM rfc.schema_migrations"))
+    if schema >= 15:
+        run([*fresh.psql(), "-f", "/migrations/restore-drafts.sql"], env=fresh.env)
+    if schema >= 22:
+        fresh.denied_sql("SELECT pg_catalog.pg_advisory_xact_lock_shared(1::bigint)", phase1.SERVE)
     assert fresh.read() == project.read()
     for generation in readable:
         assert fresh.read(generation) == project.read(generation)

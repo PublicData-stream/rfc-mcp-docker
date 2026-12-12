@@ -101,7 +101,8 @@ def check(project, client, first, second, second_original):
 
     assert project.sql("SELECT count(*) FROM rfc.draft_metadata_members") == "3"
     assert project.sql("SELECT has_table_privilege('rfc_serve','rfc.draft_metadata_approvals','SELECT')") == "f"
-    assert project.sql("SELECT has_table_privilege('rfc_serve','rfc.draft_public_revisions','SELECT')") == "t"
+    assert project.sql("SELECT has_table_privilege('rfc_serve','rfc.draft_public_revisions','SELECT')") == "f"
+    assert project.sql("SELECT count(*) FROM rfc_public_read.draft_public_revisions", role="rfc_serve") == "3"
     page = call("draft_list", limit=1)
     assert page["items"][0]["id"] == first and page["next_cursor"]
     call("list", _error="corpus_not_ready")
