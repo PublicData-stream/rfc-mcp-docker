@@ -852,7 +852,12 @@ def seeded_graph_and_benchmark(project, request, base):
             assert "generation_documents" in sample and "source_observations" not in sample, sample
             assert "generation_source_evidence" not in sample, sample
             if label == "late_token":
-                assert "document_lexemes_lookup" in sample, sample
+                assert "document_lexemes" in sample, sample
+                lookup = """SELECT document_version FROM rfc_public_read.document_lexemes
+                            WHERE lexeme COLLATE pg_catalog."C" = 'tailfixture'"""
+                assert len(project.sql(lookup, role=phase1.SERVE).splitlines()) == 1
+                index_plan = project.sql("EXPLAIN (ANALYZE, BUFFERS) " + lookup, role=phase1.SERVE)
+                assert "document_lexemes_lookup" in index_plan, index_plan
             print(label + " EXPLAIN (ANALYZE, BUFFERS)\n" + sample, flush=True)
     if project.baseline_driver:
         with search_session(project, project.baseline_driver) as baseline:
@@ -887,10 +892,12 @@ def seeded_graph_and_benchmark(project, request, base):
         with search_session(project) as constrained:
             result = constrained({"query": absent, "force_spill": True})
             assert result.get("error") == "resource_limit_exceeded", result
-            assert page(constrained, absent)["coverage"]["evaluated"] == 10_000
-        phase3.assert_readers_idle(project.sql)
+            phase3.assert_readers_idle(project.sql)
     finally:
         project.sql("ALTER ROLE rfc_serve IN DATABASE rfc SET temp_file_limit='32MB'")
+    # The projected relationship plan can use temporary space at normal work_mem.
+    with search_session(project) as recovered:
+        assert page(recovered, absent)["coverage"]["evaluated"] == 10_000
 
 
 def search_chain(request, query, first, *, limit):
@@ -962,22 +969,27 @@ def check_numbered_lookup(project, generation):
             SELECT identity,byte_length,'other',0,0,'1','synthetic',20,21,20,21,'partial'
             FROM rfc.document_versions WHERE identity=decode('{versions[1]}','hex');
         """)
-        def lookup(version, number):
-            return json.loads(subprocess.check_output(
-                project.search_command("serve", "section-number", version, number),
+        def check_lookup(version, number, expected, role="sync"):
+            reply = json.loads(subprocess.check_output(
+                project.search_command(role, "section-number", role, version, number),
                 env=project.env, text=True, timeout=30))
-        assert lookup(versions[0], "1") == {"error": "ambiguous_section",
-                                            "candidate_section_ids": [f"s-{n}" for n in range(10)]}
-        assert lookup(versions[0], "01") == {"bounds": [12, 13]}
-        assert lookup(versions[1], "1") == {"bounds": [20, 21]}
-        assert lookup(versions[1], "01") == {"error": "section_not_found"}
-        assert lookup(versions[0], "1.1") == {"error": "section_not_found"}
+            assert reply == expected, (role, version, number, reply)
+
+        missing = {"error": "section_not_found"}
+        check_lookup(versions[0], "1", {"error": "ambiguous_section",
+                                        "candidate_section_ids": [f"s-{n}" for n in range(10)]})
+        check_lookup(versions[0], "01", {"bounds": [12, 13]})
+        check_lookup(versions[1], "1", {"bounds": [20, 21]})
+        check_lookup(versions[1], "01", missing)
+        check_lookup(versions[0], "1.1", missing)
+        for version in versions:
+            check_lookup(version, "1", missing, role="serve")
     finally:
         project.sql("DELETE FROM rfc.sections WHERE document_version IN ("
                     + ",".join(f"decode('{v}','hex')" for v in versions)
                     + "); DELETE FROM rfc.document_versions WHERE rfc_id IN (999990,999991);"
                     " DELETE FROM rfc.rfc_identities WHERE rfc_id IN (999990,999991)")
-    print("Numbered lookup: bounded ambiguity, exact spelling and version isolation passed", flush=True)
+    print("Numbered lookup passed bounded ambiguity, exact spelling, version isolation and Serve visibility", flush=True)
 
 
 def main():

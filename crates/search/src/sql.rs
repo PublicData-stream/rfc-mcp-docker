@@ -20,28 +20,45 @@ const TOKENIZE: &str = "SELECT literal, ARRAY(
     ORDER BY lexeme LIMIT 65)
     FROM pg_catalog.unnest($1::text[]) input(literal)";
 
-pub(crate) const WINDOW: &str = "SELECT m.rfc_id::integer AS rfc_id, d.byte_length::bigint,
+// Bound membership before the projection joins. A limited outer query can
+// still repeatedly scan the projected relations while finding the batch.
+pub(crate) const WINDOW: &str = "WITH members AS MATERIALIZED (
+    SELECT rfc_id,document_version FROM generation_documents
+    WHERE generation_id=$1 AND rfc_id>$2::integer ORDER BY rfc_id LIMIT $3
+    )
+    SELECT m.rfc_id::integer AS rfc_id, d.byte_length::bigint,
     coalesce(sr.evidence->>'search'='true',false) AND (coalesce(cap.denied,0) & 8) = 0
         AND coalesce(b.integrity_state='verified',false) AS permitted,
     d.txt_digest::bytea AS digest
-    FROM generation_documents m JOIN document_versions d ON d.identity=m.document_version
+    FROM members m
+    JOIN LATERAL (SELECT byte_length,txt_digest FROM document_versions
+        WHERE identity=m.document_version LIMIT 1) d ON true
     LEFT JOIN blobs b ON b.digest=d.txt_digest AND b.byte_length=d.byte_length
-    LEFT JOIN source_rights sr ON (sr.generation_id,sr.rfc_id) = (m.generation_id,m.rfc_id)
+    LEFT JOIN LATERAL (SELECT evidence FROM source_rights
+        WHERE generation_id=$1 AND rfc_id=m.rfc_id LIMIT 1) sr ON true
     LEFT JOIN source_restrictions cap ON cap.rfc_id=m.rfc_id
-    WHERE m.generation_id=$1 AND m.rfc_id>$2::integer
-    ORDER BY m.rfc_id LIMIT $3";
+    ORDER BY m.rfc_id";
 
 pub(crate) fn indexed_window() -> String {
     format!("WITH batch AS MATERIALIZED ({WINDOW}),
-        grams AS MATERIALIZED (SELECT * FROM unnest($4::integer[], $5::integer[]) AS g(slot, gram))
-        SELECT b.*, ARRAY(
-            SELECT DISTINCT g.slot FROM grams g
-            WHERE b.permitted AND s.checksum IS NOT NULL
-              AND NOT EXISTS (SELECT FROM byte_index_postings p
-                              WHERE p.format_version=1 AND p.posting_id=s.posting_id AND p.gram=g.gram)
+        grams AS MATERIALIZED (SELECT * FROM unnest($4::integer[], $5::integer[]) AS g(slot, gram)),
+        sealed AS (
+            SELECT DISTINCT s.posting_id,s.txt_digest,s.byte_length
+            FROM batch b JOIN byte_index_state s ON s.txt_digest=b.digest AND s.byte_length=b.byte_length
+            WHERE b.permitted AND s.format_version=1 AND s.checksum IS NOT NULL
+        ),
+        negatives AS MATERIALIZED (
+            SELECT s.txt_digest,s.byte_length,ARRAY(
+                SELECT DISTINCT g.slot FROM grams g WHERE (
+                    SELECT true FROM byte_index_postings p
+                    WHERE p.format_version=1 AND p.posting_id=s.posting_id AND p.gram=g.gram
+                    LIMIT 1
+                ) IS NULL
+            ) AS slots FROM sealed s
         )
-        FROM batch b LEFT JOIN byte_index_state s
-            ON b.permitted AND s.txt_digest=b.digest AND s.format_version=1 AND s.byte_length=b.byte_length
+        SELECT b.*,coalesce(n.slots,'{{}}'::integer[])
+        FROM batch b LEFT JOIN negatives n
+            ON b.permitted AND n.txt_digest=b.digest AND n.byte_length=b.byte_length
         ORDER BY b.rfc_id")
 }
 

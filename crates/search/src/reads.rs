@@ -686,16 +686,17 @@ async fn select_number(
     }
 }
 
-// Only the private fixture binary calls this against synthetic, unsealed rows.
+// The fixture binary checks lookup on unsealed rows and their visibility to Serve.
 #[cfg(feature = "phase4-fixtures")]
 pub async fn fixture_section_number(
+    role: rfc_storage::postgres::RuntimeRole,
     version: &[u8],
     number: &str,
 ) -> Result<(i64, i64), SearchError> {
     if !valid_section_number(number) {
         return Err(SearchError::InvalidArguments);
     }
-    let db = rfc_storage::postgres::connect(rfc_storage::postgres::RuntimeRole::Serve)
+    let db = rfc_storage::postgres::connect(role)
         .await
         .map_err(|_| SearchError::Unavailable)?;
     select_number(&db, version, number).await
