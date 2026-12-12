@@ -240,7 +240,7 @@ def exercise(work, seed, archive, driver, prefix):
         finally:
             stack.run("stop", SYNC)
 
-    # Restore the pre-upgrade pair, replay a newer restriction, and verify legacy reads.
+    # Restore and upgrade the pair offline before replaying the current ledger.
     restore_case = work / f"{work.name}-restored"
     (restore_case / "tls").mkdir(parents=True)
     phase7.phase0.make_leaf(seed.directory / "certs", "localhost", restore_case / "tls")
@@ -252,14 +252,23 @@ def exercise(work, seed, archive, driver, prefix):
                       "find /mirror -type f -exec chmod 0444 {} +; chown -R 10002:10002 /mirror")
             stack.restore(backup / "corpus.dump")
             stack.sql("-f", "/migrations/restore-drafts.sql")
+            assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 19)))
+            assert stack.sql("-c", INVENTORY["pointer"]) == pointer
+            assert stack.sql("-c", DRAFT) == f"{second}|2"
+            assert stack.sql("-c", journal) == events
+            assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "2"
+            stack.run("stop", "postgres")
+            stack.run("up", "-d", "--wait", "postgres", timeout=180)
+            assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, target + 1)))
+            assert stack.sql("-c", "SELECT rights_epoch FROM rfc.policy_state") == "2"
             with ComposeBackend(stack, driver) as backend:
                 subprocess.run(backend.command("acquisition", "replay-ledger", "3", stdin=True),
                                input=ledger, text=True, check=True, timeout=30, env=stack.env)
                 assert json.loads(backend.fixture("acquisition", "export-ledger")) == json.loads(ledger)
-            stack.run("stop", "postgres")
             stack.open(SERVE, "test-proxy")
             assert rfc_contract(stack)[:2] == (tools, document)
             assert stack.sql("-c", DRAFT) == f"{second}|2"
+            assert stack.sql("-c", journal) == events
         finally:
             clean_restore_mirror(stack)
     print("Phase 14 preserved both corpora through migration retry, outbox replay, leader loss, and paired restore.",

@@ -240,5 +240,9 @@ the trusted head. A policy change durably writes `pending.json` before
 committing and keeps `head.json` until the database confirms the transition.
 On restore, replay the trusted pending record when present and the trusted
 head otherwise. `draft replay-ledger` checks the supplied ledger against the
-independent journal when configured. Run `policy refresh-startup` to verify
-the database and finalize any committed transition before opening ingress.
+independent journal when configured. If the paired backup predates schema
+22, restore it with ingress and acquisition closed, then complete the
+offline upgrade to schema 22 before replaying the full schema 22 ledger.
+Compare a new export with the verified input. Run `policy refresh-startup`
+to verify the database and finalize any committed transition before
+opening ingress.
