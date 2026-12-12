@@ -3864,3 +3864,61 @@ All eight ARM64 targets selected by CI built under emulation and passed
 platform and image-ID inspection. Dependency pins and Markdown links
 passed. These working-tree builds do not establish hosted CI, native
 ARM64 execution or release qualification.
+
+### Schema 22 CI probe and backup repair (2026-12-12)
+
+Five Compose probes failed across the eight reported jobs. Phase 3 now
+reapplies the schema-specific lock grants after restore. Phase 4 exercises
+numbered lookups on unsealed rows through Sync and checks that Public Serve
+cannot see those rows. Phase 10 preserves the schema 14 read-only mirror for
+its pre-upgrade and downgrade checks. The downgrade compares the restored
+wire response with the historical image's own pre-upgrade response, and
+checks original-byte agreement with the current image. Phase 13 checks the
+Public Draft projection, and Phase 14 upgrades the restored schema 18 pair
+before replaying the full schema 22 restriction ledger with ingress closed.
+[CI run 48969183995](https://github.com/PublicData-stream/rfc-mcp-docker/actions/runs/48969183995)
+
+The Phase 10 replay also reached a schema 22 backup fingerprint mismatch.
+PostgreSQL restored explicit owner-only grants as equivalent defaults.
+Maintenance now compares normalized relation grants and includes the schema
+22 roles and projection grants. It accepts a projected generation fence
+only when the expected lane contains the matching inode and all links are
+accounted for. The focused checks detected a changed table grant, an
+unaccounted link, and a link in the wrong lane.
+
+After passing its numbered lookup and graph checks, Phase 4 reached the
+five-second deadline on a synthetic exact-text query. The query now limits
+the generation membership before joining projected metadata and checks
+missing trigrams once per sealed blob in a batch. On the 10,000-document
+diagnostic fixture, the indexed first-window SQL took 112 ms before the
+change and 27 ms after it. The probe checks projected lexeme use in the
+full search plan and index access in a selective lexeme lookup. It verifies
+reader cleanup after a forced spill and retries the relationship query with
+the normal temporary-file budget.
+
+The frozen workspace gate, all-feature Clippy and tests, and Markdown link
+checks passed. The native AMD64 image bundle passed archive checksum and
+image identity verification on the two disposable Docker engines.
+
+Compose Phases 0, 1, 3, 4, 5, 10, 13, and 14 passed on AMD64 rootful and
+rootless Docker. Phase 10 rejected the unexpected database role and
+unaccounted generation fence link without publishing a backup receipt.
+The paired schema 14 downgrade passed on both engines with the Serve image
+built from `da159c4`.
+The Phase 14 rootless replay passed after a local proxy port collision.
+
+Both Docker engines passed fresh startup, every same-major upgrade from
+schemas 9 through 21, and both PostgreSQL 18 import layouts. The combined
+runs reached the CI runner's 20-minute limit during schema 21 startup on
+rootless Docker and after `18/docker` passed on rootful Docker. Focused
+replays completed schema 21 and both import layouts on rootless Docker and
+the `legacy/main` import on rootful Docker.
+
+Rootless Minikube on Kubernetes 1.37.0 passed the Phase 10 populated
+upgrade, RFC cursor continuation, mixed-corpus backup and restore, and
+Draft ledger and exposure checks. The Phase 5 smoke passed native and
+hybrid status queries, paired restore, and pinned numbered-section reads.
+The disposable Minikube profile, Docker engines, builders, and test data
+were removed after qualification.
+
+Hosted CI and native ARM64 execution remain pending for this repair.
