@@ -52,6 +52,11 @@ pointers and sequences, readable generation fences, ready Draft fences
 and seals, checkpoint pins, the Draft outbox, and the shared allocator
 watermark.
 
+Schema 22 backups include the serving projection definitions and grants in
+the database archive. The mirror backup copies canonical originals and
+generation fences. On restore, the Sync startup preflight reconstructs the
+Public projection before Serve mounts it.
+
 The manual commands below describe the legacy RFC-only inventory used
 through schema 14.
 
@@ -98,7 +103,7 @@ Restore into fresh volumes with the proxy route closed and all three application
 1. Verify the backup inventory, then restore the schema and data over the peer socket using `pg_restore --clean --if-exists --exit-on-error -U postgres -d rfc` with `corpus.dump` on stdin.
 2. For schema 15 and later, apply `psql -X -U postgres -d rfc -f /migrations/restore-drafts.sql` over the peer socket. This restores the owner-only lock grant and repairs an allocator watermark behind either corpus.
 3. Install the verified canonical tree on the fresh mirror. Restore stable fences for the IDs in `readable` and, for schema 15 and later, `draft_readable` and `draft_ready`. Canonical files and fences belong to Sync UID/GID 10002 and use mode 0444. Flush the files and directories before starting Serve. [Storage layout](storage.md)
-4. Compare pointers, sequences, manifests, original ranges, runtime privileges, and the read-only Serve mount. Restore and verify the latest rights ledger. Start Serve and check readiness and the pinned MCP reads used before backup. Start Sync and Feed after those checks pass, then reopen the proxy route.
+4. Compare pointers, sequences, manifests, original ranges, runtime privileges, and the read-only Serve mount. Upgrade a pre-schema-22 restore offline before replaying a schema 22 rights ledger. Verify the ledger, start Serve, and check readiness and the pinned MCP reads used before backup. Start Sync and Feed after those checks pass, then reopen the proxy route. [Restriction ledger recovery](source-policy.md#schema-22-restriction-clarification)
 
 For a corrupt canonical original, close the proxy route, quiesce the stack, and retain the suspect file for investigation. Restore from a matching verified backup or roll back to a complete retained generation with an expected sequence. A rollback cannot recover shared bytes if the rollback target references the same corrupt digest. Recheck readiness, manifests, and original-byte reads before reopening traffic. [Phase 8 restore rehearsal](release-readiness.md#restore-and-client-results)
 

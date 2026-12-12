@@ -221,7 +221,7 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
         assert report["resources"]["audit"]["available_bytes"] >= 256 * 1024**2
         print("Base Compose isolates the spool, audit volume, v2 config, and Feed egress", flush=True)
 
-    def provision(self, *, migrate=True):
+    def provision(self, *, migrate=True, restore_schema=14):
         self.check_config_mount()
         self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin")
         if migrate:
@@ -237,8 +237,11 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
             self.run("up", "-d", "--no-deps", "--wait", "postgres", timeout=90)
             self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS, "-U", "postgres",
                          "-d", "postgres", "-c", "CREATE DATABASE rfc")
-            self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS, "-U", "postgres",
-                         "-d", "rfc", input=legacy_roles())
+            if restore_schema >= 22:
+                self.sql("-f", "/migrations/roles.sql")
+            else:
+                self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS, "-U", "postgres",
+                             "-d", "rfc", input=legacy_roles())
             password_sql = "".join(
                 f"ALTER ROLE {role} PASSWORD '{self.passwords[role]}';\n"
                 for role in (phase1.SERVE, phase1.SYNC))

@@ -324,7 +324,7 @@ def read_inventory(query, history, *, include_draft_jobs=True):
     return files
 
 
-def copy_generation_fences(directory, files):
+def copy_generation_fences(directory, files, modes):
     protected = [value for key in ("readable", "draft_readable", "draft_ready")
                  for value in files[key].splitlines()]
     require(len(protected) == len(set(protected)), "corpus generation IDs overlap")
@@ -334,35 +334,61 @@ def copy_generation_fences(directory, files):
         source = MIRROR / relative
         info = source.stat(follow_symlinks=False)
         require(source.resolve() == source and stat.S_ISREG(info.st_mode)
-                and info.st_nlink == 1 and info.st_size == 0 and stat.S_IMODE(info.st_mode) == 0o444,
+                and info.st_size == 0 and stat.S_IMODE(info.st_mode) == 0o444,
                 f"invalid generation fence {generation}")
+        expected_links = 1
+        if modes is not None:
+            require(modes.get(generation) in ("public", "private"), f"missing mode for generation fence {generation}")
+            for mode in ("public", "private"):
+                projected = MIRROR / "serve" / mode / relative
+                try:
+                    link = projected.lstat()
+                except FileNotFoundError:
+                    continue
+                require(mode == modes[generation] and projected.resolve() == projected
+                        and (link.st_dev, link.st_ino) == (info.st_dev, info.st_ino),
+                        f"invalid projected generation fence {generation}")
+                expected_links += 1
+        require(info.st_nlink == expected_links, f"invalid generation fence link count {generation}")
         copy = directory / "mirror" / relative
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.touch(mode=0o444, exist_ok=False)
 
 
-def dedicated(socket):
+def catalog_scope(history):
+    roles = ["rfc_owner", "rfc_serve", "rfc_sync"]
+    schemas = ["rfc"]
+    if 22 in history:
+        roles.insert(2, "rfc_serve_private")
+        schemas.extend(("rfc_private_read", "rfc_public_read"))
+    return roles, schemas
+
+
+def dedicated(socket, history):
+    roles, schemas = catalog_scope(history)
+    role_names = ",".join(f"'{role}'" for role in roles)
     require(sql(socket, "SELECT datname FROM pg_database ORDER BY datname", database="postgres").splitlines()
             == ["postgres", "rfc", "template0", "template1"], "expected a dedicated RFC PostgreSQL cluster")
     require(sql(socket, "SELECT rolname FROM pg_roles WHERE left(rolname,3) <> 'pg_' ORDER BY rolname").splitlines()
-            == ["postgres", "rfc_owner", "rfc_serve", "rfc_sync"], "unexpected PostgreSQL roles")
+            == ["postgres", *roles], "unexpected PostgreSQL roles")
     require(sql(socket, "SELECT count(*) FROM pg_auth_members WHERE member IN "
-                "(SELECT oid FROM pg_roles WHERE rolname IN ('rfc_owner','rfc_serve','rfc_sync'))").strip() == "0",
+                f"(SELECT oid FROM pg_roles WHERE rolname IN ({role_names}))").strip() == "0",
             "unexpected RFC role memberships")
-    require(sql(socket, "SELECT count(*) FROM pg_roles WHERE rolname IN ('rfc_owner','rfc_serve','rfc_sync') "
+    require(sql(socket, f"SELECT count(*) FROM pg_roles WHERE rolname IN ({role_names}) "
                 "AND (rolsuper OR rolinherit OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls "
                 "OR rolcanlogin <> (rolname <> 'rfc_owner'))").strip() == "0", "unexpected RFC role attributes")
     require(sql(socket, "SELECT current_setting('server_encoding') || ':' || datlocale || ':' || datlocprovider::text "
                 "FROM pg_database WHERE datname='rfc'").strip() == "UTF8:und:i",
             "the RFC database must use the supported UTF-8 ICU und locale")
     require(sql(socket, "SELECT nspname FROM pg_namespace WHERE left(nspname,3) <> 'pg_' ORDER BY nspname").splitlines()
-            == ["information_schema", "public", "rfc"], "unexpected schema in the dedicated RFC database")
+            == ["information_schema", "public", *schemas], "unexpected schema in the dedicated RFC database")
     require(sql(socket, "SELECT extname FROM pg_extension ORDER BY extname").splitlines() == ["plpgsql"],
             "unexpected extension in the dedicated RFC database")
 
 
-def role_state(socket):
-    return sql(socket, """
+def role_state(socket, roles):
+    role_names = ",".join(f"'{role}'" for role in roles)
+    return sql(socket, f"""
 SELECT r.rolname, r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreaterole, r.rolcreatedb,
        r.rolreplication, r.rolbypassrls, r.rolconnlimit, coalesce(r.rolvaliduntil::text,''),
        coalesce(s.setconfig::text,''),
@@ -375,13 +401,19 @@ SELECT r.rolname, r.rolcanlogin, r.rolinherit, r.rolsuper, r.rolcreaterole, r.ro
        has_function_privilege(r.oid, 'pg_catalog.pg_advisory_xact_lock_shared(bigint)', 'EXECUTE')
 FROM pg_roles r LEFT JOIN pg_db_role_setting s ON s.setrole=r.oid
   AND s.setdatabase=(SELECT oid FROM pg_database WHERE datname='rfc')
-WHERE r.rolname IN ('rfc_serve','rfc_sync','rfc_owner') ORDER BY r.rolname
+WHERE r.rolname IN ({role_names}) ORDER BY r.rolname
 """)
 
 
-def fingerprint(socket, *, rebuild_search=False):
+def fingerprint(socket, history, *, rebuild_search=False):
+    roles, schemas = catalog_scope(history)
+    schema_names = ",".join(f"'{schema}'" for schema in schemas)
+    # PostgreSQL omits owner-only ACLs from the dump when they match the default.
     catalog = sql(socket, """
-SELECT c.relkind, format('%I',c.relname), pg_get_userbyid(c.relowner), coalesce(c.relacl::text,'')
+SELECT c.relkind, format('%I',c.relname), pg_get_userbyid(c.relowner),
+       ARRAY(SELECT entry FROM unnest(coalesce(c.relacl, acldefault(
+           (CASE WHEN c.relkind='S' THEN 's' ELSE 'r' END)::"char",c.relowner))) AS acl(entry)
+           ORDER BY entry::text COLLATE "C")::text
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname='rfc' AND c.relkind IN ('r','p','S','v','m') ORDER BY c.relname COLLATE "C"
 """)
@@ -393,10 +425,10 @@ JOIN pg_namespace n ON n.oid=c.relnamespace
 WHERE n.nspname='rfc' AND c.relkind IN ('r','p','v','m') AND a.attnum>0 AND NOT a.attisdropped
 ORDER BY c.relname COLLATE "C", a.attnum
 """)
-    routines = sql(socket, """
-SELECT p.oid::regprocedure, pg_get_userbyid(p.proowner), coalesce(p.proacl::text,'')
-FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='rfc'
-ORDER BY p.oid::regprocedure::text COLLATE "C"
+    routines = sql(socket, f"""
+SELECT n.nspname,p.oid::regprocedure,pg_get_userbyid(p.proowner),coalesce(p.proacl::text,'')
+FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN ({schema_names})
+ORDER BY n.nspname,p.oid::regprocedure::text COLLATE "C"
 """)
     projections = sql(socket, """
 SELECT n.nspname,c.relname,coalesce(c.relacl::text,''),pg_get_viewdef(c.oid,false)
@@ -407,7 +439,13 @@ ORDER BY n.nspname COLLATE "C", c.relname COLLATE "C"
     state = {name: hashlib.sha256(value.encode()).hexdigest()
              for name, value in (("relations", catalog), ("columns", shape),
                                  ("serving projection views", projections),
-                                 ("routine grants", routines), ("runtime roles", role_state(socket)))}
+                                 ("routine grants", routines), ("runtime roles", role_state(socket, roles)))}
+    if 22 in history:
+        namespaces = sql(socket, f"""
+SELECT nspname,pg_get_userbyid(nspowner),coalesce(nspacl::text,'')
+FROM pg_namespace WHERE nspname IN ({schema_names}) ORDER BY nspname
+""")
+        state["schema grants"] = hashlib.sha256(namespaces.encode()).hexdigest()
     for row in catalog.splitlines():
         kind, relation, *_ = row.split("|")
         require(re.fullmatch(r"[a-z_][a-z_0-9]*", relation), "unexpected RFC relation name")
@@ -465,7 +503,14 @@ def backup(source, restore, source_major, source_id, history, files):
              "--lock-wait-timeout=5000", "-f", str(archive)])
         copy_blobs(partial, files["blobs"])
         if 15 in history:
-            copy_generation_fences(partial, files)
+            modes = None
+            if 22 in history:
+                modes = dict(row.split("|", 1) for row in sql(source, """
+SELECT id,serving_mode FROM rfc.generations WHERE state IN ('published','retained')
+UNION ALL
+SELECT id,serving_mode FROM rfc.draft_generations WHERE state IN ('published','retained','ready')
+""").splitlines())
+            copy_generation_fences(partial, files, modes)
         verifiers = dict(row.split("|", 1) for row in sql(source,
             "SELECT rolname,rolpassword FROM pg_authid WHERE rolname IN "
             "('postgres','rfc_serve','rfc_sync','rfc_serve_private')").splitlines())
@@ -474,8 +519,8 @@ def backup(source, restore, source_major, source_id, history, files):
              "--exit-on-error", "--single-transaction", str(archive)])
         if 15 in history:
             sql(restore, args=("-f", str(MIGRATIONS / "restore-drafts.sql")))
-        expected = fingerprint(source, rebuild_search=source_major == 18)
-        restored = fingerprint(restore, rebuild_search=source_major == 18)
+        expected = fingerprint(source, history, rebuild_search=source_major == 18)
+        restored = fingerprint(restore, history, rebuild_search=source_major == 18)
         if source_major == 18:
             require(sql(restore, "SELECT NOT EXISTS (SELECT FROM rfc.text_chunks WHERE search_vector "
                         "IS DISTINCT FROM to_tsvector('pg_catalog.simple'::regconfig, search_text))").strip() == "t",
@@ -585,7 +630,7 @@ def prepare(source, major, target, *, backup_only=False):
                 sql(live, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
                 print(f"PostgreSQL 19 already uses application schema {target}")
                 return
-            dedicated(live)
+            dedicated(live, history)
             files = inventory(live)
             init(staged)
             with cluster(staged, 19, sockets / "restore") as restored:

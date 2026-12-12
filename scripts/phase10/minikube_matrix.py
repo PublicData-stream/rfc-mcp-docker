@@ -146,8 +146,11 @@ class Matrix(Probe):
             print(self.kubectl("logs", "pod/postgres"), flush=True)
             raise
 
-    def bootstrap(self):
-        self.database("-f", "/migrations/roles.sql")
+    def bootstrap(self, *, legacy_schema=False):
+        if legacy_schema:
+            self.database(input=phase7.legacy_roles())
+        else:
+            self.database("-f", "/migrations/roles.sql")
         self.database(input="".join(f"ALTER ROLE {role} PASSWORD '{self.passwords[role]}';\n"
                                    for role in ("rfc_sync", "rfc_serve")))
         self.database("-f", "/migrations/bootstrap.sql")
@@ -171,10 +174,26 @@ class Matrix(Probe):
                             "--exit-on-error", "--single-transaction", "-U", "postgres", "-d", "rfc"],
                            stdin=stream, check=True, timeout=60)
 
-    def applications(self, image=None, expose_drafts=False):
+    def applications(self, image=None, *, expose_drafts=False, legacy_schema=False):
         database = {"RFC_DB_HOST": "postgres", "RFC_DB_CA_FILE": "/ca.crt",
                     "RFC_DB_PASSWORD_FILE": "/role-password"}
         ca = self.host("ca", "/ca.crt", "ca.crt")
+        serve_mirror = self.mirror
+        mirror_env = {}
+        if not legacy_schema:
+            self.pod("prepare-public-projection", f"{self.prefix}-sync", 10002,
+                     ["/usr/local/bin/rfc-mcp-docker-sync", "--prepare-public-projection"],
+                     env=database, mounts=(ca, self.host("writer", "/role-password", "rfc_sync"),
+                                           self.host("mirror", "/mirror", self.mirror, False)))
+            try:
+                self.kubectl("wait", "pod/prepare-public-projection", "--for=jsonpath={.status.phase}=Succeeded",
+                             "--timeout=75s", timeout=85)
+            except subprocess.CalledProcessError:
+                print(self.kubectl("logs", "prepare-public-projection"), flush=True)
+                raise
+            self.stop("prepare-public-projection")
+            serve_mirror = f"{self.mirror}/serve/public"
+            mirror_env = {"RFC_MIRROR_LAYOUT": "projection"}
         draft_env, draft_mounts = {}, ()
         if expose_drafts:
             self.node_command("sh", "-ec", 'printf "[draft]\\nexpose = true\\nallow_sample = true\\n" >"$1/draft-serve.toml"; chmod 0444 "$1/draft-serve.toml"',
@@ -183,11 +202,12 @@ class Matrix(Probe):
             draft_mounts = (self.host("draft-config", "/draft-serve.toml", "draft-serve.toml"),)
         self.pod("serve", image or f"{self.prefix}-serve", 10001,
                  ["/usr/local/bin/rfc-mcp-docker-serve"], env={
-                    **database, **draft_env, "RFC_MCP_BIND": "$(POD_IP):8780", "RFC_MCP_HOSTS": "rfc.test",
+                    **database, **draft_env, **mirror_env,
+                    "RFC_MCP_BIND": "$(POD_IP):8780", "RFC_MCP_HOSTS": "rfc.test",
                     "RFC_SERVE_NOTIFY_BIND": "$(POD_IP):8782",
                     "RFC_SYNC_SERVE_KEY_ID": "fixture-notify", "RFC_SYNC_SERVE_KEY_FILE": "/notify-key",
                     "RFC_MCP_CURSOR_KEY_FILE": "/cursor-key",
-                 }, mounts=(ca, self.host("mirror", "/mirror", self.mirror),
+                 }, mounts=(ca, self.host("mirror", "/mirror", serve_mirror),
                             self.host("reader", "/role-password", "rfc_serve"),
                             self.host("cursor", "/cursor-key", "cursor-key"),
                             self.host("notify", "/notify-key", "notify-key"), *draft_mounts), readiness=8780, bind_ip=True)
@@ -255,7 +275,7 @@ print(response.read().decode())
         self.stop("postgres")
 
         self.postgres("pgdata")
-        self.bootstrap()
+        self.bootstrap(legacy_schema=True)
         self.restore(archive)
         incumbent = self.database("-c", INVENTORY["pointer"])
         self.database("-c", "CREATE TABLE rfc.draft_series (collision boolean)")
@@ -272,8 +292,14 @@ print(response.read().decode())
                  readiness=8443)
         self.service("fixtures", [8443, 8873])
         self.kubectl("wait", "--for=condition=Ready", "pod/fixtures", "--timeout=50s")
-        self.applications()
+        if self.legacy_image:
+            self.applications(self.legacy_image, legacy_schema=True)
+            legacy_baseline = self.parity_snapshot()[:2]
+            self.stop("serve")
+        self.applications(legacy_schema=True)
         tools, document, cursor = self.parity_snapshot()
+        if self.legacy_image:
+            assert legacy_baseline[1]["structuredContent"]["original"] == document["structuredContent"]["original"]
         self.stop("serve", "postgres")
         assert f"application schema 14 to {SCHEMA_TARGET}" in self.maintenance("upgrade")
         self.postgres("pgdata")
@@ -327,12 +353,12 @@ print(response.read().decode())
             self.stop("draft-fixture", "serve", "postgres")
             self.mirror = "legacy-mirror"
             self.postgres("downgrade-pgdata")
-            self.bootstrap()
+            self.bootstrap(legacy_schema=True)
             self.restore(archive)
             assert self.database("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
             assert self.database("-c", "SELECT to_regclass('rfc.draft_generations') IS NULL") == "t"
-            self.applications(self.legacy_image)
-            assert self.parity_snapshot()[:2] == (tools, document)
+            self.applications(self.legacy_image, legacy_schema=True)
+            assert self.parity_snapshot()[:2] == legacy_baseline, "restored schema 14 contract differs from its baseline"
             print("Minikube restored the pre-upgrade pair with the schema-14 Serve image", flush=True)
         print("Minikube maintenance, mixed-corpus backup/restore, and RFC MCP parity passed", flush=True)
 

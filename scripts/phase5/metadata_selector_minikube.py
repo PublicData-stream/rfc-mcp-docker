@@ -57,6 +57,7 @@ def smoke(args, phase5):
             probe.postgres("pgdata")
             probe.bootstrap()
             probe.restore(archive)
+            probe.database("-f", "/migrations/restore-drafts.sql")
             database = {"RFC_DB_HOST": "postgres", "RFC_DB_CA_FILE": "/ca.crt",
                         "RFC_DB_PASSWORD_FILE": "/role-password"}
 

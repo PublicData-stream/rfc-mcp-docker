@@ -295,7 +295,10 @@ def read_backup(stack, report, target, schema_target):
             backup.extractall(target, filter="data")
     receipt = json.loads((target / "receipt.json").read_text())
     phase7.phase1.assert_migration_history(receipt["history"], schema_target)
-    assert receipt["inventory_version"] == (6 if schema_target >= 20 else 5 if schema_target >= 19 else 4 if schema_target >= 17 else 3 if schema_target >= 16 else 2)
+    inventory_version = next(version for schema, version in ((22, 7), (20, 6), (19, 5),
+                                                             (17, 4), (16, 3), (15, 2))
+                             if schema_target >= schema)
+    assert receipt["inventory_version"] == inventory_version, receipt
 
 
 def clean_restore_mirror(stack):
@@ -313,7 +316,7 @@ def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, doc
     with phase7.deployment(restored, seed, prefix, label_prefix="d10-restore-") as stack:
         stack.env["RFC_MIRROR_DIR"] = str(mixed / "mirror")
         try:
-            stack.provision(migrate=False)
+            stack.provision(migrate=False, restore_schema=stack.storage_schema_version())
             stack.run(*VOLUME_ADMIN, "find /mirror -type d -exec chmod 0755 {} +; "
                       "find /mirror -type f -exec chmod 0444 {} +; chown -R 10002:10002 /mirror")
             stack.restore(mixed / "corpus.dump")
@@ -338,7 +341,26 @@ def restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, doc
             clean_restore_mirror(stack)
 
 
-def restore_legacy_compose(work, seed, prefix, image, archive, legacy, tools, document):
+def open_schema14_compose(stack):
+    overlay = stack.work / "schema14-serve.yml"
+    overlay.write_text(f"""services:
+  {SERVE}:
+    environment:
+      RFC_MIRROR_LAYOUT: !reset null
+    volumes: !override
+      - type: volume
+        source: mirror
+        target: /mirror
+        read_only: true
+        volume: {{nocopy: true}}
+""")
+    phase7.phase5.run(stack.command("up", "-d", "--no-deps", "--wait", SERVE, "test-proxy", extra=overlay),
+                      env=stack.env, timeout=120)
+    port = int(stack.capture("port", "test-proxy", "8443").rsplit(":", 1)[1])
+    stack.client = phase7.phase5.Client(port, stack.ca)
+
+
+def restore_legacy_compose(work, seed, prefix, image, archive, legacy, baseline):
     case = work / f"{work.name}-downgrade"
     case.mkdir()
     (case / "tls").mkdir()
@@ -352,10 +374,8 @@ def restore_legacy_compose(work, seed, prefix, image, archive, legacy, tools, do
             stack.restore(archive)
             assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
             assert stack.sql("-c", "SELECT to_regclass('rfc.draft_generations') IS NULL") == "t"
-            stack.run("up", "-d", "--no-deps", "--wait", SERVE, "test-proxy", timeout=120)
-            port = int(stack.capture("port", "test-proxy", "8443").rsplit(":", 1)[1])
-            stack.client = phase7.phase5.Client(port, stack.ca)
-            assert rfc_contract(stack)[:2] == (tools, document)
+            open_schema14_compose(stack)
+            assert rfc_contract(stack)[:2] == baseline, "restored schema 14 contract differs from its baseline"
         finally:
             clean_restore_mirror(stack)
     print("Restored the pre-upgrade pair with the schema-14 Serve image", flush=True)
@@ -391,11 +411,18 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
         assert stack.sql("-c", HISTORY).splitlines() == list(map(str, range(1, 15)))
         assert stack.sql("-c", INVENTORY["pointer"]) == before
         stack.sql("-c", "DROP TABLE rfc.draft_series")
+        if legacy_image:
+            current_image = stack.env["RFC_SERVE_IMAGE"]
+            stack.env["RFC_SERVE_IMAGE"] = legacy_image
+            open_schema14_compose(stack)
+            legacy_baseline = rfc_contract(stack)[:2]
+            stack.run("stop", "test-proxy", SERVE)
+            stack.env["RFC_SERVE_IMAGE"] = current_image
         # Same binary reads the exact old generations before the maintenance cutover.
-        stack.run("up", "-d", "--no-deps", "--wait", SERVE, "test-proxy", timeout=120)
-        port = int(stack.capture("port", "test-proxy", "8443").rsplit(":", 1)[1])
-        stack.client = phase7.phase5.Client(port, stack.ca)
+        open_schema14_compose(stack)
         tools, document, cursor = rfc_contract(stack)
+        if legacy_image:
+            assert legacy_baseline[1]["structuredContent"]["original"] == document["structuredContent"]["original"]
         stack.run("stop", "test-proxy", FEED, SYNC, SERVE, "postgres")
         stack.open(SERVE, "test-proxy")
         upgraded_tools, upgraded_document, _ = rfc_contract(stack)
@@ -414,7 +441,24 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
             backend.fixture("acquisition", "confirm-removal", REMOVAL_FIXTURE, REMOVAL_REFERENCE, 1)
         assert rfc_contract(stack)[:2] == (tools, document)
         schema_target = stack.storage_schema_version()
-        stack.run("stop", "test-proxy", SERVE, "postgres")
+        stack.run("stop", "test-proxy", SERVE)
+        stack.sql("-c", "CREATE ROLE phase10_unexpected")
+        stack.run("stop", "postgres")
+        receipts = ("run", "--rm", "--no-deps", "--entrypoint", "/bin/sh", "db-maintenance",
+                    "-ec", "find /backups -type f -name receipt.json | sort")
+        prior_receipts = stack.capture(*receipts)
+        assert prior_receipts, "the schema 14 upgrade did not leave a verified receipt"
+        backup = stack.command("run", "--rm", "--no-deps", "db-maintenance", "--backup-only")
+        failed(backup, "unexpected PostgreSQL roles", env=stack.env)
+        stack.run("up", "-d", "--no-deps", "--wait", "postgres", timeout=100)
+        stack.sql("-c", "DROP ROLE phase10_unexpected")
+        stack.run("stop", "postgres")
+        stack.run(*VOLUME_ADMIN, "ln /mirror/generation-locks/1 /mirror/phase10-unaccounted-fence")
+        try:
+            failed(backup, "invalid generation fence link count 1", env=stack.env)
+        finally:
+            stack.run(*VOLUME_ADMIN, "rm /mirror/phase10-unaccounted-fence")
+        assert stack.capture(*receipts) == prior_receipts
         report = stack.capture("run", "--rm", "--no-deps", "db-maintenance", "--backup-only", timeout=150)
         mixed = work / "mixed-backup"
         read_backup(stack, report, mixed, schema_target)
@@ -424,7 +468,7 @@ def compose(work, seed, prefix, driver, archive, legacy_image=None):
             ledger = backend.fixture("acquisition", "export-ledger")
     restore_compose(work, seed, prefix, driver, mixed, last, pending, tools, document, ledger)
     if legacy_image:
-        restore_legacy_compose(work, seed, prefix, legacy_image, archive, legacy, tools, document)
+        restore_legacy_compose(work, seed, prefix, legacy_image, archive, legacy, legacy_baseline)
     print("Verified maintenance window, paired mixed-corpus backup/restore, and RFC MCP parity", flush=True)
 
 
