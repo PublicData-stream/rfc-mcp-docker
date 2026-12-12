@@ -3755,3 +3755,40 @@ release tags, image publication, or production deployment occurred.
 The three isolated builders, candidate and historical test image tags,
 disposable Minikube profiles, private fixture data and temporary raw
 evidence were removed. Shared base images and caches were preserved.
+
+## Phase 16 Schema 22 integration checkpoint
+
+The forward migration preserves Schema 21 Public state and replaces broad
+Serve grants with mode-scoped PostgreSQL read views and lock functions. The
+maintained Public Compose topology prepares and mounts the Public subtree.
+Sync validates exact canonical link accounting and reclaims projection
+links after protected generations release them.
+
+The Private RFC writer creates exact-member operational approvals, seals
+format-6 manifests and commits its sequence and outbox independently from
+Public RFCs. A disposable fixture exercised this path using two synthetic
+originals. Private ingress authentication was exercised separately through
+a test-only MCP listener. The production configuration continues to reject
+Private mode while Draft acquisition and publication, Private MCP corpus
+reads, notification delivery, the deployment overlays, and mixed-mode
+qualification are incomplete.
+
+| Check | Observed result |
+| --- | --- |
+| Schema 22 SQL | Fresh install, populated Schema 21 upgrade, repeat migration, role isolation, restricted lock access and policy clarification passed on both Docker engines using isolated images assembled from the pinned PostgreSQL layers. |
+| Native database clients | Sync and both Serve identities passed actual TLS and privilege preflight against disposable PostgreSQL. |
+| Private RFC storage fixture | Two synthetic originals sealed and published to the Private lane. Only the Private SQL projection and mirror subtree exposed the originals. The Public RFC sequence stayed at zero. |
+| Serve volume isolation | Actual Serve image containers mounted the two mode-specific subpaths read-only. Each saw only its mode marker and projection. |
+| Restriction recovery | A native Sync fixture verified write-ahead staging, stale database startup rejection, exact clarification replay, and ledger readback. |
+| Private HTTPS fixture | mTLS, file-backed bearer, and issuer-verified OIDC access tokens passed positive and negative checks. The fixture exercised local revocation for each mechanism. |
+| Workspace and HTTP | The frozen Rust gate, all-feature Clippy and tests, the 258-case Public HTTP mutation probe, Markdown links, and workflow lint passed. |
+| Phase 0 Compose | Rootless and rootful runs passed the PostgreSQL TLS, MCP wire, mirror and network permissions, Landlock, and seccomp checks. Both used application images built on an isolated builder and a disposable PostgreSQL image assembled from the pinned layers. |
+
+The initial Phase 0 attempts stopped before the assertions because the
+cached PostgreSQL images and shared builder snapshots could not start. The
+isolated replays passed after reconstructing the fixture image and supplying
+the MCP wire script to its temporary mount layout. The [runtime fixture](../scripts/phase16/runtime_storage.py)
+reproduces the scoped PostgreSQL and mirror checks. The later mixed-mode,
+Minikube, and capacity gates remain unqualified. Production traffic,
+deployment, hosted CI execution, and release publication were outside this
+qualification.

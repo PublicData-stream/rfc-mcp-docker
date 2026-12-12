@@ -65,6 +65,10 @@ jobs:
         run: |
           cargo build -p rfc-mcp-docker --bin rfc-mcp-docker-serve --features phase16-fixtures --frozen
           python3 -B scripts/phase16/private_ingress.py --serve "$CARGO_TARGET_DIR/debug/rfc-mcp-docker-serve"
+      - name: Exercise the Private RFC storage fixture
+        run: |
+          cargo build -p rfc-mcp-docker-sync --bin rfc-phase1-fixture --features phase1-fixtures --frozen
+          python3 -B scripts/phase16/runtime_storage.py --context default --binaries "$CARGO_TARGET_DIR/debug"
 
   docker-e2e:
     name: Docker E2E (${{ matrix.arch }})
