@@ -184,9 +184,10 @@ async fn read(selector: &str) -> Result<()> {
         let manifest = verify_stored_manifest(guard.transaction(), guard.generation()).await?;
         let metadata = guard.transaction().query_one(
             "SELECT gd.title, d.byte_length::bigint,
-                (SELECT count(*) FROM rfc.rfc_relations WHERE generation_id = $1),
-                (SELECT count(*) FROM rfc.notice_ranges WHERE document_version = d.identity)
-             FROM rfc.generation_documents gd JOIN rfc.document_versions d ON d.identity = gd.document_version
+                (SELECT count(*) FROM rfc_relations WHERE generation_id = $1),
+                coalesce(jsonb_array_length(p.receipt->'notices'), 0)::bigint
+             FROM generation_documents gd JOIN document_versions d ON d.identity = gd.document_version
+             LEFT JOIN policy_receipts p ON p.identity = d.policy_receipt
              WHERE gd.generation_id = $1 AND gd.rfc_id = 101", &[&id],
         ).await?;
         let rfc = RfcNumber::new(101).unwrap();

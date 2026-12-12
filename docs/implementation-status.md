@@ -3842,3 +3842,25 @@ on both rootless and rootful Docker. This included repeated readiness,
 pool saturation, worker shutdown, paired restore and client compatibility.
 The offline Rust gate, all-feature Clippy and tests, HTTP mutations and
 both Private fixtures passed again with the pooled read fix.
+
+### Upgrade fixtures and image qualification (2026-12-12)
+
+The original Schema 9 fixture created the Schema 22 Private role and
+Maintenance rejected the unexpected role. The historical fixtures now
+seed the pre-22 roles. The retained-generation reader uses Serve's
+projected relations and counts notices from the policy receipt.
+
+On both Docker engines the automatic-upgrade probe passed fresh startup,
+every source schema from 9 through 21 with a repeat startup, and both
+PostgreSQL 18 import layouts (`18/docker` and `legacy/main`). The final
+replay ran the schema cases and the two import cases in separate groups.
+The combined CI time limit remains unverified.
+
+Missing snapshots in the shared Docker stores required disposable
+engines with isolated storage. The final local AMD64 bundle contained
+ten current images and seven historical Schema 10 images built with
+separate builders. Its archive checksum and image IDs matched on load.
+All eight ARM64 targets selected by CI built under emulation and passed
+platform and image-ID inspection. Dependency pins and Markdown links
+passed. These working-tree builds do not establish hosted CI, native
+ARM64 execution or release qualification.

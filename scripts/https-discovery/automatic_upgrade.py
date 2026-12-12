@@ -190,7 +190,7 @@ def automatic_major(stack, archive, relative, expected_rfc, retained_rfc, candid
     command = stack.command("run", "--rm", "--no-deps", "-T", "-e", f"OLD_DATA={relative}",
                             "-v", f"{archive}:/tmp/source.dump:ro", "--entrypoint", "/bin/sh",
                             "db-maintenance", "-se")
-    populate = """
+    populate = f"""
 old=/var/lib/postgresql/$OLD_DATA
 pg18=/opt/postgresql18/bin
 mkdir -p "$old"
@@ -201,7 +201,9 @@ mkdir -m 0700 /tmp/old
 trap '"$pg18/pg_ctl" -D "$old" -m fast -w stop' EXIT
 export PGHOST=/tmp/old PGUSER=postgres
 createdb rfc
-psql -X -v ON_ERROR_STOP=1 -d rfc -f /migrations/roles.sql -f /migrations/bootstrap.sql
+psql -X -v ON_ERROR_STOP=1 -d rfc -f - -f /migrations/bootstrap.sql <<'ROLES'
+{phase7.legacy_roles().rstrip()}
+ROLES
 for name in rfc_serve rfc_sync; do
     password=$(cat "/run/secrets/$name")
     printf '%s\n%s\n' "$password" "$password" | psql -X -v ON_ERROR_STOP=1 -d rfc -c "\\password $name"

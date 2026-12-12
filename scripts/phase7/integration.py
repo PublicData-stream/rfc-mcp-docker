@@ -29,6 +29,14 @@ SERVE, SYNC, FEED = ("rfc-mcp-docker-" + role for role in ("serve", "sync", "fee
 INGESTION_PATH = "/etc/rfc-mcp/ingestion.toml"
 
 
+def legacy_roles():
+    """Provision the roles that existed before schema 22 in upgrade fixtures."""
+    roles = (ROOT / "migrations/roles.sql").read_text()
+    legacy, marker, _ = roles.partition(r"\ir 0022-serving-role.inc")
+    assert marker, "missing schema 22 role boundary"
+    return legacy.replace("\\ir ", "\\i /migrations/")
+
+
 class Deployment:
     def __init__(self, work, seed, prefix, spool, audit, backup):
         self.work, self.docker = work, seed.docker
@@ -229,7 +237,8 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
             self.run("up", "-d", "--no-deps", "--wait", "postgres", timeout=90)
             self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS, "-U", "postgres",
                          "-d", "postgres", "-c", "CREATE DATABASE rfc")
-            self.sql("-f", "/migrations/roles.sql")
+            self.capture("exec", "-T", "postgres", *phase1.SQL_OPTIONS, "-U", "postgres",
+                         "-d", "rfc", input=legacy_roles())
             password_sql = "".join(
                 f"ALTER ROLE {role} PASSWORD '{self.passwords[role]}';\n"
                 for role in (phase1.SERVE, phase1.SYNC))
