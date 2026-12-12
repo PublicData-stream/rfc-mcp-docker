@@ -219,3 +219,14 @@ sample establishes evidence for that run or sample.
 [Draft exposure](deployment.md#internet-draft-exposure) ·
 [Paired backup and restore](publication.md#backup-and-restore) ·
 [Exact-commit CI and signed release procedure](ghcr-release.md)
+
+## Phase 16 storage and ingress fixtures
+
+The Schema 22 SQL probe checks fresh and populated migrations, the scoped
+database logins, and the disabled Private RFC lane. The native runtime
+probe also exercises synthetic Private RFC publication and restriction
+ledger recovery. The Private ingress probe exercises the three TLS-backed
+authentication mechanisms with a test-only MCP listener. These fixtures
+provide local and CI component evidence. Private-only and mixed-mode release
+qualification requires the complete corpus-serving workflow and the RFC
+latency gate. [Implementation status](implementation-status.md#phase-16-schema-22-integration-checkpoint)

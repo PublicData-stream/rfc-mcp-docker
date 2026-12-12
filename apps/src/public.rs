@@ -787,6 +787,9 @@ pub async fn run() -> ProbeResult {
         .collect::<io::Result<Vec<_>>>()?;
     let (mut settings, pool_config) = config::load()?;
     let mode = settings.mode()?;
+    if env::var_os("RFC_MIRROR_LAYOUT").is_some() || mode == rfc_core::ServingMode::Private {
+        rfc_storage::blob::BlobReader::open_serve(&rfc_storage::postgres::mirror_root(), mode)?;
+    }
     let authentication = settings
         .private_auth
         .take()

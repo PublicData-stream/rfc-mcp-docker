@@ -3783,6 +3783,7 @@ qualification are incomplete.
 | Private HTTPS fixture | mTLS, file-backed bearer, and issuer-verified OIDC access tokens passed positive and negative checks. The fixture exercised local revocation for each mechanism. |
 | Workspace and HTTP | The frozen Rust gate, all-feature Clippy and tests, the 258-case Public HTTP mutation probe, Markdown links, and workflow lint passed. |
 | Phase 0 Compose | Rootless and rootful runs passed the PostgreSQL TLS, MCP wire, mirror and network permissions, Landlock, and seccomp checks. Both used application images built on an isolated builder and a disposable PostgreSQL image assembled from the pinned layers. |
+| Phase 1 Compose | Rootless replay passed scoped role checks, advisory lock release, file integrity, and a fresh paired restore of the Public fixture with its original manifests and byte ranges. The disposable PostgreSQL mount disabled image-directory copy-up to accommodate the reconstructed image. |
 
 The initial Phase 0 attempts stopped before the assertions because the
 cached PostgreSQL images and shared builder snapshots could not start. The

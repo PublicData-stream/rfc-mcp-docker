@@ -331,6 +331,8 @@ def restore(source, fresh, manifests, work):
     with dump.open("rb") as data:
         subprocess.run(fresh.command("exec", "-T", "postgres", "pg_restore", "--exit-on-error", "-d", "rfc"),
                        env=fresh.env, stdin=data, check=True, timeout=40)
+    if int(fresh.sql("SELECT max(version) FROM rfc.schema_migrations")) >= 15:
+        run([*fresh.psql(), "-f", "/migrations/restore-drafts.sql"], env=fresh.env)
     for service in ("serve", "sync"):
         fresh.check(service)
     for generation, digest in manifests:

@@ -219,6 +219,7 @@ async fn populate(private: bool) -> Result<()> {
         let (id, digest) = if private {
             let (id, digest) = candidate.fixture_private_ready().await?;
             assert_eq!(writer.fixture_publish_private(id).await?, 1);
+            assert_eq!(writer.fixture_publish_private(id).await?, 1);
             (id, digest)
         } else {
             candidate.ready().await?
