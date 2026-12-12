@@ -3811,3 +3811,14 @@ fixture initially stopped at a missing Docker snapshot on the shared
 engine. It passed on a clean disposable rootless engine using the pinned
 PostgreSQL image, including both Serve identities, Sync, journal replay
 and Private publication.
+
+### Maintenance package resolution (2026-12-12)
+
+Both image jobs in CI run `48953694970` stopped at the unavailable
+`python3=3.14.10-r2` pin. Updating Python alone reproduced additional
+resolution failures for `libffi`, `libapk` and `apk-tools` on AMD64.
+Fresh Maintenance layers built on native AMD64 and emulated ARM64.
+On both platforms the installed packages were Python `3.14.11-r0`,
+libffi `3.8.3-r0`, libapk and apk-tools `3.0.12-r0`, b3sum `1.8.5-r0`
+and checksum-verified libxml2 `2.13.9-r5`. The PostgreSQL 19.0 and 18.7
+binaries both reported their expected versions as UID and GID 70.

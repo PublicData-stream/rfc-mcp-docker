@@ -160,13 +160,13 @@ RUN set -eu; \
     package=/tmp/libxml2-2.13.9-r5.apk; \
     wget -q -O "$package" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/$arch/${package##*/}"; \
     printf '%s  %s\n' "$digest" "$package" | sha256sum -c -; \
-    apk --no-logfile add --no-cache python3=3.14.10-r2 b3sum=1.8.5-r0; \
+    apk --no-logfile add --no-cache python3=3.14.11-r0 b3sum=1.8.5-r0; \
     apk --no-logfile add --no-network --no-cache "$package"; \
     apk --no-logfile add --no-cache \
-        libffi=3.8.2-r0 xz-libs=5.8.5-r0 zstd-libs=1.6.0-r1 zstd=1.6.0-r1 \
+        libffi=3.8.3-r0 xz-libs=5.8.5-r0 zstd-libs=1.6.0-r1 zstd=1.6.0-r1 \
         libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
         busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
-        libapk=3.0.11-r0 apk-tools=3.0.11-r0; \
+        libapk=3.0.12-r0 apk-tools=3.0.12-r0; \
     rm "$package"; \
     rm -f /usr/local/bin/gosu
 COPY --from=postgres18 /usr/local/ /opt/postgresql18/
