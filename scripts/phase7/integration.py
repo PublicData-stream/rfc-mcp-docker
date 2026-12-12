@@ -132,7 +132,9 @@ class Deployment:
                             "-U", "postgres", "-d", "rfc", *args)
 
     def storage_schema_version(self):
-        version = self.capture("run", "--rm", "--no-deps", "-T", "serve-db-preflight", "--storage-schema-version")
+        # Provisioning checks migration history before Sync prepares serve/public.
+        version = self.capture("run", "--rm", "--no-deps", "-T", "--entrypoint", SERVE,
+                               "serve-schema-preflight", "--storage-schema-version")
         return int(version)
 
     def admin(self, path):
@@ -159,6 +161,9 @@ class Deployment:
             else:
                 assert not mounts and not spool and not audit and path is None
         assert set(project["services"][FEED]["networks"]) == {"feed_control"}
+        schema = project["services"]["serve-schema-preflight"]
+        assert schema["image"] == project["services"][SERVE]["image"]
+        assert schema["network_mode"] == "none" and not schema.get("volumes") and not schema.get("secrets")
         maintenance = project["services"]["db-maintenance"]
         assert maintenance["network_mode"] == "none" and not maintenance.get("ports")
         assert {mount["source"] for mount in maintenance["volumes"]} == {"pgdata", "mirror", "db_backups"}
@@ -177,6 +182,8 @@ class Deployment:
             assert preflight["image"] == project["services"][service]["image"]
             volume, = preflight["volumes"]
             assert volume["source"] == "mirror" and bool(volume.get("read_only")) == (role == "serve")
+            if role == "serve":
+                assert volume["volume"]["subpath"] == "serve/public"
             assert not preflight.get("ports")
             assert {secret["source"] for secret in preflight["secrets"]} == {
                 "db_ca", f"{role}_database_password"
@@ -249,9 +256,10 @@ exec /usr/local/bin/rfc-mcp-docker-sync --check-config""",
     def start(self):
         self.provision()
         self.restore(self.work / "fixture.dump")
-        # Dynamic clients can start before the corresponding fixed listener.
-        self.run("up", "-d", "--no-deps", SYNC, timeout=55)
-        self.open()
+        # Start the dynamic client first, after the projection preflight has
+        # released the coordinator. Do not rerun that preflight under Sync.
+        self.run("up", "-d", "--wait", SYNC, timeout=85)
+        self.open("--no-deps", SERVE, FEED, "test-proxy")
 
     def check_config(self):
         def probe(*options, memory="2g", scratch="512m", audit=True, expected=None, args=("--check-config",)):
@@ -372,7 +380,9 @@ parse_budget_bytes = 134217728
                          "test \"$(cat /sys/fs/cgroup/pids.max)\" != max; "
                          "case $(cat /sys/fs/cgroup/cpu.max) in max*) exit 1;; esac")
         assert "rfc_mcp_rg_available 1" in self.admin("/metrics")
-        self.admin("/ready")
+        # Recheck the same readiness lane after its search path includes the projection.
+        for _ in range(2):
+            assert self.admin("/ready") == ""
         self.run("exec", "-T", SERVE, "sh", "-ec", "test -r /mirror; ! touch /mirror/denied")
         self.run("exec", "-T", SYNC, "sh", "-ec", "touch /mirror/phase7-write && rm /mirror/phase7-write")
         db_ips = [net["IPAddress"] for net in self.inspect("postgres")["NetworkSettings"]["Networks"].values()]
@@ -480,7 +490,7 @@ for addr, port in ((sys.argv[1], 8781), (sys.argv[1], 8782),
                 pids = phase5.phase3.wait_for_readers(
                     lambda query: self.sql("-c", query),
                     "state='idle in transaction' AND "
-                    "query LIKE 'SELECT d.txt_digest::bytea FROM rfc.generation_documents m%'",
+                    "query LIKE 'SELECT d.txt_digest::bytea FROM generation_documents m%'",
                 )
                 assert len(pids) == 2, pids
                 self.client.call("rg", **arguments, _error="resource_limit_exceeded")
@@ -597,7 +607,8 @@ def deployment(work, seed, prefix, *, label_prefix=""):
             yield stack
         except Exception:
             subprocess.run(stack.command("logs", "--no-color", "--tail", "25", "db-maintenance",
-                                         "serve-db-preflight", "sync-db-preflight", "sync-rights-preflight"),
+                                         "serve-db-preflight", "sync-db-preflight", "sync-rights-preflight",
+                                         "sync-projection-preflight"),
                            env=stack.env, check=False, timeout=35)
             raise
         finally:
@@ -631,8 +642,6 @@ def main():
         (work / "fixture-policy.json").touch()
         (work / "tls").mkdir()
         phase1.phase0.make_leaf(seed.directory / "certs", "localhost", work / "tls")
-        for name, data in (("fixture.txt", "phase-zero test match\n"), ("unselected.txt", "unselected\n")):
-            (seed.directory / "mirror" / name).write_text(data)
         try:
             seed.start()
             seed.migrate()
@@ -640,13 +649,17 @@ def main():
             seed.run("up", "-d", "--wait", "fixtures", timeout=60)
             seed.activate(int(seed.reconcile()["generation_id"]), 0)
             with (work / "fixture.dump").open("wb") as wire:
-                subprocess.run(seed.command("exec", "-T", "postgres", "pg_dump", "-Fc", "--schema=rfc",
+                subprocess.run(seed.command("exec", "-T", "postgres", "pg_dump", "-Fc", "--schema=rfc*",
                                             "-U", "postgres", "-d", "rfc"), env=seed.env,
                                stdout=wire, check=True, timeout=45)
             seed.run("stop", "fixtures", "postgres", timeout=50)
             with deployment(work, seed, args.image_prefix) as stack:
                 stack.check_config()
                 stack.start()
+                # Only Sync can write the sandbox controls into the prepared Public subtree.
+                stack.run("exec", "-T", SYNC, "sh", "-ec",
+                          "cd /mirror/serve/public; echo 'phase-zero test match' >fixture.txt; "
+                          "echo unselected >unselected.txt")
                 stack.verify()
                 stack.run("up", "-d", "--force-recreate", "--wait", "--wait-timeout", "55",
                           timeout=90)

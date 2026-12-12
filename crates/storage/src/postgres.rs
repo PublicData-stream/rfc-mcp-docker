@@ -721,7 +721,11 @@ WITH relations AS (
     CROSS JOIN unnest(ARRAY['SELECT','UPDATE','USAGE']) privilege
     WHERE relkind = 'S' AND has_sequence_privilege(oid, privilege)
     UNION ALL
-    SELECT p.oid::regprocedure::text || ':EXECUTE'
+    -- regprocedure omits a visible schema. A reused Serve session already
+    -- has its projection on search_path, unlike a fresh connection.
+    SELECT CASE WHEN n.nspname IN ('rfc_public_read','rfc_private_read')
+                THEN format('%I.%I(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes))
+                ELSE p.oid::regprocedure::text END || ':EXECUTE'
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE has_function_privilege(p.oid, 'EXECUTE') AND (
         (n.nspname !~ '^pg_' AND n.nspname <> 'information_schema') OR (n.nspname = 'pg_catalog' AND

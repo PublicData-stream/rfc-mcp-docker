@@ -3822,3 +3822,23 @@ On both platforms the installed packages were Python `3.14.11-r0`,
 libffi `3.8.3-r0`, libapk and apk-tools `3.0.12-r0`, b3sum `1.8.5-r0`
 and checksum-verified libxml2 `2.13.9-r5`. The PostgreSQL 19.0 and 18.7
 binaries both reported their expected versions as UID and GID 70.
+
+### Schema 22 pooled reads and Compose replay (2026-12-12)
+
+Phases 7 and 8 initially tried to mount the Public projection before it
+existed. The shared fixture now queries the Serve image through the
+mount-free schema preflight. Phase 7 starts Sync after the projection
+preflight and puts its sandbox controls in the prepared Public subtree.
+
+Serve then returned HTTP 503 on readiness despite a successful storage
+preflight. PostgreSQL rendered the same routine as
+`rfc_public_read.lock_generation(bigint)` on a fresh session and
+`lock_generation(bigint)` after selecting the Public search path.
+The privilege check now qualifies projection routines consistently on
+checkout. The required privileges and the read-only mounts stay unchanged.
+
+The rebuilt native AMD64 images passed Phases 0, 1, 7, 8 and 16 storage
+on both rootless and rootful Docker. This included repeated readiness,
+pool saturation, worker shutdown, paired restore and client compatibility.
+The offline Rust gate, all-feature Clippy and tests, HTTP mutations and
+both Private fixtures passed again with the pooled read fix.
