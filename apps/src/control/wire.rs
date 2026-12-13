@@ -341,6 +341,18 @@ impl Client {
         .await
     }
 
+    pub async fn notify_private(&mut self, event: &super::PrivatePublication) -> Result<Outcome> {
+        if self.link != Link::SyncPrivateServe {
+            return Err(invalid("wrong control link").into());
+        }
+        self.deliver(
+            Route::PrivatePublication,
+            event.ack_id()?,
+            serde_json::to_vec(event)?,
+        )
+        .await
+    }
+
     pub async fn poll_feed(&mut self, poll: &FeedPoll) -> Result<FeedReply> {
         if self.link != Link::FeedSync {
             return Err(invalid("wrong control link").into());
@@ -385,7 +397,7 @@ impl Client {
                 (route, &ack.outcome),
                 (Route::Sync, Outcome::Accepted)
                     | (
-                        Route::Generation | Route::DraftGeneration,
+                        Route::Generation | Route::DraftGeneration | Route::PrivatePublication,
                         Outcome::Observed | Outcome::Superseded
                     )
             )

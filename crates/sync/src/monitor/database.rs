@@ -173,6 +173,7 @@ pub(super) struct PrivateRfcSnapshot {
     pub generation_id: Option<i64>,
     pub publication_sequence: i64,
     pub jobs: Vec<Job>,
+    pub pending_notifications: i64,
 }
 
 #[derive(Serialize)]
@@ -261,7 +262,9 @@ async fn snapshot() -> Result<Snapshot> {
     let draft = draft_snapshot(&tx).await?;
     let private_rfc = if pointer.try_get(3)? {
         tx.query_opt(
-            "SELECT generation_id,publication_sequence FROM rfc.private_publication_lanes
+            "SELECT generation_id,publication_sequence,
+                    (SELECT count(*) FROM rfc.private_rfc_outbox WHERE delivered_at IS NULL)
+             FROM rfc.private_publication_lanes
              WHERE corpus='rfc' AND enabled",
             &[],
         )
@@ -271,6 +274,7 @@ async fn snapshot() -> Result<Snapshot> {
                 generation_id: row.try_get(0)?,
                 publication_sequence: row.try_get(1)?,
                 jobs: Vec::new(),
+                pending_notifications: row.try_get(2)?,
             })
         })
         .transpose()?

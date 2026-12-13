@@ -626,6 +626,33 @@ impl ServePool {
         Ok(row.try_get(0)?)
     }
 
+    pub async fn observe_private_publication(
+        &self,
+        deadline: Instant,
+        identity: (&str, i64, i64),
+        digest: &[u8],
+        action: &str,
+    ) -> Result<String> {
+        if self.0.mode != ServingMode::Private {
+            return Err("Private notification requires the Private database role".into());
+        }
+        let class = PoolClass::Notification;
+        let lease = self.acquire(class, deadline).await?;
+        let client = lease.session.client.as_ref().expect("leased client");
+        let (corpus, sequence, generation) = identity;
+        let row = timeout_at(
+            deadline,
+            client.query_one(
+                "SELECT rfc_private_read.observe_publication($1,$2,$3,$4,$5)",
+                &[&corpus, &sequence, &generation, &digest, &action],
+            ),
+        )
+        .await
+        .map_err(|_| PoolError::Deadline)??;
+        self.release(class, lease.session);
+        Ok(row.try_get(0)?)
+    }
+
     fn read_material(&self) -> Result<(DatabaseFiles, Material)> {
         let files = DatabaseFiles::read()?;
         let mut hash = blake3::Hasher::new_keyed(&self.0.material_key);

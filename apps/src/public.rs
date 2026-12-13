@@ -809,6 +809,10 @@ pub async fn run() -> ProbeResult {
     let search_settings = settings.search;
     let draft = settings.draft;
     let client_ip = ClientIp::load(proxies, settings)?;
+    let notification_link = match mode {
+        rfc_core::ServingMode::Public => Link::SyncServe,
+        rfc_core::ServingMode::Private => Link::SyncPrivateServe,
+    };
     let key_path = setting("RFC_MCP_CURSOR_KEY_FILE", "/run/secrets/rfc_cursor_key")?;
     let key: [u8; 48] = fs::read(key_path)
         .map_err(|_| invalid("RFC_MCP_CURSOR_KEY_FILE"))?
@@ -816,7 +820,7 @@ pub async fn run() -> ProbeResult {
         .map_err(|_| invalid("RFC_MCP_CURSOR_KEY_FILE (48 raw bytes required)"))?;
     let notification = match std::env::var("RFC_SERVE_NOTIFY_BIND") {
         Ok(bind) => {
-            let keys = Keys::load(Link::SyncServe)?;
+            let keys = Keys::load(notification_link)?;
             if keys.contains(&key) {
                 return Err(invalid("notification key overlaps the cursor key").into());
             }
@@ -877,7 +881,7 @@ pub async fn run() -> ProbeResult {
                         let pool = pool.clone();
                         control::serve_until(
                             listener,
-                            Link::SyncServe,
+                            notification_link,
                             keys,
                             stopped.clone(),
                             move |command, deadline| {
@@ -930,6 +934,28 @@ async fn notify(
                     event.generation_id,
                     &identity,
                     action,
+                )
+                .await
+                .map_err(|_| Rejection::Unavailable)?
+                .as_str()
+            {
+                "observed" => Ok(Outcome::Observed),
+                "superseded" => Ok(Outcome::Superseded),
+                _ => Err(Rejection::Conflict),
+            };
+        }
+        Command::PrivatePublication(event, _) => {
+            let digest = event.digest().map_err(|_| Rejection::Conflict)?;
+            return match pool
+                .observe_private_publication(
+                    deadline,
+                    (
+                        event.corpus.as_str(),
+                        event.publication_sequence,
+                        event.generation_id,
+                    ),
+                    &digest,
+                    event.action(),
                 )
                 .await
                 .map_err(|_| Rejection::Unavailable)?

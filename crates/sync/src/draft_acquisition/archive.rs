@@ -910,6 +910,7 @@ pub(crate) async fn private_status(db: &impl GenericClient) -> Result<Value> {
          )
          SELECT jsonb_build_object('serving_mode','private','generation_id',lane.generation_id,
             'publication_sequence',lane.publication_sequence,'paused',control.paused,'budget',control.budget,
+            'pending_notifications',(SELECT count(*) FROM rfc.private_draft_outbox WHERE delivered_at IS NULL),
             'candidate_generation_id',latest.id,'candidate_state',latest.state,
             'backlog',(SELECT count(*) FROM rfc.draft_archive_work WHERE generation_id=latest.id AND outcome IS NULL),
             'review_items',coalesce((SELECT jsonb_agg(to_jsonb(gap) ORDER BY item) FROM (
