@@ -1,0 +1,20 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rfc-postgres
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rfc-mcp
+      app.kubernetes.io/component: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: rfc-mcp}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [sync, public-serve, private-serve, storage-preflight]
+      ports:
+        - {protocol: TCP, port: 5432}

@@ -6,6 +6,7 @@ import base64
 from contextlib import contextmanager
 import hashlib
 import importlib.util
+from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,7 @@ finally:
 POSTGRES = next(line.split("image: ", 1)[1] for line in (ROOT / "compose.yml").read_text().splitlines()
                 if "image: docker.io/library/postgres:" in line)
 SYNC_COMMAND = "/usr/local/bin/rfc-mcp-docker-sync"
+DATABASE_TOOLS = {"init-policy", "rights-preflight", "project-public", "project-private", "policy-operator"}
 
 
 class Deployment(common.Probe):
@@ -49,7 +51,7 @@ class Deployment(common.Probe):
         self.apply_resource({"apiVersion": "v1", "kind": "Pod",
                              "metadata": {"name": name, "labels": {
                                  "app": name, "app.kubernetes.io/name": "rfc-mcp",
-                                 "app.kubernetes.io/component": name}},
+                                 "app.kubernetes.io/component": "storage-preflight" if name in DATABASE_TOOLS else name}},
                              "spec": spec})
 
     def node_command(self, *args):
@@ -100,6 +102,17 @@ class Deployment(common.Probe):
         source.mkdir()
         shutil.copytree(seed.source, source / "source")
         shutil.copytree(seed.directory / "postgres", source / "db")
+        pools = json.loads(self.kubectl("get", "ippools.crd.projectcalico.org", "-o", "json"))
+        cidrs = [ip_network(item["spec"]["cidr"]) for item in pools["items"] if not item["spec"].get("disabled")]
+        assert cidrs and all(network.is_private for network in cidrs), cidrs
+        roles = ["rfc_sync", "rfc_serve_private"]
+        if self.mode == "dual":
+            roles.append("rfc_serve")
+        (source / "db/pg_hba.conf").write_text(
+            "local all postgres peer\nlocal all all reject\n" +
+            "".join(f"hostssl rfc {role} {network} scram-sha-256\n" for network in cidrs for role in roles)
+        )
+
         shutil.copytree(ROOT / "migrations", source / "migrations")
         shutil.copyfile(ROOT / "scripts/phase2/endpoint.py", source / "endpoint.py")
         shutil.copyfile(seed.directory / "certs/ca.crt", source / "db-ca.crt")
@@ -147,10 +160,12 @@ class Deployment(common.Probe):
     def database_start(self, data="pgdata", *, provision=True):
         if provision:
             self.maintenance("db-maintenance", data=data)
+        self.kubectl("apply", "-f", str(ROOT / "deploy/kubernetes/database-network-policy.yaml"))
         self.service("postgres", [5432])
         self.pod("postgres", self.pg_image, 70,
                  ["/usr/local/bin/docker-entrypoint.sh", "postgres", "-c", "ssl=on",
-                  "-c", "ssl_cert_file=/db/postgres.crt", "-c", "ssl_key_file=/db/postgres.key"],
+                  "-c", "ssl_cert_file=/db/postgres.crt", "-c", "ssl_key_file=/db/postgres.key",
+                  "-c", "hba_file=/db/pg_hba.conf"],
                  env={"POSTGRES_USER": "postgres", "POSTGRES_DB": "rfc", "PGDATA": "/data/19/docker",
                       "POSTGRES_PASSWORD_FILE": "/run/keys/postgres",
                       "POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C --locale-provider=icu "
@@ -162,6 +177,17 @@ class Deployment(common.Probe):
 
     def ready(self, resource):
         self.kubectl("wait", "--for=condition=Ready", resource, "--timeout=85s", timeout=100)
+
+    def done(self, name):
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline:
+            state = self.kubectl("get", "pod", name, "-o", "jsonpath={.status.phase}").strip()
+            if state == "Succeeded":
+                return self.kubectl("logs", name).strip()
+            if state == "Failed":
+                raise AssertionError(f"Minikube job {name} failed: {self.kubectl('logs', name)[-3000:]}")
+            time.sleep(1)
+        raise AssertionError(f"Minikube job {name} did not finish: {self.kubectl('describe', 'pod', name)}")
 
     def sync_operation(self, name, *args):
         self.pod(name, f"{self.prefix}-sync", 10002, [SYNC_COMMAND, *args],
