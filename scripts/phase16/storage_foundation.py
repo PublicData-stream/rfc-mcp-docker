@@ -210,6 +210,16 @@ def run(context, image=None):
         sql(current)
         assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "23"
         assert sql("SELECT safety_epoch FROM rfc.private_safety_state;") == "0"
+        insert = "INSERT INTO rfc.sync_jobs (serving_mode) VALUES ('private') RETURNING serving_mode;"
+        assert sql("BEGIN; SET ROLE rfc_sync; " + insert + " ROLLBACK;") == "private"
+        assert "permission denied" in sql(
+            "SET ROLE rfc_sync; UPDATE rfc.sync_jobs SET serving_mode='private';", fail=True)
+        for reader in ("rfc_serve", "rfc_serve_private"):
+            assert "permission denied" in sql(f"SET ROLE {reader}; " + insert, fail=True)
+        # The grant repair also applies to databases that already recorded version 23.
+        sql("REVOKE INSERT (serving_mode) ON rfc.sync_jobs FROM rfc_sync;")
+        sql(current)
+        assert sql("BEGIN; SET ROLE rfc_sync; " + insert + " ROLLBACK;") == "private"
         print("Phase 16 storage: fresh installation, populated upgrade, role isolation and repeat migration passed")
     finally:
         subprocess.run([*docker, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)

@@ -443,6 +443,7 @@ impl RuntimeRole {
         if schema >= 23 {
             grants.extend(
                 [
+                    "sync_jobs.serving_mode:INSERT",
                     "draft_begin_private(bigint):EXECUTE",
                     "draft_promote_private(bigint,bigint,boolean,bytea):EXECUTE",
                     "lock_private_policy_read():EXECUTE",

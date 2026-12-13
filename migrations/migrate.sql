@@ -197,6 +197,11 @@ SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 23) AND NOT
 \ir 0023-private-drafts.sql
 INSERT INTO rfc.schema_migrations (version) VALUES (23);
 \endif
+SELECT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 23) AND NOT :skip_drafts AS schema23_grants
+\gset
+\if :schema23_grants
+\ir 0023-sync-job-grant.inc
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

@@ -4033,3 +4033,12 @@ with forged context removed, and OIDC discovery, authorization, and revocation.
 Phase 0 Compose passed on the isolated rootless Docker engine with the native
 AMD64 candidate images. Full Private deployment and recovery qualification
 remain activation gates.
+
+The first Private-only deployment probe found that unquoted Compose tmpfs
+options were parsed as separate mounts. The corrected overlay started all
+services. Sync then failed to enqueue Private work because the Schema 23
+privilege list omitted column-level INSERT on `rfc.sync_jobs.serving_mode`.
+The repair applies at fresh and repeated migration and on existing Schema 23
+maintenance startup. The Schema 23 storage probe passed the exact Sync
+insert, rejected mode updates and reader inserts, and reconciled the missing
+grant on repeat migration.

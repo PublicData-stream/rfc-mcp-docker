@@ -5,7 +5,7 @@ x-private-service: &private-service
   security_opt: [no-new-privileges:true]
   pids_limit: 64
   restart: unless-stopped
-  tmpfs: [/tmp:size=16m,mode=1777,nosuid,nodev,noexec]
+  tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev,noexec"]
   logging:
     driver: local
     options: {max-size: 10m, max-file: "3"}
@@ -63,7 +63,7 @@ services:
     user: "10002:10002"
     restart: "no"
     mem_limit: 2g
-    tmpfs: [/tmp:size=512m,mode=1777,nosuid,nodev,noexec]
+    tmpfs: ["/tmp:size=512m,mode=1777,nosuid,nodev,noexec"]
     command: [--prepare-private-projection]
     depends_on:
       sync-rights-preflight: {condition: service_completed_successfully}

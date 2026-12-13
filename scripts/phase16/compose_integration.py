@@ -277,10 +277,18 @@ else:
 
     def close(self):
         try:
-            super().close()
+            self.run("stop", phase7.SYNC, PRIVATE_SERVE, *((phase7.SERVE,) if self.mode == "dual" else ()), timeout=40)
+            self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin",
+                     "find /mirror -mindepth 1 -maxdepth 1 -exec rm -rf {} +; "
+                     "chown 0:0 /mirror; chmod 0755 /mirror", timeout=45)
         finally:
-            self.key_ownership("chown -R 0:0 /keys/application /keys/journal /keys/private-edge "
-                               + ("/keys/public-edge" if self.mode == "dual" else ""))
+            try:
+                super().close()
+            finally:
+                paths = "/keys/application /keys/journal /keys/private-edge"
+                if self.mode == "dual":
+                    paths += " /keys/public-edge"
+                self.key_ownership("chown -R 0:0 " + paths)
 
 
 def replacement(path, content):
@@ -305,7 +313,7 @@ def deployed(work, docker, prefix, mode, proxy_image):
     with (phase2.capped_stage(seed, mebibytes=5120, inodes=65536, label="spool") as spool,
           phase2.capped_stage(seed, mebibytes=1024, inodes=4096, label="audit") as audit,
           phase2.capped_stage(seed, mebibytes=256, inodes=4096, label="backup", owner=70) as backup):
-        stack = Deployment(work / "runtime", seed, prefix, spool, audit, backup, mode, proxy_image)
+        stack = Deployment(work / (work.name + "-runtime"), seed, prefix, spool, audit, backup, mode, proxy_image)
         try:
             yield stack
         except Exception:

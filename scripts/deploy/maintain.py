@@ -652,6 +652,8 @@ def prepare(source, major, target, *, backup_only=False):
                 require(major == 19 and len(history) == target, "backup requires the current schema")
             if not backup_only and major == 19 and len(history) == target:
                 sql(live, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
+                if target >= 23:
+                    sql(live, args=("-f", str(MIGRATIONS / "0023-sync-job-grant.inc")))
                 provision_private_serving(live, target)
                 print(f"PostgreSQL 19 already uses application schema {target}")
                 return

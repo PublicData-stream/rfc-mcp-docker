@@ -33,6 +33,10 @@ def verify_private(services):
     assert set(edge["networks"]) == {"edge_frontend", "private_ingress"}
     assert edge["networks"]["private_ingress"]["ipv4_address"] == "172.30.71.3"
     assert [port["target"] for port in edge["ports"]] == [8443]
+    for name in ("oxibelt-private", "sync-private-projection-preflight", "serve-private-db-preflight",
+                 "rfc-mcp-docker-serve-private"):
+        only, = services[name]["tmpfs"]
+        assert only.startswith("/tmp:") and "nosuid,nodev,noexec" in only
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 64
     restart: unless-stopped
-    tmpfs: [/tmp:size=16m,mode=1777,nosuid,nodev,noexec]
+    tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev,noexec"]
     logging:
       driver: local
       options: {max-size: 10m, max-file: "3"}
