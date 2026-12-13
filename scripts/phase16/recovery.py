@@ -186,13 +186,31 @@ class MinikubeRecovery(MinikubeDeployment):
         self.kubectl("delete", *resources, "--ignore-not-found=true", "--timeout=75s", timeout=90)
 
     def operators(self):
+        self.node_command("install", "-d", "-m", "0700", "-o", "10002", "-g", "10002",
+                          f"{self.node_work}/replay-input")
         self.pod("policy-operator", f"{self.prefix}-sync", 10002, ["/bin/sleep", "1800"],
-                 env=self.writer_env(), mounts=self.writer_mounts(), scratch="512Mi")
+                 env=self.writer_env(), mounts=(*self.writer_mounts(),
+                     self.host("replay-input", "/replay-input", "replay-input")), scratch="512Mi")
         self.ready("pod/policy-operator")
 
+    def install_node_input(self, relative, content):
+        destination = f"{self.node_work}/{relative}"
+        subprocess.run([*self.docker, "exec", "-i", "--user", "10002:10002", self.node, "sh", "-ec",
+                        'umask 077; temporary=$(mktemp "${1}.XXXXXX"); '
+                        'trap \'rm -f "$temporary"\' EXIT; cat > "$temporary"; '
+                        'test -s "$temporary"; mv -- "$temporary" "$1"', "sh", destination],
+                       input=content, text=True, check=True, timeout=30)
+        assert self.node_command("cat", destination) == content
+
     def control(self, *args, data=None, expect=None):
-        result = subprocess.run([*self.kube, "exec", "-i", "policy-operator", "--", SYNC_COMMAND, *args],
-                                input=data, text=True, capture_output=True, timeout=45)
+        command = [SYNC_COMMAND, *args]
+        if data is not None:
+            # Stage exact bytes because short stdin streams can be lost in the
+            # Minikube exec wrapper before remote command startup.
+            self.install_node_input("replay-input/ledger.json", data)
+            command = ["sh", "-ec", 'exec "$@" < /replay-input/ledger.json', "sh", *command]
+        result = subprocess.run([*self.kube, "exec", "policy-operator", "--", *command],
+                                text=True, capture_output=True, timeout=45)
         if expect is None:
             assert result.returncode == 0, (result.stdout, result.stderr)
         else:
@@ -219,8 +237,7 @@ class MinikubeRecovery(MinikubeDeployment):
     def copy_journal(self, head, pending):
         for filename, value in (("head", head), ("pending", pending)):
             if value is not None:
-                self.kubectl("exec", "-i", "policy-operator", "--", "sh", "-ec",
-                             f'umask 077; cat > /policy-journal/{filename}.json', input=value)
+                self.install_node_input(f"journal/{filename}.json", value)
 
     def recover(self, pair, history, *, head, pending):
         self.provision_node()
