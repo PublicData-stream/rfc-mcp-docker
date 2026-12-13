@@ -396,7 +396,7 @@ else:
             self.kubectl("rollout", "restart", f"deployment/{name}")
             self.kubectl("rollout", "status", f"deployment/{name}", "--timeout=90s", timeout=105)
 
-    def qualify(self):
+    def start_data(self):
         self.provision_node()
         self.inputs()
         self.database_start()
@@ -408,6 +408,9 @@ else:
         self.daemon()
         wait(lambda: self.database("-c", "SELECT count(*) FROM rfc.private_publication_lanes WHERE publication_sequence > 0")
              == "2", "Minikube Private RFC and Draft publication")
+
+    def qualify(self):
+        self.start_data()
         self.kubectl("rollout", "status", "deployment/rfc-private-serve", "--timeout=85s", timeout=100)
         self.kubectl("rollout", "status", "deployment/rfc-private-edge", "--timeout=85s", timeout=100)
         self.verify_network()
