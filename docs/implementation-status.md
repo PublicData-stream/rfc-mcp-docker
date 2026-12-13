@@ -3922,3 +3922,16 @@ The disposable Minikube profile, Docker engines, builders, and test data
 were removed after qualification.
 
 Hosted CI and native ARM64 execution remain pending for this repair.
+
+### Schema 23 Private Draft storage
+
+The forward migration preserves Public generation history and adds a disabled
+Private Draft lane, exact operational approvals, mode-scoped read views, and
+durable Private outbox state. The offline Rust workspace and MCP wire gate
+passed. A disposable rootless PostgreSQL 19 engine with the pinned image
+passed fresh install, populated Schema 22 upgrade, repeat migration, and
+scoped-role checks. A synthetic metadata-only Draft sealed as format 10,
+published at Private sequence 1, and returned the same sequence on retry.
+Only the Private projection observed the publication. The initial shared
+Docker engine attempts stopped before SQL because their cached image
+snapshots failed to start. Production qualification is pending.

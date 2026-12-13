@@ -302,6 +302,15 @@ def read_inventory(query, history, *, include_draft_jobs=True):
             "private_safety_epoch": "SELECT safety_epoch FROM rfc.private_safety_state",
             "restriction_clarifications": "SELECT to_jsonb(r) FROM rfc.restriction_clarifications r ORDER BY sequence",
         }
+    if 23 in history:
+        queries |= {
+            "private_draft_approvals": "SELECT to_jsonb(a) FROM rfc.private_draft_approvals a "
+                                       "ORDER BY generation_id,name,revision,representation",
+            "private_draft_outbox": "SELECT to_jsonb(o) FROM rfc.private_draft_outbox o ORDER BY publication_sequence",
+            "private_draft_archive_control": "SELECT to_jsonb(c) FROM rfc.private_draft_archive_control c",
+            "private_draft_archive_reviews": "SELECT to_jsonb(r) FROM rfc.private_draft_archive_reviews r "
+                                             "ORDER BY item,evidence",
+        }
     files = {name: query(statement) for name, statement in queries.items()}
     if 15 in history:
         last, called, greatest = files["generation_allocator"].strip().split("|")
@@ -532,7 +541,7 @@ SELECT id,serving_mode FROM rfc.draft_generations WHERE state IN ('published','r
             archive_sha = hashlib.file_digest(dump, "sha256").hexdigest()
         publish_json(partial / "receipt.json", {
             "postgres_major": source_major, "system_identifier": source_id, "history": history,
-            "inventory_version": 7 if 22 in history else 6 if 20 in history else 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
+            "inventory_version": 8 if 23 in history else 7 if 22 in history else 6 if 20 in history else 5 if 19 in history else 4 if 17 in history else 3 if 16 in history else 2 if 15 in history else 1,
             "catalog_sha256": hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest(),
             "archive_sha256": archive_sha,
         })

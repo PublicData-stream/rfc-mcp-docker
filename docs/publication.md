@@ -57,6 +57,10 @@ the database archive. The mirror backup copies canonical originals and
 generation fences. On restore, the Sync startup preflight reconstructs the
 Public projection before Serve mounts it.
 
+Schema 23 backup inventories also verify Private Draft operational approvals,
+archive control and review records, and the Private publication outboxes.
+The paired backup captures the canonical generation fences from both lanes.
+
 The manual commands below describe the legacy RFC-only inventory used
 through schema 14.
 

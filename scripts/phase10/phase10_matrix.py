@@ -295,7 +295,7 @@ def read_backup(stack, report, target, schema_target):
             backup.extractall(target, filter="data")
     receipt = json.loads((target / "receipt.json").read_text())
     phase7.phase1.assert_migration_history(receipt["history"], schema_target)
-    inventory_version = next(version for schema, version in ((22, 7), (20, 6), (19, 5),
+    inventory_version = next(version for schema, version in ((23, 8), (22, 7), (20, 6), (19, 5),
                                                              (17, 4), (16, 3), (15, 2))
                              if schema_target >= schema)
     assert receipt["inventory_version"] == inventory_version, receipt

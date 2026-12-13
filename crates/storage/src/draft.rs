@@ -24,7 +24,7 @@ pub async fn manifest(db: &impl GenericClient, generation: GenerationId) -> Resu
             .await?
             .try_get(0)?,
     )?;
-    if !matches!(payload[0].as_i64(), Some(6..=9))
+    if !matches!(payload[0].as_i64(), Some(6..=10))
         || payload[1].as_str() != Some("internet-draft")
         || payload[2].as_i64() != Some(id)
     {

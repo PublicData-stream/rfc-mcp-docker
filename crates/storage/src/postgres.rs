@@ -22,8 +22,8 @@ pub use pool::{PoolClass, PoolConfig, PoolError, ReadOutcome, ServePool};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSIONS: [i32; 22] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+const SCHEMA_VERSIONS: [i32; 23] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
 ];
 /// The latest migration required by this build.
 pub const STORAGE_SCHEMA_VERSION: i32 = SCHEMA_VERSIONS[SCHEMA_VERSIONS.len() - 1];
@@ -132,6 +132,19 @@ impl RuntimeRole {
                         "draft_read_lock(bigint):EXECUTE",
                         "draft_denied(text,smallint):EXECUTE",
                         "observe_draft_publication(bigint,bigint,bytea,text):EXECUTE",
+                    ]
+                    .map(str::to_owned),
+                );
+            } else if schema >= 23 {
+                grants.extend(
+                    [
+                        "rfc_private_read.draft_generations:SELECT",
+                        "rfc_private_read.draft_revisions:SELECT",
+                        "rfc_private_read.draft_artifacts:SELECT",
+                        "rfc_private_read.rfc_approvals:SELECT",
+                        "rfc_private_read.draft_denied(bigint, text, smallint):EXECUTE",
+                        "rfc_private_read.lock_draft(bigint):EXECUTE",
+                        "rfc_private_read.observe_publication(text, bigint, bigint, bytea, text):EXECUTE",
                     ]
                     .map(str::to_owned),
                 );
@@ -426,6 +439,28 @@ impl RuntimeRole {
                 ]
                 .map(str::to_owned),
             );
+        }
+        if schema >= 23 {
+            grants.extend(
+                [
+                    "draft_begin_private(bigint):EXECUTE",
+                    "draft_promote_private(bigint,bigint,boolean,bytea):EXECUTE",
+                    "private_draft_denied(text,smallint):EXECUTE",
+                    "record_private_draft_approval(bigint,text,smallint,text,jsonb,jsonb):EXECUTE",
+                    "private_draft_approvals:SELECT",
+                    "private_draft_archive_control:SELECT",
+                    "private_draft_archive_control:UPDATE",
+                    "private_draft_archive_reviews:SELECT",
+                    "private_draft_archive_reviews:INSERT",
+                    "private_draft_outbox:SELECT",
+                ]
+                .map(str::to_owned),
+            );
+            for table in ["private_rfc_outbox", "private_draft_outbox"] {
+                for column in ["attempts", "next_attempt_at", "delivered_at", "outcome"] {
+                    grants.push(format!("{table}.{column}:UPDATE"));
+                }
+            }
         }
         grants
     }

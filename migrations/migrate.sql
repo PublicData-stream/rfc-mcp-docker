@@ -191,6 +191,12 @@ SET LOCAL ROLE rfc_owner;
 \ir 0022-private-rfc.inc
 INSERT INTO rfc.schema_migrations (version) VALUES (22);
 \endif
+SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 23) AND NOT :skip_drafts AS apply_v23
+\gset
+\if :apply_v23
+\ir 0023-private-drafts.sql
+INSERT INTO rfc.schema_migrations (version) VALUES (23);
+\endif
 \if :{?upgrade_from}
 SELECT ARRAY(SELECT version FROM rfc.schema_migrations ORDER BY version) =
        ARRAY(SELECT generate_series(1, :upgrade_to))

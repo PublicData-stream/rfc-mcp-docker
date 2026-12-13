@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Offline schema-21 serving-mode foundation probe using disposable PostgreSQL."""
+"""Offline serving-mode foundation probe using disposable PostgreSQL."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -27,17 +28,24 @@ def run(context, image=None):
         assert (result.returncode != 0) == fail, (result.stdout, result.stderr)
         return result.stderr if fail else result.stdout.strip()
 
-    command("run", "-d", "--rm", "--network", "none", "--name", name,
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "-e", "PGDATA=/tmp/pgdata",
-            "-e", "POSTGRES_DB=rfc", "-e", "POSTGRES_PASSWORD=" + uuid.uuid4().hex,
-            "--mount", f"type=bind,source={ROOT / 'migrations'},target=/migrations,readonly", image,
-            stdout=subprocess.DEVNULL)
     try:
-        for _ in range(60):
-            result = subprocess.run([*docker, "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres",
-                                     "-d", "rfc"], capture_output=True, timeout=5)
+        command("run", "-d", "--network", "none", "--name", name,
+                "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m", "-e", "PGDATA=/tmp/pgdata",
+                "-e", "POSTGRES_DB=rfc", "-e", "POSTGRES_PASSWORD",
+                "--mount", f"type=bind,source={ROOT / 'migrations'},target=/migrations,readonly", image,
+                env={**os.environ, "POSTGRES_PASSWORD": uuid.uuid4().hex}, stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            try:
+                result = subprocess.run([*docker, "exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres",
+                                         "-d", "rfc"], capture_output=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                continue
             if result.returncode == 0:
                 break
+            if command("inspect", "--format", "{{.State.Running}}", name, capture_output=True).stdout.strip() != "true":
+                command("logs", name)
+                raise RuntimeError("PostgreSQL exited before readiness")
             time.sleep(1)
         else:
             raise RuntimeError("PostgreSQL did not become ready")
@@ -46,6 +54,8 @@ def run(context, image=None):
         future = migration.index("SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 22)")
         upgrade = migration.index("\\if :{?upgrade_from}", future)
         current = migration
+        schema23 = current.index("SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 23)")
+        schema22 = current[:schema23] + current[upgrade:]
         migration = current[:future] + current[upgrade:]
         start = migration.index("SELECT NOT EXISTS (SELECT FROM rfc.schema_migrations WHERE version = 21)")
         end = migration.index("\\if :{?upgrade_from}", start)
@@ -86,8 +96,10 @@ def run(context, image=None):
         assert sql("SET ROLE rfc_serve; SELECT rfc.draft_denied('draft-test-mode',0::smallint);") == "127"
         sql(migration)
         assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "21"
-        sql("\\set upgrade_from 21\n\\set upgrade_to 22\n\\set upgrade_pointer '|0'\n\\set upgrade_readable ''\n" + current)
+        sql("\\set upgrade_from 21\n\\set upgrade_to 22\n\\set upgrade_pointer '|0'\n\\set upgrade_readable ''\n" + schema22)
         assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "22"
+        sql("\\set upgrade_from 22\n\\set upgrade_to 23\n\\set upgrade_pointer '|0'\n\\set upgrade_readable ''\n" + current)
+        assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "23"
         sql(current)
         assert sql("SELECT count(*) FROM rfc.private_publication_lanes WHERE NOT enabled AND publication_sequence=0;") == "2"
         assert "Private RFC lane is disabled" in sql("""SET SESSION AUTHORIZATION rfc_sync;
@@ -137,10 +149,63 @@ def run(context, image=None):
                 who + f"UPDATE rfc_{scope}_read.generations SET state='published';", fail=True)
             assert "permission denied" in sql(who + "SELECT * FROM rfc.restriction_clarifications;", fail=True)
             assert "permission denied" in sql(who + "SELECT pg_advisory_xact_lock_shared(123456);", fail=True)
+            assert "permission denied" in sql(who + "SELECT * FROM rfc.private_draft_outbox;", fail=True)
+        assert "Private Draft lane is disabled" in sql("""SET SESSION AUTHORIZATION rfc_sync;
+            SELECT pg_try_advisory_lock(-1::bigint);
+            SELECT rfc.draft_begin_private(0);""", fail=True)
+        assert "Public publication" in sql("""BEGIN;
+            UPDATE rfc.private_publication_lanes SET enabled=true WHERE corpus='internet_draft';
+            SET SESSION AUTHORIZATION rfc_sync;
+            SELECT pg_try_advisory_lock(-1::bigint);
+            SELECT rfc.draft_begin_private(0) AS target \\gset
+            SELECT rfc.draft_promote(:target,0,false,sha256('fixture'),sha256('event'));""", fail=True)
+        assert sql("""SET SESSION AUTHORIZATION rfc_serve_private;
+            SELECT count(*) FROM rfc_private_read.draft_revisions;
+            SELECT rfc_private_read.lock_draft(123456);
+            SELECT rfc_private_read.observe_publication('internet_draft',1,123456,sha256('fixture'),'publish');
+            """) == "0\nf\nconflict"
+        assert "permission denied" in sql("""SET SESSION AUTHORIZATION rfc_serve;
+            SELECT * FROM rfc_private_read.draft_revisions;""", fail=True)
+        sql("""UPDATE rfc.private_publication_lanes SET enabled=true WHERE corpus='internet_draft';
+            SET SESSION AUTHORIZATION rfc_sync;
+            SELECT pg_try_advisory_lock(-1::bigint);
+            BEGIN;
+            SELECT rfc.draft_begin_private(0) AS target \\gset
+            INSERT INTO rfc.draft_archive_runs(generation_id,started_us,inspection_basis,inventory,inventory_seal)
+            VALUES (:target,1,sha256('inspection'),'{}',sha256('inventory'));
+            INSERT INTO rfc.draft_series VALUES ('draft-phase16-fixture');
+            INSERT INTO rfc.draft_revisions VALUES ('draft-phase16-fixture',0);
+            INSERT INTO rfc.draft_observations(identity,kind,locator,observed_us)
+            VALUES (sha256('tracker'),'tracker','https://datatracker.ietf.org/',1);
+            INSERT INTO rfc.draft_generation_series VALUES (:target,'draft-phase16-fixture',sha256('tracker'));
+            INSERT INTO rfc.draft_generation_revisions(generation_id,name,revision,tracker_observation,archive_state)
+            VALUES (:target,'draft-phase16-fixture',0,sha256('tracker'),'unknown');
+            SELECT rfc.record_private_draft_approval(:target,'draft-phase16-fixture',0::smallint,'metadata',
+                '{"tracker_revision":"00","relationships":[]}',NULL);
+            INSERT INTO rfc.draft_archive_work(generation_id,item,files,revision,outcome)
+            VALUES (:target,'draft-phase16-fixture-00','{}',true,'{"class":"metadata"}');
+            INSERT INTO rfc.draft_archive_batches(generation_id,started_us,members,receipt,selection)
+            SELECT :target,2,ARRAY['draft-phase16-fixture-00'],
+                rfc.draft_archive_batch_digest(:target,ARRAY['draft-phase16-fixture-00'],sha256('sample')),sha256('sample');
+            UPDATE rfc.draft_archive_runs SET verified_after=2,
+                closing_us=(extract(epoch FROM clock_timestamp())*1000000)::bigint,
+                rights_epoch=(SELECT safety_epoch FROM rfc.private_safety_state),
+                summary=rfc.draft_archive_summary(:target) WHERE generation_id=:target;
+            SELECT rfc.draft_archive_seal(:target,convert_to(rfc.draft_manifest_payload(:target)::text,'UTF8'),sha256('manifest'));
+            SELECT rfc.draft_promote_private(:target,0,false,sha256('manifest'));
+            SELECT rfc.draft_promote_private(:target,0,false,sha256('manifest'));
+            COMMIT;""")
+        assert sql("SELECT publication_sequence FROM rfc.draft_active_generation;") == "0"
+        assert sql("SELECT manifest_format FROM rfc.draft_generations WHERE serving_mode='private';") == "10"
+        assert sql("SET SESSION AUTHORIZATION rfc_serve; SELECT count(*) FROM rfc_public_read.draft_public_revisions;") == "0"
+        assert sql("SET SESSION AUTHORIZATION rfc_serve_private; SELECT name FROM rfc_private_read.draft_revisions;") == "draft-phase16-fixture"
+        assert sql("""SET SESSION AUTHORIZATION rfc_serve_private;
+            SELECT rfc_private_read.observe_publication('internet_draft',1,id,sha256('manifest'),'publish')
+            FROM rfc_private_read.draft_generations;""") == "observed"
         # Fresh initialization is checked in the same disposable container only.
         sql("DROP SCHEMA rfc_public_read,rfc_private_read,rfc CASCADE;")
         sql(current)
-        assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "22"
+        assert sql("SELECT max(version) FROM rfc.schema_migrations;") == "23"
         assert sql("SELECT safety_epoch FROM rfc.private_safety_state;") == "0"
         print("Phase 16 storage: fresh installation, populated upgrade, role isolation and repeat migration passed")
     finally:
