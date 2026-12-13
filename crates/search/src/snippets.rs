@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rfc_core::{BlobDigest, RfcNumber};
+use rfc_core::{BlobDigest, RfcNumber, ServingMode};
 use rfc_storage::policy::{
     DENY_EXCERPT, DENY_PAGINATION, DENY_SEARCH, DENY_WHOLE, Grant, MAX_NOTICE_BYTES, Method,
     Policy, RIGHTS_REVISION, Rights,
@@ -36,6 +36,7 @@ pub(crate) struct Source {
     pub version: Vec<u8>,
     pub encoding: String,
     rights: Option<Rights>,
+    private: bool,
     denied: i32,
     pub verification: Option<SourceVerification>,
 }
@@ -77,7 +78,10 @@ impl SourceVerification {
 }
 
 impl Source {
-    pub fn from_row(row: &Row) -> Result<Self, SearchError> {
+    pub fn from_row(
+        row: &Row,
+        guard: &rfc_storage::postgres::GenerationReadGuard<'_>,
+    ) -> Result<Self, SearchError> {
         let rfc = RfcNumber::new(row.get(0)).ok_or(SearchError::Unavailable)?;
         let digest = BlobDigest::from_bytes(
             row.get::<_, &[u8]>(3)
@@ -87,9 +91,35 @@ impl Source {
         let length = usize::try_from(row.get::<_, i64>(4)).map_err(|_| SearchError::Unavailable)?;
         let identity = row.try_get::<_, Option<&[u8]>>("policy_identity")?;
         let metadata = row.try_get::<_, &[u8]>("policy_metadata")?;
-        let rights = row
-            .try_get::<_, Option<&str>>("policy_evidence")?
-            .and_then(|value| serde_json::from_str::<Rights>(value).ok())
+        let evidence = row.try_get::<_, Option<&str>>("policy_evidence")?;
+        let private = if guard.mode() == ServingMode::Private {
+            let evidence: Option<Value> =
+                evidence.and_then(|value| serde_json::from_str(value).ok());
+            evidence
+                .and_then(|evidence| {
+                    serde_json::from_value::<rfc_storage::serving::PrivateApproval>(
+                        evidence["private_approval"].clone(),
+                    )
+                    .ok()
+                })
+                .is_some_and(|approval| {
+                    approval.matches_rfc_txt(guard.generation(), rfc, digest, length as u64)
+                })
+        } else {
+            false
+        };
+        if guard.mode() == ServingMode::Private && !private {
+            return Err(SearchError::Unavailable);
+        }
+        let rights = evidence
+            .and_then(|value| {
+                if guard.mode() == ServingMode::Private {
+                    let evidence: Value = serde_json::from_str(value).ok()?;
+                    serde_json::from_value::<Rights>(evidence["classified_rights"].clone()).ok()
+                } else {
+                    serde_json::from_str::<Rights>(value).ok()
+                }
+            })
             .filter(|rights| {
                 rights.valid_for(rfc.get(), digest, metadata, length)
                     && rights
@@ -107,6 +137,7 @@ impl Source {
             length,
             encoding: row.get(5),
             rights,
+            private,
             denied: row.try_get("policy_denied")?,
             url: row.get(8),
             version: row.get(9),
@@ -119,15 +150,17 @@ impl Source {
     }
 
     pub fn permits_search(&self) -> bool {
-        self.denied & DENY_SEARCH == 0 && self.rights.as_ref().is_some_and(|rights| rights.search)
+        self.denied & DENY_SEARCH == 0
+            && (self.private || self.rights.as_ref().is_some_and(|rights| rights.search))
     }
 
     pub fn permits_excerpt(&self) -> bool {
         self.denied & DENY_EXCERPT == 0
-            && self
-                .rights
-                .as_ref()
-                .is_some_and(|rights| !rights.quotes.is_empty())
+            && (self.private
+                || self
+                    .rights
+                    .as_ref()
+                    .is_some_and(|rights| !rights.quotes.is_empty()))
     }
 
     pub fn quote(&self, range: &Range<usize>) -> Option<&Grant> {
@@ -141,10 +174,16 @@ impl Source {
         if self.denied & DENY_EXCERPT != 0 {
             return None;
         }
+        if self.private && range.start < range.end && range.end <= self.length {
+            return Some(Vec::new());
+        }
         self.rights.as_ref()?.cover(range)
     }
 
     pub fn whole(&self) -> Option<bool> {
+        if self.private {
+            return (self.denied & DENY_WHOLE == 0).then_some(self.denied & DENY_PAGINATION == 0);
+        }
         let rights = self.rights.as_ref()?;
         if self.denied & DENY_WHOLE != 0 || rights.whole.is_none() {
             return None;
@@ -154,11 +193,13 @@ impl Source {
 
     pub fn notices(&self, bytes: &[u8], grants: &[&Grant]) -> Option<Vec<OriginalRange>> {
         let mut total = 0;
+        if self.rights.is_none() && !self.private {
+            return None;
+        }
         let ranges = self
             .rights
-            .as_ref()?
-            .notices
             .iter()
+            .flat_map(|rights| &rights.notices)
             .chain(grants.iter().flat_map(|grant| &grant.notices))
             .map(|notice| (notice.start_byte as usize, notice.end_byte as usize))
             .collect::<std::collections::BTreeSet<_>>();
@@ -219,14 +260,16 @@ impl Source {
             stream: self.stream.clone(),
             attribution,
             license,
-            policy: self.rights.as_ref().map(|_| crate::engine::NoticePolicy {
-                decision,
-                approval_method: if decision == Policy::MetadataOnly {
-                    Method::Fallback
-                } else {
-                    Method::Automatic
-                },
-                rule_id: RIGHTS_REVISION.into(),
+            policy: self.rights.as_ref().filter(|_| !self.private).map(|_| {
+                crate::engine::NoticePolicy {
+                    decision,
+                    approval_method: if decision == Policy::MetadataOnly {
+                        Method::Fallback
+                    } else {
+                        Method::Automatic
+                    },
+                    rule_id: RIGHTS_REVISION.into(),
+                }
             }),
             digest: self.digest.to_string(),
             notices,

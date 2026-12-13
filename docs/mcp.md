@@ -222,3 +222,16 @@ the cursor. Use the official source links to navigate from metadata-only
 results or when a relationship target is outside the local sample.
 [Draft search syntax](search.md#internet-draft-search) ·
 [Metadata review](source-policy.md#draft-metadata-approval)
+
+## Private serving mode
+
+When enabled, the Private endpoint uses the same RFC and Draft tools over Streamable HTTP.
+Serve selects the configured Private database projection and the read-only
+Private mirror before handling requests. Native TLS accepts the configured
+mTLS, static bearer, or OIDC credential. The service checks credentials and
+the current safety epoch again before returning buffered corpus data.
+
+Private cursors bind the endpoint's mode and generation. Exact operational
+approvals allow the configured Private reads, subject to current safety
+holds and confirmed removals. A Draft delivery with unresolved license
+evidence reports that status in the existing `license` object.

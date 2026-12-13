@@ -833,7 +833,7 @@ impl Scan<'_> {
                     return Err(SearchError::Unavailable);
                 }
                 for (row, &(id, candidate)) in hydrated.iter().zip(chunk) {
-                    let source = Source::from_row(row)?;
+                    let source = Source::from_row(row, guard)?;
                     if source.rfc.get() != id as u32 {
                         return Err(SearchError::Unavailable);
                     }
@@ -1011,7 +1011,7 @@ impl Scan<'_> {
                 let truth: Option<bool> = row.try_get("matches")?;
                 let facts: Vec<Option<bool>> = row.try_get("predicates")?;
                 if truth == Some(true) {
-                    let source = Source::from_row(row)?;
+                    let source = Source::from_row(row, guard)?;
                     if !push_hit(page, &source, self.fits) {
                         if page.hits.is_empty() {
                             return Err(SearchError::ResourceLimit);

@@ -361,7 +361,7 @@ impl Scan<'_, '_> {
                 reason = Some("scan_budget");
                 break;
             }
-            let source = Source::from_row(row)?;
+            let source = Source::from_row(row, self.guard)?;
             let id = source.rfc.get() as i32;
             let completed = Position {
                 rfc: id,

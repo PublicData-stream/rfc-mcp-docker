@@ -5,7 +5,7 @@ use crate::{
     draft_policy::{Approval, Operation},
     postgres::{Result, mirror_root},
 };
-use rfc_core::{BlobDigest, ByteRange, DraftFormat, DraftRevisionId, GenerationId};
+use rfc_core::{BlobDigest, ByteRange, DraftFormat, DraftRevisionId, GenerationId, ServingMode};
 use serde_json::Value;
 use std::io::Read;
 use tokio_postgres::{Client, GenericClient};
@@ -116,6 +116,7 @@ pub struct DraftReadGuard<'a> {
     _fence: std::fs::File,
     public_sequence: Option<i64>,
     public_epoch: Option<i64>,
+    mode: ServingMode,
 }
 
 impl<'a> DraftReadGuard<'a> {
@@ -144,11 +145,13 @@ impl<'a> DraftReadGuard<'a> {
             _fence: fence,
             public_sequence: None,
             public_epoch: None,
+            mode: ServingMode::Public,
         })
     }
 
-    pub(crate) async fn public(
+    pub(crate) async fn serving(
         client: &'a mut Client,
+        mode: ServingMode,
         pinned: Option<GenerationId>,
         allow_sample: bool,
     ) -> Result<Option<Self>> {
@@ -156,12 +159,21 @@ impl<'a> DraftReadGuard<'a> {
         tx.batch_execute("SET LOCAL statement_timeout = '5s'")
             .await?;
         let requested = pinned.map(|id| i64::try_from(id.get())).transpose()?;
+        let (generations, revisions) = match mode {
+            ServingMode::Public => ("draft_public_generations", "draft_public_revisions"),
+            ServingMode::Private => (
+                "rfc_private_read.draft_generations",
+                "rfc_private_read.draft_revisions",
+            ),
+        };
         let Some(row) = tx
             .query_opt(
-                "SELECT id,coalesce(active_sequence,last_publication_sequence)
-            FROM draft_public_generations
+                &format!(
+                    "SELECT id,coalesce(active_sequence,last_publication_sequence)
+            FROM {generations}
             WHERE (($1::bigint IS NULL AND active_sequence IS NOT NULL) OR id=$1)
-                  AND (manifest_format = 9 OR $2::boolean)",
+                  AND (manifest_format >= 9 OR $2::boolean)"
+                ),
                 &[&requested, &allow_sample],
             )
             .await?
@@ -173,7 +185,13 @@ impl<'a> DraftReadGuard<'a> {
         let generation = GenerationId::new(raw).ok_or("invalid Draft generation")?;
         let sequence = row.try_get(1)?;
         if !tx
-            .query_one("SELECT rfc.draft_read_lock($1)", &[&raw])
+            .query_one(
+                match mode {
+                    ServingMode::Public => "SELECT rfc.draft_read_lock($1)",
+                    ServingMode::Private => "SELECT rfc_private_read.lock_draft($1)",
+                },
+                &[&raw],
+            )
             .await?
             .try_get::<_, bool>(0)?
         {
@@ -181,11 +199,10 @@ impl<'a> DraftReadGuard<'a> {
             return Ok(None);
         }
         let (mirror, fence) = loop {
-            let result = BlobReader::open_serve(&mirror_root(), rfc_core::ServingMode::Public)
-                .and_then(|mirror| {
-                    let fence = mirror.generation_fence(generation)?;
-                    Ok((mirror, fence))
-                });
+            let result = BlobReader::open_serve(&mirror_root(), mode).and_then(|mirror| {
+                let fence = mirror.generation_fence(generation)?;
+                Ok((mirror, fence))
+            });
             match result {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -193,11 +210,17 @@ impl<'a> DraftReadGuard<'a> {
                 ready => break ready?,
             }
         };
-        let row = tx.query_opt("SELECT rights_epoch FROM policy_state WHERE singleton
-            AND EXISTS (SELECT FROM draft_public_generations WHERE id=$1
+        let row = tx
+            .query_opt(
+                &format!(
+                    "SELECT rights_epoch FROM policy_state WHERE singleton
+            AND EXISTS (SELECT FROM {generations} WHERE id=$1
                 AND ($2::boolean OR active_sequence IS NOT NULL))
-            AND ($2::boolean OR EXISTS (SELECT FROM draft_public_revisions WHERE generation_id=$1))",
-            &[&raw, &pinned.is_some()]).await?;
+            AND ($2::boolean OR EXISTS (SELECT FROM {revisions} WHERE generation_id=$1))"
+                ),
+                &[&raw, &pinned.is_some()],
+            )
+            .await?;
         let Some(row) = row else {
             tx.rollback().await?;
             return Ok(None);
@@ -211,6 +234,7 @@ impl<'a> DraftReadGuard<'a> {
             _fence: fence,
             public_sequence: Some(sequence),
             public_epoch: Some(epoch),
+            mode,
         }))
     }
 
@@ -230,6 +254,13 @@ impl<'a> DraftReadGuard<'a> {
         Ok(self.tx.commit().await?)
     }
 
+    fn revisions(&self) -> &'static str {
+        match self.mode {
+            ServingMode::Public => "draft_public_revisions",
+            ServingMode::Private => "rfc_private_read.draft_revisions",
+        }
+    }
+
     pub async fn public_members(
         &self,
         series: Option<&str>,
@@ -240,10 +271,13 @@ impl<'a> DraftReadGuard<'a> {
         let rows = self
             .tx
             .query(
-                "SELECT name,revision,facts::text FROM draft_public_revisions
+                &format!(
+                    "SELECT name,revision,facts::text FROM {}
             WHERE generation_id=$1 AND ($2::text IS NULL OR name=$2)
                 AND (name,revision)>($3::text,$4)
             ORDER BY name,revision LIMIT $5",
+                    self.revisions()
+                ),
                 &[&id, &series, &after.0, &after.1, &limit],
             )
             .await?;
@@ -262,8 +296,10 @@ impl<'a> DraftReadGuard<'a> {
         let generation = i64::try_from(self.generation.get())?;
         self.tx
             .query_opt(
-                "SELECT facts::text FROM draft_public_revisions
-            WHERE (generation_id,name,revision)=($1,$2,$3)",
+                &format!(
+                    "SELECT facts::text FROM {} WHERE (generation_id,name,revision)=($1,$2,$3)",
+                    self.revisions()
+                ),
                 &[
                     &generation,
                     &id.name().as_str(),
@@ -279,8 +315,16 @@ impl<'a> DraftReadGuard<'a> {
         let generation = i64::try_from(self.generation.get())?;
         self.tx
             .query_opt(
-                "SELECT byte_length::bigint FROM draft_public_artifacts
-            WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')",
+                match self.mode {
+                    ServingMode::Public => {
+                        "SELECT byte_length::bigint FROM draft_public_artifacts
+                        WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')"
+                    }
+                    ServingMode::Private => {
+                        "SELECT byte_length::bigint FROM rfc_private_read.draft_artifacts
+                        WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')"
+                    }
+                },
                 &[
                     &generation,
                     &id.name().as_str(),
@@ -343,10 +387,21 @@ impl<'a> DraftReadGuard<'a> {
 }
 
 struct AuthorizedMember {
-    approval: Approval,
+    approval: Option<Approval>,
+    length: i64,
+    private_notice: Option<(i64, i64)>,
     digest: BlobDigest,
     denied: i32,
     indexes: Option<Value>,
+}
+
+impl AuthorizedMember {
+    fn permits(&self, operation: Operation) -> bool {
+        self.approval.as_ref().map_or_else(
+            || self.denied & operation.mask() == 0,
+            |approval| approval.permits(operation, self.denied),
+        )
+    }
 }
 
 pub struct DraftExcerpt {
@@ -355,7 +410,7 @@ pub struct DraftExcerpt {
     pub notices: Vec<(ByteRange, Vec<u8>)>,
     pub attribution: String,
     pub source_url: String,
-    pub license: crate::policy::License,
+    pub license: Value,
 }
 
 impl DraftReadGuard<'_> {
@@ -393,6 +448,9 @@ impl DraftReadGuard<'_> {
         format: DraftFormat,
         operation: Operation,
     ) -> Result<Option<AuthorizedMember>> {
+        if self.mode == ServingMode::Private {
+            return self.private_member(id, format, operation).await;
+        }
         let sql = if self.public_sequence.is_some() {
             "SELECT decision::text,approval::bytea,digest::bytea,byte_length::bigint,denied,indexes::text,operations
              FROM draft_public_artifacts WHERE (generation_id,name,revision,format)=($1,$2,$3,$4)"
@@ -446,15 +504,73 @@ impl DraftReadGuard<'_> {
             .map(serde_json::from_str)
             .transpose()?;
         Ok(Some(AuthorizedMember {
-            approval,
+            length: approval.byte_length,
+            approval: Some(approval),
+            private_notice: None,
             digest,
             denied,
             indexes,
         }))
     }
 
+    async fn private_member(
+        &self,
+        id: &DraftRevisionId,
+        format: DraftFormat,
+        operation: Operation,
+    ) -> Result<Option<AuthorizedMember>> {
+        use crate::serving::{ApprovalCorpus, PrivateApproval, Representation, ValidatedMember};
+        if format != DraftFormat::Txt {
+            return Ok(None);
+        }
+        let Some(row) = self.tx.query_opt(
+            "SELECT approval::text,digest::bytea,byte_length::bigint,source_proof::bytea,rights_receipt::bytea,
+                    notice_start::bigint,notice_end::bigint,denied,indexes::text
+             FROM rfc_private_read.draft_artifacts WHERE (generation_id,name,revision,format)=($1,$2,$3,'txt')",
+            &[&i64::try_from(self.generation.get())?,&id.name().as_str(),&i16::from(id.revision().get())],
+        ).await? else {return Ok(None);};
+        let denied: i32 = row.try_get(7)?;
+        if denied & (Operation::Retention.mask() | operation.mask()) != 0 {
+            return Ok(None);
+        }
+        let digest_at = |column| -> Result<BlobDigest> {
+            Ok(BlobDigest::from_bytes(
+                row.try_get::<_, &[u8]>(column)?.try_into()?,
+            ))
+        };
+        let digest = digest_at(1)?;
+        let length: i64 = row.try_get(2)?;
+        let approval: PrivateApproval = serde_json::from_str(row.try_get(0)?)?;
+        if !approval.matches(
+            ServingMode::Private,
+            &ValidatedMember {
+                generation: self.generation,
+                corpus: ApprovalCorpus::InternetDraft,
+                upstream_id: id.to_string(),
+                representation: Representation::Txt,
+                digest,
+                byte_length: u64::try_from(length)?,
+                observation: digest_at(3)?,
+                classification: Some(digest_at(4)?),
+            },
+        ) {
+            return Err("Private Draft approval differs from its sealed member".into());
+        }
+        Ok(Some(AuthorizedMember {
+            approval: None,
+            length,
+            digest,
+            denied,
+            private_notice: row.try_get::<_, Option<i64>>(5)?.zip(row.try_get(6)?),
+            indexes: row
+                .try_get::<_, Option<&str>>(8)?
+                .map(serde_json::from_str)
+                .transpose()?,
+        }))
+    }
+
     fn verified_bytes(&self, member: &AuthorizedMember) -> Result<Vec<u8>> {
-        let expected = usize::try_from(member.approval.byte_length)?;
+        let expected = usize::try_from(member.length)?;
         let file = self.mirror.open_blob(member.digest)?;
         let mut bytes = Vec::new();
         file.take(expected as u64 + 1).read_to_end(&mut bytes)?;
@@ -468,7 +584,12 @@ impl DraftReadGuard<'_> {
         Ok(self
             .authorized_member(id, DraftFormat::Txt, Operation::Excerpt)
             .await?
-            .is_some_and(|member| member.approval.quote(range).is_some()))
+            .is_some_and(|member| {
+                member.approval.as_ref().map_or_else(
+                    || range.fits(member.length as u64),
+                    |approval| approval.quote(range).is_some(),
+                )
+            }))
     }
 
     pub async fn disclosure(
@@ -489,8 +610,7 @@ impl DraftReadGuard<'_> {
             return Ok(None);
         };
         let whole = operation == Operation::FullReproduction;
-        let complete =
-            ByteRange::new(0, member.approval.byte_length).ok_or("invalid Draft length")?;
+        let complete = ByteRange::new(0, member.length).ok_or("invalid Draft length")?;
         let range = match (operation, range) {
             (Operation::FullReproduction, None) => complete,
             (Operation::Pagination | Operation::Excerpt, Some(range))
@@ -500,8 +620,10 @@ impl DraftReadGuard<'_> {
             }
             _ => return Err("invalid Draft delivery range".into()),
         };
-        let grant = if operation == Operation::Excerpt {
-            let Some(grant) = member.approval.quote(range) else {
+        let grant = if operation == Operation::Excerpt
+            && let Some(approval) = &member.approval
+        {
+            let Some(grant) = approval.quote(range) else {
                 return Ok(None);
             };
             Some(grant)
@@ -513,10 +635,11 @@ impl DraftReadGuard<'_> {
             spans.extend(
                 member
                     .approval
-                    .notices
                     .iter()
+                    .flat_map(|approval| &approval.notices)
                     .map(|notice| (notice.start_byte, notice.end_byte)),
             );
+            spans.extend(member.private_notice);
             if let Some(grant) = grant {
                 spans.extend(
                     grant
@@ -533,14 +656,19 @@ impl DraftReadGuard<'_> {
                 .iter()
                 .map(|(start, end)| (end - start) as u64)
                 .sum::<u64>();
-        let license = grant.map_or_else(
-            || member.approval.license.clone(),
-            |grant| grant.license.clone(),
+        let license = if let Some(approval) = &member.approval {
+            serde_json::to_value(grant.map_or(&approval.license, |grant| &grant.license))?
+        } else {
+            serde_json::json!({"status":"unresolved"})
+        };
+        let attribution = member.approval.as_ref().map_or_else(
+            || format!("{filename}, IETF Internet-Draft archive"),
+            |approval| approval.attribution.clone(),
         );
         // JSON can escape a single input byte into six bytes.
         let upper_bound = raw_cost.saturating_mul(6).saturating_add(
             (512 * (spans.len() + 1)
-                + 6 * member.approval.attribution.len()
+                + 6 * attribution.len()
                 + source_url.len()
                 + serde_json::to_vec(&license)?.len()) as u64,
         );
@@ -568,7 +696,7 @@ impl DraftReadGuard<'_> {
                 .to_vec(),
             range,
             notices,
-            attribution: member.approval.attribution,
+            attribution,
             source_url,
             license,
         }))
@@ -591,9 +719,10 @@ impl DraftReadGuard<'_> {
             .authorized_member(id, DraftFormat::Txt, Operation::Metadata)
             .await?
             .is_some_and(|member| {
-                member
-                    .approval
-                    .permits(Operation::InternalSearch, member.denied)
+                member.approval.as_ref().map_or_else(
+                    || member.denied & Operation::InternalSearch.mask() == 0,
+                    |approval| approval.permits(Operation::InternalSearch, member.denied),
+                )
             }))
     }
 
@@ -719,11 +848,7 @@ impl DraftReadGuard<'_> {
         else {
             return Ok(None);
         };
-        if !member
-            .approval
-            .permits(Operation::InternalSearch, member.denied)
-            || self.verified_bytes(&member).is_err()
-        {
+        if !member.permits(Operation::InternalSearch) || self.verified_bytes(&member).is_err() {
             return Ok(None);
         }
         Ok(member.indexes.map(|index| serde_json::json!({
@@ -743,11 +868,7 @@ impl DraftReadGuard<'_> {
         else {
             return Ok(None);
         };
-        if !member
-            .approval
-            .permits(Operation::InternalSearch, member.denied)
-            || self.verified_bytes(&member).is_err()
-        {
+        if !member.permits(Operation::InternalSearch) || self.verified_bytes(&member).is_err() {
             return Ok(None);
         }
         Ok(member.indexes.map(|index| {
