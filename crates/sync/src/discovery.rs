@@ -68,6 +68,10 @@ struct Report {
     scope: &'static str,
     publication_gate: &'static str,
     job_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serving_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private_publication_sequence: Option<i64>,
     active_generation_id: Option<i64>,
     publication_sequence: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,7 +178,14 @@ async fn reconcile_standalone(
         }
     };
     let run = Run::start(scope, None);
-    let work = execute_with_fixture(&run, &config, &upstream, &shutdown, fixture_rules);
+    let work = execute_with_fixture(
+        &run,
+        &config,
+        &upstream,
+        &shutdown,
+        fixture_rules,
+        (config.primary_mode(), None),
+    );
     tokio::pin!(work);
     let outcome = tokio::select! {
         result = &mut work => result?,
@@ -242,7 +253,18 @@ pub(crate) async fn execute(
     upstream: &Upstream,
     shutdown: &Shutdown,
 ) -> Result<Execution> {
-    execute_with_fixture(run, config, upstream, shutdown, None).await
+    execute_job(run, config, upstream, shutdown, config.primary_mode(), None).await
+}
+
+pub(crate) async fn execute_job(
+    run: &Run,
+    config: &SyncConfig,
+    upstream: &Upstream,
+    shutdown: &Shutdown,
+    mode: ServingMode,
+    companion: Option<i64>,
+) -> Result<Execution> {
+    execute_with_fixture(run, config, upstream, shutdown, None, (mode, companion)).await
 }
 
 async fn execute_with_fixture(
@@ -251,9 +273,9 @@ async fn execute_with_fixture(
     upstream: &Upstream,
     shutdown: &Shutdown,
     fixture_rules: Option<Arc<FixtureRules>>,
+    (mode, companion): (ServingMode, Option<i64>),
 ) -> Result<Execution> {
     let started = Instant::now();
-    let mode = config.primary_mode();
     let (scope, job) = (run.scope(), run.job());
     let upstream = upstream.for_run(run.clone());
     let mut report = Report {
@@ -261,6 +283,7 @@ async fn execute_with_fixture(
         scope: scope.as_str(),
         publication_gate: PUBLICATION_GATE,
         job_id: job,
+        serving_mode: (mode == ServingMode::Private).then_some(mode.as_str()),
         ..Report::default()
     };
     let result = async {
@@ -293,12 +316,12 @@ async fn execute_with_fixture(
                 &upstream,
                 shutdown,
                 deadline,
-                (scope, fixture_rules),
+                (scope, fixture_rules, mode, companion),
                 &mut report,
             )
             .await?
         };
-        if outcome == Outcome::Complete && job.is_some() {
+        if outcome == Outcome::Complete && job.is_some() && report.published_sequence.is_none() {
             let generation = GenerationId::new(
                 report
                     .generation_id
@@ -386,10 +409,11 @@ async fn resume_candidate(
          JOIN rfc.generation_audit a ON a.generation_id = g.id
          CROSS JOIN (SELECT generation_id,publication_sequence FROM {lane}) live
          WHERE j.id = $1 AND j.state = 'running' AND g.state = 'ready'
+           AND coalesce(to_jsonb(g)->>'serving_mode','public')=$2
            AND a.expected_sequence = live.publication_sequence
            AND a.expires_us > extract(epoch FROM clock_timestamp()) * 1000000"
             ),
-            &[&job],
+            &[&job, &mode.as_str()],
         )
         .await?;
     let Some(row) = row else { return Ok(false) };
@@ -411,10 +435,14 @@ async fn discover(
     upstream: &Upstream,
     shutdown: &Shutdown,
     deadline: Instant,
-    (scope, fixture_rules): (Scope, Option<Arc<FixtureRules>>),
+    (scope, fixture_rules, mode, companion): (
+        Scope,
+        Option<Arc<FixtureRules>>,
+        ServingMode,
+        Option<i64>,
+    ),
     report: &mut Report,
 ) -> Result<Outcome> {
-    let mode = config.primary_mode();
     let (active, sequence, priors, hints) = {
         let _stage = upstream.metrics().span(Stage::Database);
         shutdown
@@ -557,7 +585,10 @@ async fn discover(
     let checkpoint = Context {
         scope: scope_name,
         key: identity(
-            "rfc-https-processing-selection-v2",
+            match mode {
+                ServingMode::Public => "rfc-https-processing-selection-v2",
+                ServingMode::Private => "rfc-private-https-processing-selection-v1",
+            },
             &(
                 scope_name,
                 catalog_digest.to_string(),
@@ -694,54 +725,104 @@ async fn discover(
             documents,
             batch_size: config.ingestion.database.batch_size as usize,
         };
-        let private_selection = (mode == ServingMode::Public
-            && scope == Scope::Full
-            && report.job_id.is_some()
-            && config.serves(ServingMode::Private))
-        .then(|| candidate_selection.clone());
+        let private_selection = companion.map(|job| (job, candidate_selection.clone()));
         let (_, expires) = audited.window();
-        let (generation, manifest) = candidate::seal(
+        let primary = candidate::seal(
             writer,
             candidate_selection,
             &mut audited,
             report.job_id,
             shutdown,
         )
-        .await?;
-        report.generation_id = Some(generation.get().to_string());
-        report.manifest_digest = Some(manifest.to_string());
-        report.expected_publication_sequence = Some(sequence);
-        report.promotion_deadline_us = Some(expires);
-        report.acquisition.membership_committed = report.expected_txt;
-        if let Some(mut private_selection) = private_selection {
+        .await;
+        let primary = if let Ok((generation, manifest)) = primary {
+            report.generation_id = Some(generation.get().to_string());
+            report.manifest_digest = Some(manifest.to_string());
+            report.expected_publication_sequence = Some(sequence);
+            report.promotion_deadline_us = Some(expires);
+            report.acquisition.membership_committed = report.expected_txt;
+            if companion.is_some() {
+                run.phase(Phase::Publication);
+                publication::promote_locked(writer, generation, sequence, false, report.job_id)
+                    .await
+                    .map(|sequence| report.published_sequence = Some(sequence))
+            } else {
+                Ok(())
+            }
+        } else {
+            primary.map(|_| ())
+        };
+        if let Some((job, mut private_selection)) = private_selection {
             let attempt = async {
+                shutdown.check()?;
+                let mut resumed = Report::default();
+                if resume_candidate(writer, ServingMode::Private, job, &mut resumed).await? {
+                    let generation = resumed
+                        .generation_id
+                        .ok_or("missing Private RFC candidate")?
+                        .parse()?;
+                    let generation =
+                        GenerationId::new(generation).ok_or("invalid Private RFC candidate")?;
+                    let sequence = resumed
+                        .expected_publication_sequence
+                        .ok_or("missing Private RFC sequence")?;
+                    return publication::promote_private_locked(
+                        writer,
+                        generation,
+                        sequence,
+                        false,
+                        Some(job),
+                    )
+                    .await;
+                }
                 private_selection.mode = ServingMode::Private;
                 private_selection.owns_audit = false;
                 let (_, sequence) =
                     publication::lane_pointer(&writer.client, ServingMode::Private).await?;
                 private_selection.sequence = sequence;
                 let (private, _) =
-                    candidate::seal(writer, private_selection, &mut audited, None, shutdown)
+                    candidate::seal(writer, private_selection, &mut audited, Some(job), shutdown)
                         .await?;
-                publication::promote_private_locked(writer, private, sequence, false, None).await
+                publication::promote_private_locked(writer, private, sequence, false, Some(job))
+                    .await
             }
             .await;
-            if let Err(error) = attempt {
-                run.event(
-                    Level::Warn,
-                    "private_rfc_publication_deferred",
-                    || json!({"diagnostic":run.diagnose(&*error)}),
-                );
+            match attempt {
+                Ok(sequence) => report.private_publication_sequence = Some(sequence),
+                Err(error) if shutdown.check().is_ok() => {
+                    let diagnostic = run.diagnose(&*error);
+                    run.event(
+                        Level::Warn,
+                        "private_rfc_publication_deferred",
+                        || json!({"job_id":job,"diagnostic":diagnostic}),
+                    );
+                    if crate::daemon::schedule_retry(
+                        writer,
+                        job,
+                        crate::daemon::JobStatus::Failed,
+                        diagnostic,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        run.event(
+                            Level::Warn,
+                            "job_retry_record_failed",
+                            || json!({"job_id":job,"mode":"private"}),
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
-        if audited.commit().is_err() {
+        if primary.is_ok() && audited.commit().is_err() {
             run.event(
                 Level::Warn,
                 "audit_cleanup_failed",
-                || json!({"generation_id": generation.get()}),
+                || json!({"generation_id": report.generation_id}),
             );
         }
-        Ok(Outcome::Complete)
+        primary.map(|()| Outcome::Complete)
     }
     .await;
     let cleanup = spool.remove().await;

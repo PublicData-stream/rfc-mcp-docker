@@ -31,12 +31,31 @@ pub(crate) fn lane_table(mode: ServingMode) -> &'static str {
 
 /// Promote a verified full candidate or roll back to a retained generation.
 pub async fn promote(generation: GenerationId, expected: i64, rollback: bool) -> Result<i64> {
+    promote_mode(generation, expected, rollback, ServingMode::Public).await
+}
+
+pub async fn promote_mode(
+    generation: GenerationId,
+    expected: i64,
+    rollback: bool,
+    mode: ServingMode,
+) -> Result<i64> {
     if expected < 0 {
         return Err("publication sequence must be nonnegative".into());
     }
+    if mode == ServingMode::Private && !crate::config::SyncConfig::load()?.serves(mode) {
+        return Err("Private RFC publication requires an enabled Private configuration".into());
+    }
     let mut writer = Writer::connect().await?;
     let _coordinator = writer.acquire_coordinator().await?;
-    let result = promote_locked(&mut writer, generation, expected, rollback, None).await;
+    let result = match mode {
+        ServingMode::Public => {
+            promote_locked(&mut writer, generation, expected, rollback, None).await
+        }
+        ServingMode::Private => {
+            promote_private_locked(&mut writer, generation, expected, rollback, None).await
+        }
+    };
     diagnostics::event(
         if result.is_ok() {
             Level::Info
@@ -267,6 +286,8 @@ pub(crate) async fn promote_private_locked(
     if let Some(job) = job {
         finish_published_job(&tx, job).await?;
     }
+    rfc_storage::fixture_boundary("before_private_rfc_publication_commit");
     tx.commit().await?;
+    rfc_storage::fixture_boundary("after_private_rfc_publication_commit");
     Ok(sequence)
 }

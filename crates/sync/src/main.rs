@@ -1,8 +1,8 @@
-use rfc_core::GenerationId;
+use rfc_core::{GenerationId, ServingMode};
 use rfc_mcp_docker::{ProbeResult, https_probe};
 use rfc_mcp_docker_sync::{
     Maintenance, MonitorCommand, Scope, Writer, check_config, inspect, maintain, promote,
-    reconcile, run_daemon,
+    promote_mode, reconcile, run_daemon,
 };
 use rfc_storage::{
     blob::BlobWriter,
@@ -109,6 +109,27 @@ async fn run(args: &[String]) -> ProbeResult {
             let expected = sequence.parse()?;
             let rollback = option == "--phase3-rollback";
             let sequence = promote(generation, expected, rollback).await?;
+            println!(
+                "{{\"generation_id\":\"{}\",\"publication_sequence\":\"{sequence}\"}}",
+                generation.get()
+            );
+            Ok(())
+        }
+        [option, generation, expect, sequence, mode, private]
+            if matches!(option.as_str(), "--phase3-publish" | "--phase3-rollback")
+                && expect == "--expect-sequence"
+                && mode == "--mode"
+                && private == "private" =>
+        {
+            let generation =
+                GenerationId::new(generation.parse()?).ok_or("invalid generation ID")?;
+            let sequence = promote_mode(
+                generation,
+                sequence.parse()?,
+                option == "--phase3-rollback",
+                ServingMode::Private,
+            )
+            .await?;
             println!(
                 "{{\"generation_id\":\"{}\",\"publication_sequence\":\"{sequence}\"}}",
                 generation.get()

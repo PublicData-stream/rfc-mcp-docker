@@ -3935,3 +3935,8 @@ published at Private sequence 1, and returned the same sequence on retry.
 Only the Private projection observed the publication. The initial shared
 Docker engine attempts stopped before SQL because their cached image
 snapshots failed to start. Production qualification is pending.
+
+The RFC scheduler now keeps durable jobs per serving mode and can reuse a
+verified acquisition window when both jobs are due. The offline Rust
+workspace and MCP wire gate passed for the scheduler change. The integrated
+Private RFC acquisition and retry replay remains pending.

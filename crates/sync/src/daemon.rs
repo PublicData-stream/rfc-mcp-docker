@@ -12,6 +12,7 @@ use crate::{
     shutdown::Shutdown,
     upstream::Upstream,
 };
+use rfc_core::ServingMode;
 use rfc_mcp_docker::control::{
     self, Client, Command, DraftGenerationCommitted, GenerationCommitted, Keys, Link, Outcome,
     Rejection, SyncRequested, jitter,
@@ -119,7 +120,9 @@ async fn daemon() -> Result<()> {
     let (listen, notify, feed_keys, notify_keys) = control_settings()?;
     let mut leader = Writer::connect().await?;
     leader.acquire_egress_leader().await?;
-    enqueue(&mut leader, None, true).await?;
+    let primary_mode = config.primary_mode();
+    let dual_mode = config.serves(ServingMode::Public) && config.serves(ServingMode::Private);
+    enqueue(&mut leader, None, true, primary_mode, dual_mode).await?;
     let listener = TcpListener::bind(listen).await?;
     let notify = Client::new(notify, Link::SyncServe, notify_keys);
     let outbox_retry = schedule.outbox_retry;
@@ -181,7 +184,7 @@ async fn daemon() -> Result<()> {
         tokio::try_join!(
             control::serve(listener, Link::FeedSync, feed_keys, move |command| {
                 let broker = broker_control.clone();
-                async move { accept(command, &broker).await }
+                async move { accept(command, &broker, primary_mode, dual_mode).await }
             }),
             dispatch(notify, outbox_retry),
             watch_leader(&leader),
@@ -246,7 +249,12 @@ async fn heartbeat(leader: &Writer) -> Result<()> {
     Ok(())
 }
 
-async fn accept(command: Command, broker: &Broker) -> std::result::Result<Outcome, Rejection> {
+async fn accept(
+    command: Command,
+    broker: &Broker,
+    primary: ServingMode,
+    dual: bool,
+) -> std::result::Result<Outcome, Rejection> {
     let event = match command {
         Command::FeedPoll(poll) => return Ok(Outcome::Feed(broker.poll(&poll))),
         Command::Sync(event) => event,
@@ -255,7 +263,7 @@ async fn accept(command: Command, broker: &Broker) -> std::result::Result<Outcom
     let mut writer = Writer::connect()
         .await
         .map_err(|_| Rejection::Unavailable)?;
-    match enqueue(&mut writer, Some(&event), false).await {
+    match enqueue(&mut writer, Some(&event), false, primary, dual).await {
         Ok(true) => Ok(Outcome::Accepted),
         Ok(false) => Err(Rejection::Conflict),
         Err(_) => Err(Rejection::Unavailable),
@@ -280,6 +288,8 @@ async fn enqueue(
     writer: &mut Writer,
     event: Option<&SyncRequested>,
     startup: bool,
+    mode: ServingMode,
+    dual: bool,
 ) -> Result<bool> {
     let tx = writer.client.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit = on")
@@ -312,22 +322,43 @@ async fn enqueue(
     }
     let existing = tx
         .query_opt(
-            "SELECT id FROM rfc.sync_jobs WHERE state = 'pending' OR ($1 AND state = 'running')
+            "SELECT id FROM rfc.sync_jobs j
+             WHERE (state = 'pending' OR ($1 AND state = 'running'))
+               AND coalesce(to_jsonb(j)->>'serving_mode','public')=$2
          ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END LIMIT 1",
-            &[&startup],
+            &[&startup, &mode.as_str()],
         )
         .await?;
     let coalesced = existing.is_some();
     let job: i64 = match existing {
         Some(row) => row.try_get(0)?,
-        None => tx
+        None if mode == ServingMode::Public => tx
             .query_one(
                 "INSERT INTO rfc.sync_jobs (trigger_id) VALUES ($1::text::uuid) RETURNING id",
                 &[&trigger],
             )
             .await?
             .try_get(0)?,
+        None => tx
+            .query_one(
+                "INSERT INTO rfc.sync_jobs (trigger_id,serving_mode)
+                 VALUES ($1::text::uuid,'private') RETURNING id",
+                &[&trigger],
+            )
+            .await?
+            .try_get(0)?,
     };
+    if dual {
+        tx.execute(
+            "INSERT INTO rfc.sync_jobs(serving_mode)
+             SELECT 'private' WHERE NOT EXISTS (
+                 SELECT FROM rfc.sync_jobs WHERE serving_mode='private'
+                   AND (state='pending' OR ($1 AND state='running'))
+             ) ON CONFLICT DO NOTHING",
+            &[&startup],
+        )
+        .await?;
+    }
     if let Some(id) = trigger {
         if !coalesced {
             tx.execute(
@@ -350,38 +381,54 @@ async fn enqueue(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Job {
+    pub id: i64,
+    pub mode: ServingMode,
+}
+
 enum NextJob {
-    Ready(i64),
+    Ready(Job),
     Waiting(RetryWait),
     Idle,
 }
 
-async fn claim(writer: &mut Writer) -> Result<NextJob> {
+async fn claim(writer: &mut Writer, public: bool, private: bool) -> Result<NextJob> {
     let tx = writer.client.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit = on")
         .await?;
     lock_queue(&tx).await?;
-    let running = tx.query_opt(
-        "SELECT id, next_attempt_at <= clock_timestamp(), (extract(epoch FROM next_attempt_at) * 1000)::bigint
-         FROM rfc.sync_jobs WHERE state = 'running'", &[],
-    ).await?;
-    let job = if let Some(row) = running {
-        if row.try_get::<_, bool>(1)? {
-            NextJob::Ready(row.try_get(0)?)
+    let row = tx
+        .query_opt(
+            "WITH jobs AS (
+            SELECT id,state,next_attempt_at,coalesce(to_jsonb(j)->>'serving_mode','public') AS mode
+            FROM rfc.sync_jobs j WHERE state IN ('pending','running')
+         ), first_in_mode AS (
+            SELECT DISTINCT ON (mode) * FROM jobs
+            WHERE (mode='public' AND $1) OR (mode='private' AND $2)
+            ORDER BY mode,state='running' DESC,id
+         )
+         SELECT id,mode,state,next_attempt_at<=clock_timestamp(),
+                (extract(epoch FROM next_attempt_at)*1000)::bigint
+         FROM first_in_mode
+         ORDER BY (next_attempt_at<=clock_timestamp()) DESC,state='running' DESC,
+                  next_attempt_at,id LIMIT 1",
+            &[&public, &private],
+        )
+        .await?;
+    let job = if let Some(row) = row {
+        let id = row.try_get(0)?;
+        if row.try_get::<_, bool>(3)? {
+            if row.try_get::<_, &str>(2)? == "pending" {
+                tx.execute("UPDATE rfc.sync_jobs SET state='running',started_at=clock_timestamp() WHERE id=$1", &[&id]).await?;
+            }
+            let mode = ServingMode::parse(row.try_get(1)?).ok_or("invalid RFC job mode")?;
+            NextJob::Ready(Job { id, mode })
         } else {
-            NextJob::Waiting(RetryWait { job_id: row.try_get(0)?, next_attempt_ms: row.try_get(2)? })
-        }
-    } else if let Some(row) = tx
-        .query_opt("SELECT id, next_attempt_at <= clock_timestamp(), (extract(epoch FROM next_attempt_at) * 1000)::bigint
-            FROM rfc.sync_jobs WHERE state = 'pending'", &[])
-        .await?
-    {
-        if row.try_get::<_, bool>(1)? {
-            let id: i64 = row.try_get(0)?;
-            tx.execute("UPDATE rfc.sync_jobs SET state = 'running', started_at = clock_timestamp() WHERE id = $1", &[&id]).await?;
-            NextJob::Ready(id)
-        } else {
-            NextJob::Waiting(RetryWait { job_id: row.try_get(0)?, next_attempt_ms: row.try_get(2)? })
+            NextJob::Waiting(RetryWait {
+                job_id: id,
+                next_attempt_ms: row.try_get(4)?,
+            })
         }
     } else {
         NextJob::Idle
@@ -396,7 +443,7 @@ pub(crate) async fn finish_published_job(tx: &Transaction<'_>, job: i64) -> Resu
 }
 
 #[derive(Clone, Copy)]
-enum JobStatus {
+pub(crate) enum JobStatus {
     Deferred,
     Failed,
     InvalidInventory,
@@ -434,7 +481,7 @@ async fn complete(
     Ok(())
 }
 
-async fn schedule_retry(
+pub(crate) async fn schedule_retry(
     writer: &mut Writer,
     job: i64,
     status: JobStatus,
@@ -497,6 +544,7 @@ async fn catalog_changed(
     upstream: &Upstream,
     accepted_bytes: u64,
     shutdown: &Shutdown,
+    mode: ServingMode,
 ) -> Result<bool> {
     // Use a short-lived session so the advisory lock is released on return.
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -505,14 +553,21 @@ async fn catalog_changed(
         .until(deadline, writer.acquire_coordinator())
         .await?;
     upstream.after_fence().await;
-    let stored: Option<String> = shutdown.until(deadline, async {
-        Ok(writer.client.query_opt(
-            "SELECT encode(o.raw_digest, 'hex')
-             FROM rfc.active_generation a JOIN rfc.generation_ingestion i ON i.generation_id = a.generation_id
-             JOIN rfc.source_observations o ON o.identity = i.catalog_after WHERE a.singleton",
-            &[],
-        ).await?.map(|row| row.try_get(0)).transpose()?)
-    }).await?;
+    let stored: Option<String> = shutdown
+        .until(deadline, async {
+            let (active, _) = crate::publication::lane_pointer(&writer.client, mode).await?;
+            Ok(writer
+                .client
+                .query_opt(
+                    "SELECT encode(o.raw_digest,'hex') FROM rfc.generation_ingestion i
+             JOIN rfc.source_observations o ON o.identity=i.catalog_after WHERE i.generation_id=$1",
+                    &[&active],
+                )
+                .await?
+                .map(|row| row.try_get(0))
+                .transpose()?)
+        })
+        .await?;
     let capture = shutdown.until(deadline, upstream.catalog()).await?;
     if capture.bytes.len() as u64 > accepted_bytes {
         return Err("catalog probe exceeds accepted byte limit".into());
@@ -540,6 +595,10 @@ async fn worker(
     live: &Live,
 ) -> Result<()> {
     let mut writer = Writer::connect().await?;
+    let public = config.serves(ServingMode::Public);
+    let private = config.serves(ServingMode::Private);
+    let dual = public && private;
+    let primary = config.primary_mode();
     let mut daily = Instant::now() + jitter(schedule.daily);
     let mut hourly = Instant::now() + jitter(schedule.hourly);
     let mut draft = None;
@@ -556,10 +615,14 @@ async fn worker(
             let _ = report_execution(result, manual);
             continue;
         }
-        if Instant::now() >= daily && enqueue(&mut writer, None, false).await.is_ok() {
+        if Instant::now() >= daily
+            && enqueue(&mut writer, None, false, primary, dual)
+                .await
+                .is_ok()
+        {
             daily = Instant::now() + jitter(schedule.daily);
         }
-        let next = claim(&mut writer).await;
+        let next = claim(&mut writer, public, private).await;
         if let Ok(next) = &next {
             live.waiting(match next {
                 NextJob::Waiting(wait) => Some(*wait),
@@ -569,17 +632,26 @@ async fn worker(
         match next {
             Ok(NextJob::Ready(job)) => {
                 stop_draft(&mut draft).await;
-                let result = process_job(&config, upstream, job, shutdown, manual, live).await;
+                let companion = if dual && job.mode == ServingMode::Public {
+                    match claim(&mut writer, false, true).await {
+                        Ok(NextJob::Ready(private)) => Some(private.id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let result =
+                    process_job(&config, upstream, (job, companion), shutdown, manual, live).await;
                 if let Some((status, diagnostic)) = result
                     && shutdown.check().is_ok()
                 {
-                    match schedule_retry(&mut writer, job, status, diagnostic).await {
+                    match schedule_retry(&mut writer, job.id, status, diagnostic).await {
                         Ok(wait) => live.waiting(wait),
                         Err(_) => {
                             diagnostics::event(
                                 Level::Warn,
                                 "job_retry_record_failed",
-                                || json!({"job_id": job}),
+                                || json!({"job_id": job.id,"mode":job.mode.as_str()}),
                             );
                             sleep(LOOP_TICK).await;
                         }
@@ -589,13 +661,22 @@ async fn worker(
             Ok(NextJob::Idle) if Instant::now() >= hourly => {
                 stop_draft(&mut draft).await;
                 hourly = Instant::now() + jitter(schedule.hourly);
-                let changed =
-                    catalog_changed(upstream, config.ingestion.max_accepted_bytes, shutdown).await;
+                let changed = catalog_changed(
+                    upstream,
+                    config.ingestion.max_accepted_bytes,
+                    shutdown,
+                    primary,
+                )
+                .await;
                 if shutdown.check().is_err() {
                     break;
                 }
                 match changed {
-                    Ok(true) if enqueue(&mut writer, None, false).await.is_err() => {
+                    Ok(true)
+                        if enqueue(&mut writer, None, false, primary, dual)
+                            .await
+                            .is_err() =>
+                    {
                         diagnostics::event(Level::Warn, "catalog_enqueue_failed", || json!({}));
                         hourly = Instant::now() + LOOP_TICK;
                     }
@@ -688,14 +769,15 @@ async fn stop_draft(task: &mut Option<(Shutdown, tokio::task::JoinHandle<()>)>) 
 async fn process_job(
     config: &SyncConfig,
     upstream: &Upstream,
-    job: i64,
+    (job, companion): (Job, Option<i64>),
     shutdown: &Shutdown,
     manual: &Manual,
     live: &Live,
 ) -> Option<(JobStatus, Diagnostic)> {
     manual.start_automatic();
-    let run = live.start(Scope::Full, Some(job));
-    let result = discovery::execute(&run, config, upstream, shutdown).await;
+    let run = live.start(Scope::Full, Some(job.id));
+    let result =
+        discovery::execute_job(&run, config, upstream, shutdown, job.mode, companion).await;
     live.finish();
     let diagnostic = result
         .as_ref()

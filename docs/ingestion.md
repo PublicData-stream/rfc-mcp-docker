@@ -325,6 +325,16 @@ retained one. Both give effect to current denials and advance the Draft
 sequence. A successful later window replaces an unpromoted daily
 candidate through guarded discard. [Rights review](source-policy.md#exact-draft-approvals)
 
+### RFC serving lanes
+
+Schema 23 keeps one pending and one running RFC job per serving mode. The
+Sync worker can advance a due job while the other mode waits for retry. In
+dual mode, jobs that run together can seal separate candidates from one
+verified catalog and audit window. Each candidate keeps its own readiness
+record, expected sequence, and publication result. The Sync monitor reports
+the Private RFC pointer and its jobs separately when that lane is enabled.
+The Private configuration remains guarded pending Phase 16 qualification.
+
 ### Draft operational status
 
 The private Sync monitor reports Draft worker state alongside RFC jobs.
