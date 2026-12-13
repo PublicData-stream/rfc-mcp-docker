@@ -34,6 +34,8 @@ const FILE_FORMATS: [DraftFormat; 2] = [DraftFormat::Txt, DraftFormat::Xml];
 
 #[derive(Serialize, Deserialize)]
 struct Window {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<i64>,
     revisions: Vec<String>,
@@ -90,6 +92,7 @@ impl Artifact {
 impl Window {
     fn new(revisions: Vec<String>, cooldown_us: i64) -> Self {
         Self {
+            private: false,
             archive: None,
             revisions,
             https_starts: 0,
@@ -122,13 +125,14 @@ impl Window {
 async fn save(db: &impl GenericClient, started: i64, window: &Window) -> Result<()> {
     if let Some(target) = window.archive {
         let state = serde_json::to_string(window)?;
+        let table = archive::control_table(window.private);
         let changed = db.execute(
-            "WITH cooldown AS (
-                 UPDATE rfc.draft_archive_control SET budget=jsonb_set(budget,'{cooldown_us}',to_jsonb($4::bigint))
+            &format!("WITH cooldown AS (
+                 UPDATE {table} SET budget=jsonb_set(budget,'{{cooldown_us}}',to_jsonb($4::bigint))
                  WHERE coalesce((budget->>'cooldown_us')::bigint,0)<$4
              )
              UPDATE rfc.draft_archive_runs SET pending=jsonb_build_object('started',$2::bigint,'window',$3::text::jsonb)
-             WHERE generation_id=$1 AND pending->>'started'=$2::bigint::text",
+             WHERE generation_id=$1 AND pending->>'started'=$2::bigint::text"),
             &[&target,&started,&state,&window.cooldown_us],
         ).await?;
         if changed != 1 {
@@ -181,7 +185,7 @@ pub(crate) async fn run(
     accepted: Option<u64>,
 ) -> Result<()> {
     if let Some(budget) = &config.archive {
-        return archive::run(config, budget, upstream, stop, accepted).await;
+        return archive::run(config, budget, upstream, stop, accepted, false).await;
     }
     if !upstream.is_fixture() && config.inspection_review_ref.is_none() {
         return Err("official Draft inspection requires a documented review reference".into());
@@ -294,7 +298,7 @@ async fn process(
 ) -> Result<()> {
     while window.result.is_none() && now_us()? < started.saturating_add(DAY_US) {
         stop.check()?;
-        if window.archive.is_some() && archive::paused(&writer.client).await? {
+        if window.archive.is_some() && archive::paused(&writer.client, window.private).await? {
             break;
         }
         if now_us()? < window.cooldown_us {
@@ -383,7 +387,7 @@ async fn process(
                 .await?
             };
             if let Some(mut artifact) = artifact {
-                if inspection_denied(&writer.client, id).await? {
+                if inspection_denied(&writer.client, id, window.private).await? {
                     artifact = Artifact::new("restricted")?;
                 }
                 #[cfg(feature = "phase3-fixtures")]
@@ -458,7 +462,7 @@ async fn acquire(
     let (started, spool) = staging;
     let filename = id.filename(format);
     let mut artifact = Artifact::new("transport_error")?;
-    if inspection_denied(db, id).await? {
+    if inspection_denied(db, id, window.private).await? {
         artifact.outcome = "restricted".into();
         return Ok(Some(artifact));
     }
@@ -506,7 +510,7 @@ async fn acquire(
         return Ok(Some(artifact));
     }
     artifact.https_digest = Some(digest(&capture.body));
-    if inspection_denied(db, id).await? {
+    if inspection_denied(db, id, window.private).await? {
         return Ok(Some(Artifact::new("restricted")?));
     }
     window.rsync_bytes += bound;
@@ -561,8 +565,8 @@ async fn acquire(
                 .try_get(0)?;
             // The window is still provisional. This is private, retention-approved staging.
             if current
-                && !inspection_denied(&tx, id).await?
-                && staging::approved(&tx, window, id, format, &artifact)
+                && !inspection_denied(&tx, id, window.private).await?
+                && staging::retention(&tx, window, id, format, &artifact)
                     .await?
                     .is_some()
             {
@@ -630,7 +634,7 @@ async fn finish(
                     .artifacts
                     .get_mut(&filename)
                     .ok_or("missing selected Draft outcome")?;
-                if inspection_denied(&tx, id).await? {
+                if inspection_denied(&tx, id, window.private).await? {
                     artifact.outcome = "restricted".into();
                 } else if artifact.outcome == "verified" {
                     let digest = artifact
@@ -725,7 +729,17 @@ async fn accept_digest(
     Ok(true)
 }
 
-async fn inspection_denied(db: &impl GenericClient, id: &DraftRevisionId) -> Result<bool> {
+async fn inspection_denied(
+    db: &impl GenericClient,
+    id: &DraftRevisionId,
+    private: bool,
+) -> Result<bool> {
+    use rfc_storage::draft_policy::Operation;
+    if private {
+        return Ok(private_denied(db, id).await?
+            & (Operation::Inspection.mask() | Operation::Retention.mask())
+            != 0);
+    }
     if db
         .query_one(
             "SELECT to_regclass('rfc.draft_policy_restrictions') IS NOT NULL",
@@ -739,6 +753,29 @@ async fn inspection_denied(db: &impl GenericClient, id: &DraftRevisionId) -> Res
             != 0);
     }
     restricted(db, id).await
+}
+
+pub(crate) async fn private_denied(db: &impl GenericClient, id: &DraftRevisionId) -> Result<i32> {
+    Ok(db
+        .query_one(
+            "SELECT rfc.private_draft_denied($1,$2)",
+            &[&id.name().as_str(), &i16::from(id.revision().get())],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+pub(crate) async fn run_private(
+    config: &Draft,
+    upstream: &Upstream,
+    stop: &Shutdown,
+    accepted: u64,
+) -> Result<()> {
+    let limits = config
+        .archive
+        .as_ref()
+        .ok_or("Private Draft archive budget is required")?;
+    archive::run(config, limits, upstream, stop, Some(accepted), true).await
 }
 
 impl Window {
@@ -912,13 +949,38 @@ async fn record_fixture_removal(
 }
 
 pub async fn command(args: &[String]) -> Result<()> {
+    let (args, private) = if let [rest @ .., flag, mode] = args
+        && flag == "--mode"
+        && mode == "private"
+    {
+        let config = crate::config::SyncConfig::load()?;
+        if !config.serves(rfc_core::ServingMode::Private) {
+            return Err("Private Draft operations require an enabled Private configuration".into());
+        }
+        (rest, true)
+    } else {
+        (args, false)
+    };
+    if private
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("rollback" | "archive" | "status")
+        )
+    {
+        return Err("expected a Private Draft rollback, status or archive operation".into());
+    }
     match args {
         [verb, generation, flag, expected]
             if matches!(verb.as_str(), "publish" | "rollback") && flag == "--expect-sequence" =>
         {
             let generation = rfc_core::GenerationId::new(generation.parse()?)
                 .ok_or("invalid Draft generation ID")?;
-            let sequence = crate::draft::promote_reviewed(generation, expected.parse()?, verb == "rollback").await?;
+            let sequence = if private {
+                crate::draft::promote_private(&mut Writer::connect().await?, generation,
+                    expected.parse()?, true, &Shutdown::new()).await?
+            } else {
+                crate::draft::promote_reviewed(generation, expected.parse()?, verb == "rollback").await?
+            };
             println!("{}", json!({"generation_id":generation.get(),"publication_sequence":sequence}));
         }
         [verb, generation] if verb == "discard" => {
@@ -929,6 +991,10 @@ pub async fn command(args: &[String]) -> Result<()> {
         [verb] if verb == "gc" => crate::maintain_drafts(crate::Maintenance::Collect).await?,
         [status, json] if status == "status" && json == "--json" => {
             let writer = Writer::connect().await?;
+            if private {
+                println!("{}", archive::private_status(&writer.client).await?);
+                return Ok(());
+            }
             let result = latest(&writer.client).await?;
             let mut output = match result {
                 Some((started, window)) => {
@@ -952,7 +1018,8 @@ pub async fn command(args: &[String]) -> Result<()> {
         }
         [scope, verb] if scope == "archive" && matches!(verb.as_str(),"pause" | "resume") => {
             let writer = Writer::connect().await?;
-            writer.client.execute("UPDATE rfc.draft_archive_control SET paused=$1",
+            let table = archive::control_table(private);
+            writer.client.execute(&format!("UPDATE {table} SET paused=$1"),
                 &[&(verb == "pause")]).await?;
         }
         [scope, verb, item] if scope == "archive" && verb == "retry" => {
@@ -962,8 +1029,9 @@ pub async fn command(args: &[String]) -> Result<()> {
             let row = writer.client.query_opt(
                 "SELECT w.generation_id FROM rfc.draft_archive_work w
                  JOIN rfc.draft_generations g ON g.id=w.generation_id
-                 WHERE w.item=$1 AND g.state='building' ORDER BY w.generation_id DESC LIMIT 1",
-                &[&item],
+                 WHERE w.item=$1 AND g.state='building'
+                   AND coalesce(to_jsonb(g)->>'serving_mode','public')=$2 ORDER BY w.generation_id DESC LIMIT 1",
+                &[&item,&if private {"private"}else{"public"}],
             ).await?.ok_or("Draft revision is outside the building archive")?;
             writer.client.query_one("SELECT rfc.draft_archive_reset_item($1,$2,true)",
                 &[&row.try_get::<_,i64>(0)?,&item]).await?;
@@ -971,15 +1039,18 @@ pub async fn command(args: &[String]) -> Result<()> {
         [scope, verb, item, digest, reference] if scope == "archive" && verb == "review-gap" => {
             let digest = BlobDigest::from_hex(digest).ok_or("invalid Draft archive review evidence")?;
             let writer = Writer::connect().await?;
+            let table = if private {"rfc.private_draft_archive_reviews"}else{"rfc.draft_archive_reviews"};
             let inserted = writer.client.execute(
-                "INSERT INTO rfc.draft_archive_reviews
-                 SELECT $1,$2::bytea,$3 WHERE EXISTS (SELECT FROM rfc.draft_archive_work
-                    WHERE item=$1 AND outcome->>'review_evidence'=encode($2::bytea,'hex'))
-                 ON CONFLICT DO NOTHING",
-                &[&item,&digest.as_bytes().as_slice(),&reference],
+                &format!("INSERT INTO {table}
+                 SELECT $1,$2::bytea,$3 WHERE EXISTS (SELECT FROM rfc.draft_archive_work w
+                    JOIN rfc.draft_generations g ON g.id=w.generation_id
+                    WHERE w.item=$1 AND w.outcome->>'review_evidence'=encode($2::bytea,'hex')
+                      AND coalesce(to_jsonb(g)->>'serving_mode','public')=$4)
+                 ON CONFLICT DO NOTHING"),
+                &[&item,&digest.as_bytes().as_slice(),&reference,&if private {"private"}else{"public"}],
             ).await?;
             if inserted == 0 && !writer.client.query_one(
-                "SELECT EXISTS (SELECT FROM rfc.draft_archive_reviews WHERE item=$1 AND evidence=$2::bytea AND review_ref=$3)",
+                &format!("SELECT EXISTS (SELECT FROM {table} WHERE item=$1 AND evidence=$2::bytea AND review_ref=$3)"),
                 &[&item,&digest.as_bytes().as_slice(),&reference],
             ).await?.try_get::<_,bool>(0)? {
                 return Err("Draft archive gap evidence or review reference differs".into());

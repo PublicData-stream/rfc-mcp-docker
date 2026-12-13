@@ -44,6 +44,8 @@ pub(crate) struct Ingestion {
     pub revalidation: Revalidation,
     pub database: Database,
     pub draft: Draft,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_draft: Option<Draft>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -157,6 +159,7 @@ impl Default for Ingestion {
             revalidation: Revalidation::default(),
             database: Database::default(),
             draft: Draft::default(),
+            private_draft: None,
         }
     }
 }
@@ -356,6 +359,26 @@ impl SyncConfig {
     fn validate(&self) -> Result<()> {
         self.validate_modes()?;
         let i = &self.ingestion;
+        if let Some(private) = &i.private_draft {
+            if !self.serves(ServingMode::Private)
+                || !private.enabled
+                || private.stage_approved
+                || !private.sample_revisions.is_empty()
+                || private
+                    .inspection_review_ref
+                    .as_ref()
+                    .is_none_or(|reference| reference.trim().is_empty() || reference.len() > 1024)
+            {
+                return Err("Private Draft acquisition requires an enabled Private archive and an inspection review".into());
+            }
+            private
+                .archive
+                .as_ref()
+                .ok_or("Private Draft archive budget is required")?
+                .validate()?;
+        } else if self.serves(ServingMode::Private) {
+            return Err("Private Draft archive configuration is required".into());
+        }
         let sample = &i.draft.sample_revisions;
         if (i.draft.enabled && i.draft.inspection_review_ref.is_none())
             || i.draft

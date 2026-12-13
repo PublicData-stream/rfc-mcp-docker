@@ -127,10 +127,11 @@ pub async fn stage(candidate: Candidate<'_>) -> Result<GenerationId> {
 }
 
 pub(crate) struct ReviewedWindow {
+    pub private: bool,
     pub archive: Option<i64>,
     pub started: i64,
     pub selection: BlobDigest,
-    pub approvals: BTreeMap<String, (BlobDigest, Option<serde_json::Value>)>,
+    pub approvals: BTreeMap<String, (Option<BlobDigest>, Option<serde_json::Value>)>,
     pub metadata: BTreeMap<DraftRevisionId, serde_json::Value>,
 }
 
@@ -198,6 +199,7 @@ async fn stage_inner(
         crate::policy_cli::fence(&tx).await?;
     }
     let archive = reviewed.as_ref().and_then(|window| window.archive);
+    let private = reviewed.as_ref().is_some_and(|window| window.private);
     if let Some(window) = &reviewed
         && archive.is_none()
         && let Some(row) = tx.query_opt(
@@ -216,14 +218,28 @@ async fn stage_inner(
     }
     let generation: i64 = if let Some(target) = archive {
         let window = reviewed.as_ref().ok_or("missing archive batch")?;
-        let row = tx.query_one(
-            "SELECT g.state, b.selection::bytea FROM rfc.draft_generations g
+        let lane = if private {
+            "SELECT publication_sequence FROM rfc.private_publication_lanes WHERE corpus='internet_draft' AND enabled"
+        } else {
+            "SELECT publication_sequence FROM rfc.draft_active_generation"
+        };
+        let row = tx
+            .query_one(
+                &format!(
+                    "SELECT g.state,b.selection::bytea FROM rfc.draft_generations g
              JOIN rfc.draft_archive_runs a ON a.generation_id=g.id
-             JOIN rfc.draft_active_generation active ON active.publication_sequence=g.expected_sequence
+             JOIN ({lane}) active ON active.publication_sequence=g.expected_sequence
              LEFT JOIN rfc.draft_archive_batches b ON b.generation_id=g.id AND b.started_us=$2
-             WHERE g.id=$1 AND a.pending->>'started'=$2::bigint::text",
-            &[&target, &window.started],
-        ).await?;
+             WHERE g.id=$1 AND a.pending->>'started'=$2::bigint::text
+               AND coalesce(to_jsonb(g)->>'serving_mode','public')=$3"
+                ),
+                &[
+                    &target,
+                    &window.started,
+                    &if private { "private" } else { "public" },
+                ],
+            )
+            .await?;
         if let Some(selection) = row.try_get::<_, Option<&[u8]>>(1)? {
             if selection != window.selection.as_bytes() {
                 return Err("Draft archive batch identity changed after commit".into());
@@ -290,19 +306,26 @@ async fn stage_inner(
                 .as_ref()
                 .and_then(|window| window.metadata.get(&revision.id))
         {
-            let identity = crate::draft_policy::metadata_identity(&revision.id, facts)?;
-            tx.execute(
-                "INSERT INTO rfc.draft_metadata_members
+            if private {
+                if crate::draft_acquisition::private_denied(&tx, &revision.id).await? & 64 == 0 {
+                    tx.query_one("SELECT rfc.record_private_draft_approval($1,$2,$3,'metadata',$4::text::jsonb,NULL)",
+                        &[&generation,&revision.id.name().as_str(),&i16::from(revision.id.revision().get()),&facts.to_string()]).await?;
+                }
+            } else {
+                let identity = crate::draft_policy::metadata_identity(&revision.id, facts)?;
+                tx.execute(
+                    "INSERT INTO rfc.draft_metadata_members
                 SELECT $1,a.name,a.revision,a.identity FROM rfc.draft_metadata_approvals a
                 WHERE a.identity=$2::bytea AND a.facts=$3::text::jsonb
                   AND (rfc.draft_denied(a.name,a.revision) & 64)=0",
-                &[
-                    &generation,
-                    &identity.as_bytes().as_slice(),
-                    &facts.to_string(),
-                ],
-            )
-            .await?;
+                    &[
+                        &generation,
+                        &identity.as_bytes().as_slice(),
+                        &facts.to_string(),
+                    ],
+                )
+                .await?;
+            }
         }
         for artifact in revision.artifacts {
             stop.check()?;
@@ -316,7 +339,7 @@ async fn stage_inner(
                         .ok_or("missing reviewed Draft member")
                 })
                 .transpose()?;
-            let reviewed_member = if let Some((approval, indexes)) = member {
+            let reviewed_member = if let Some((Some(approval), indexes)) = member {
                 use rfc_storage::draft_policy::Operation;
                 let deny = crate::draft_policy::denied(&tx, &revision.id).await?;
                 let operations = Operation::Retention.mask()
@@ -353,6 +376,20 @@ async fn stage_inner(
                     return Err("reviewed Draft source unexpectedly needs correction review".into());
                 }
                 incomplete = true;
+            } else if private {
+                let (_, indexes) = member.ok_or("missing Private Draft member")?;
+                let indexes = indexes.as_ref().map(serde_json::to_string).transpose()?;
+                tx.query_one(
+                    "SELECT rfc.record_private_draft_approval($1,$2,$3,$4,NULL,$5::text::jsonb)",
+                    &[
+                        &generation,
+                        &revision.id.name().as_str(),
+                        &i16::from(revision.id.revision().get()),
+                        &format,
+                        &indexes,
+                    ],
+                )
+                .await?;
             } else if let Some((approval, indexes, operations)) = reviewed_member {
                 let indexes = indexes.as_ref().map(serde_json::to_string).transpose()?;
                 tx.execute("INSERT INTO rfc.draft_policy_members VALUES ($1,$2,$3,$4,$5::bytea,$6,$7::text::jsonb)",
@@ -820,4 +857,47 @@ async fn promote_inner(
     tx.commit().await?;
     rfc_storage::fixture_boundary("after_draft_publication_commit");
     Ok(assigned)
+}
+
+pub(crate) async fn promote_private(
+    writer: &mut Writer,
+    generation: GenerationId,
+    expected: i64,
+    rollback: bool,
+    stop: &Shutdown,
+) -> Result<i64> {
+    let id = i64::try_from(generation.get())?;
+    let _coordinator = writer.acquire_coordinator().await?;
+    let stored = DraftManifest::verify_stored(&writer.client, generation).await?;
+    crate::draft_acquisition::archive::verify_originals(&writer.client, id, stop).await?;
+    let tx = writer.client.transaction().await?;
+    tx.batch_execute(DURABLE_WRITE).await?;
+    crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
+    let mirror = BlobWriter::open(&mirror_root())?;
+    mirror.verify_generation_fence(generation)?;
+    crate::projection::prepare_generation(
+        &tx,
+        &mirror,
+        rfc_core::ServingMode::Private,
+        crate::projection::Corpus::Draft,
+        generation,
+    )
+    .await?;
+    stop.check()?;
+    let sequence = tx
+        .query_one(
+            "SELECT rfc.draft_promote_private($1,$2,$3,$4)",
+            &[
+                &id,
+                &expected,
+                &rollback,
+                &stored.digest.as_bytes().as_slice(),
+            ],
+        )
+        .await?
+        .try_get(0)?;
+    rfc_storage::fixture_boundary("before_private_draft_publication_commit");
+    tx.commit().await?;
+    rfc_storage::fixture_boundary("after_private_draft_publication_commit");
+    Ok(sequence)
 }
