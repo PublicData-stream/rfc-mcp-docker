@@ -61,6 +61,7 @@ def stock_configuration(stack, mixed):
         content = stack.ingestion.read_text().replace("daily_https_starts = 480", "daily_https_starts = 4096")
         replacement(stack.ingestion, content)
     else:
+        stack.files.remove(ROOT / "deploy/compose.private.yml")
         replacement(stack.ingestion, 'schema_version = 2\nserving_modes = ["public"]\n')
 
 
@@ -86,7 +87,8 @@ def snapshot(stack):
           'rfc_freshness_seconds',(SELECT extract(epoch FROM clock_timestamp() - max(finished_at))::integer
                                   FROM rfc.sync_jobs WHERE state='succeeded' AND serving_mode='public'),
           'private_draft_items',(SELECT count(*) FROM rfc.draft_archive_work w JOIN rfc.draft_generations g
-                                  ON g.id=w.generation_id WHERE g.serving_mode='private' AND w.outcome<>'pending'),
+                                  ON g.id=w.generation_id WHERE g.serving_mode='private'
+                                  AND w.outcome->'txt'->>'digest' IS NOT NULL),
           'wal_lsn',pg_current_wal_insert_lsn()::text,
           'database_bytes',pg_database_size(current_database()),
           'cas_bytes',(SELECT coalesce(sum(byte_length),0) FROM rfc.blobs),
@@ -105,7 +107,6 @@ def start_profile(stack, source, mixed):
     else:
         stack.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin", timeout=45)
         stack.run("up", "-d", "--wait", "postgres", timeout=180)
-        stack.run("run", "--rm", "--no-deps", "sync-rights-preflight", "policy", "init-ledger", timeout=45)
         stack.run("up", "-d", "--wait", "fixtures", phase7.SYNC, phase7.FEED, "oxibelt", timeout=120)
         token = None
     wait(lambda: snapshot(stack)["rfc_count"] == RFC_COUNT, "the successful 10,000-RFC publication", timeout=1800)
@@ -119,9 +120,11 @@ def measure(stack, source, mixed, token):
     if token is not None:
         token_file = private_file(stack.keys / "load-token", token)
         stack.key_ownership("chown 10004:10004 /keys/load-token")
+        captured = snapshot(stack)["private_draft_items"]
         backfill.prepare_archive(source, REVISION, revision_count=768)
         # Keep local Draft service time measurable after rapidly preparing the synthetic RFC corpus.
         (source / "draft-artifact-delay").write_text("1")
+        wait(lambda: snapshot(stack)["private_draft_items"] > captured, "Private Draft backfill progress", timeout=180)
 
     def edge(private):
         role = "oxibelt-private" if private else "oxibelt"
