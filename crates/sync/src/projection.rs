@@ -103,10 +103,13 @@ pub(crate) async fn prepare_generation(
 /// Prepare the empty Public mount and reconstruct protected generations on
 /// startup, migration and restore. The mode marker is checked by Serve.
 pub async fn prepare_public() -> Result<()> {
+    prepare(ServingMode::Public).await
+}
+
+pub(crate) async fn prepare(mode: ServingMode) -> Result<()> {
     let writer = Writer::connect().await?;
     let _coordinator = writer.acquire_coordinator().await?;
     let mirror = BlobWriter::open(&mirror_root())?;
-    let mode = ServingMode::Public;
     mirror.prepare_projection(mode)?;
     for corpus in [Corpus::Rfc, Corpus::Draft] {
         let mut after = 0;
