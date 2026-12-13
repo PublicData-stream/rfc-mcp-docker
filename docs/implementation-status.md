@@ -3997,6 +3997,14 @@ live state. Both use the shared upstream pacing gate and yield to RFC jobs.
 The offline workspace, MCP wire, and all-feature Clippy gates passed after
 these changes.
 
+The rootful Phase 0 Compose replay passed with images built from the pinned
+Dockerfile. It verified PostgreSQL TLS, the service network boundaries,
+Streamable HTTP, and Landlock and seccomp confinement. The same Serve image
+verified the two read-only mirror subpath mounts. Each container saw its own
+mode marker and original projection. The initial image build could not find
+the default bridge. The replay used host networking for image builds and the
+standard isolated bridges for the Compose runtime probes.
+
 The production startup guards remain active. Full mixed-mode Compose and
 Minikube deployment, paired restore, and capacity qualification are pending.
 The shared Minikube engine stopped on a missing base-image executable. An
