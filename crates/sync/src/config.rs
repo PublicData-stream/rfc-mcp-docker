@@ -359,6 +359,9 @@ impl SyncConfig {
     fn validate(&self) -> Result<()> {
         self.validate_modes()?;
         let i = &self.ingestion;
+        if i.draft.enabled && !self.serves(ServingMode::Public) {
+            return Err("the Public Draft worker requires Public serving mode".into());
+        }
         if let Some(private) = &i.private_draft {
             if !self.serves(ServingMode::Private)
                 || !private.enabled

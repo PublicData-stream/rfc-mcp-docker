@@ -12,6 +12,7 @@ use crate::{
     egress,
     shutdown::Shutdown,
 };
+use rfc_core::ServingMode;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -103,6 +104,10 @@ pub(crate) enum DraftWork {
 }
 
 impl DraftWork {
+    fn disabled(&self) -> bool {
+        *self == Self::Disabled
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
@@ -122,6 +127,8 @@ struct Snapshot {
     retry_wait: Option<RetryWait>,
     #[serde(default)]
     draft: DraftWork,
+    #[serde(default, skip_serializing_if = "DraftWork::disabled")]
+    private_draft: DraftWork,
 }
 
 #[derive(Default)]
@@ -130,6 +137,7 @@ struct State {
     last: Option<Run>,
     retry_wait: Option<RetryWait>,
     draft: DraftWork,
+    private_draft: DraftWork,
 }
 
 #[derive(Clone, Default)]
@@ -151,8 +159,12 @@ impl Live {
         self.0.lock().unwrap().retry_wait = retry_wait;
     }
 
-    pub fn draft(&self, work: DraftWork) {
-        self.0.lock().unwrap().draft = work;
+    pub fn draft(&self, mode: ServingMode, work: DraftWork) {
+        let mut state = self.0.lock().unwrap();
+        match mode {
+            ServingMode::Public => state.draft = work,
+            ServingMode::Private => state.private_draft = work,
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -162,6 +174,7 @@ impl Live {
             last: state.last.as_ref().map(Run::snapshot),
             retry_wait: state.retry_wait,
             draft: state.draft,
+            private_draft: state.private_draft,
         }
     }
 }

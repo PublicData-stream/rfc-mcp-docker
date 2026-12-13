@@ -3964,7 +3964,42 @@ native client certificate, allowlist revocation took effect, and the stream
 route rejected an unconfigured SNI name.
 
 The Phase 0 official RFC spot-check captured the catalog prefix, RFC 2119
-and RFC 8174 TXT, and RFC 9110 XML. The integrated offline Compose and
-Minikube matrices and the bounded official RFC and Draft acquisition
-validation still gate removal of the startup guards. The Compose deployment
-examples require an activation-qualified build.
+and RFC 8174 TXT, and RFC 9110 XML. The bounded production reconciliation
+then audited RFC 2119, 8174, and 9110 TXT against official rsync and sealed all
+three in a ready sample generation. Eight HTTPS starts respected the
+one-second pacing floor. The bounded official Draft sample
+verified TXT and XML for `draft-ietf-quic-transport-34` and
+`draft-ietf-6lo-schc-15dot4-15` against HTTPS, rsync, and stable Datatracker
+evidence. The sample retained no additional corpus blobs or Draft artifact
+versions on disposable PostgreSQL.
+
+### Integrated qualification checkpoint
+
+The native runtime fixture used different SCRAM passwords for all three
+PostgreSQL roles. It rejected a Public password for the Private role,
+verified the trusted journal's stale-startup check and exact replay, and
+published two synthetic Private RFC originals with no Public pointer advance.
+The Private archive replay exposed a missing shared policy fence grant. The
+forward migration now grants Sync a function that locks only the policy
+fence. Private RFC acquisition and publication also verify the journal.
+
+The native Private Draft worker captured verified synthetic TXT and XML,
+sealed and automatically published its generation, and left the Public
+Draft pointer unchanged. A crash immediately after the publication commit
+followed by a retry preserved the sequence and the single outbox row.
+A disposable Serve activation candidate returned
+byte-exact RFC and Draft originals through authenticated MCP and denied a
+subsequent Draft read after the trusted ledger recorded a takedown. The
+candidate used the same scoped role and read-only projection as deployment.
+
+The daemon keeps separate Public and Private Draft tasks, schedules, and
+live state. Both use the shared upstream pacing gate and yield to RFC jobs.
+The offline workspace, MCP wire, and all-feature Clippy gates passed after
+these changes.
+
+The production startup guards remain active. Full mixed-mode Compose and
+Minikube deployment, paired restore, and capacity qualification are pending.
+The shared Minikube engine stopped on a missing base-image executable. An
+isolated rootless engine progressed to kubeadm, which rejected an empty API
+server certificate SAN. Both attempts used disposable profiles under `/tmp`.
+The Compose examples require an activation-qualified build.

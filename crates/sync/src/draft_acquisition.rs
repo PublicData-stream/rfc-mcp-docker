@@ -30,6 +30,7 @@ pub(crate) fn sweep(staging_enabled: bool) -> Result<()> {
 }
 const DAY_US: i64 = 86_400_000_000;
 const TRANSPORT_BUDGET: u64 = 32 * 1024 * 1024;
+pub(crate) const PEER_CAPACITY_RESERVE: u64 = source::FILE_LIMIT + 2 * TRANSPORT_BUDGET;
 const FILE_FORMATS: [DraftFormat; 2] = [DraftFormat::Txt, DraftFormat::Xml];
 
 #[derive(Serialize, Deserialize)]
@@ -881,34 +882,50 @@ pub async fn fixture(revisions: &[String], official: bool) -> Result<()> {
     .await
 }
 
-/// Run one production archive worker step against the private fixture upstream.
+/// Run one archive worker step against the synthetic fixture upstream.
 #[cfg(feature = "phase3-fixtures")]
 pub async fn fixture_archive() -> Result<()> {
+    run_fixture_archive(false).await
+}
+
+/// Run one Private archive worker step against the synthetic fixture upstream.
+#[cfg(feature = "phase3-fixtures")]
+pub async fn fixture_private_archive() -> Result<()> {
+    run_fixture_archive(true).await
+}
+
+#[cfg(feature = "phase3-fixtures")]
+async fn run_fixture_archive(private: bool) -> Result<()> {
     let lease = crate::egress::Lease::acquire()?;
     let leader = Writer::connect().await?;
     leader.acquire_egress_leader().await?;
     let upstream =
         Upstream::discovery_fixture(crate::config::Https::default())?.with_lease(&lease)?;
-    run(
-        &Draft {
-            enabled: true,
-            inspection_review_ref: Some("Phase 15 synthetic archive".into()),
-            archive: Some(crate::config::DraftArchive {
-                budget_ref: "Phase 15 synthetic archive".into(),
-                daily_https_starts: 480,
-                daily_rsync_listings: 12,
-                daily_https_bytes: 512 * 1024 * 1024,
-                daily_rsync_bytes: 2048 * 1024 * 1024,
-                daily_runtime_seconds: 4200,
-                projected_storage_bytes: 1024 * 1024,
-            }),
-            ..Draft::default()
-        },
-        &upstream,
-        &Shutdown::new(),
-        None,
-    )
-    .await
+    let reference = if private {
+        "Phase 16 synthetic archive"
+    } else {
+        "Phase 15 synthetic archive"
+    };
+    let config = Draft {
+        enabled: true,
+        inspection_review_ref: Some(reference.into()),
+        archive: Some(crate::config::DraftArchive {
+            budget_ref: reference.into(),
+            daily_https_starts: 480,
+            daily_rsync_listings: 12,
+            daily_https_bytes: 512 * 1024 * 1024,
+            daily_rsync_bytes: 2048 * 1024 * 1024,
+            daily_runtime_seconds: 4200,
+            projected_storage_bytes: 1024 * 1024,
+        }),
+        ..Draft::default()
+    };
+    let stop = Shutdown::new();
+    if private {
+        run_private(&config, &upstream, &stop, 64 * 1024 * 1024).await
+    } else {
+        run(&config, &upstream, &stop, None).await
+    }
 }
 
 #[cfg(feature = "phase3-fixtures")]

@@ -213,6 +213,7 @@ pub(crate) async fn promote_private_locked(
         .await?;
     tx.batch_execute("SET LOCAL statement_timeout='120s'")
         .await?;
+    crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
     let (_, current) = lane_pointer(&tx, ServingMode::Private).await?;
     if current != expected {
         let next = expected
@@ -276,6 +277,7 @@ pub(crate) async fn promote_private_locked(
     let tx = writer.client.transaction().await?;
     tx.batch_execute("SET LOCAL synchronous_commit=on; SET LOCAL statement_timeout='120s'")
         .await?;
+    crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
     let sequence = tx
         .query_one(
             "SELECT rfc.promote_private_rfc($1,$2,$3,$4)",

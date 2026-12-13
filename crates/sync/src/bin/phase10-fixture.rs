@@ -34,6 +34,9 @@ async fn main() -> Result<()> {
         [command] if command == "acquire-draft-archive" => {
             rfc_mcp_docker_sync::draft_acquisition::fixture_archive().await?;
         }
+        [command] if command == "acquire-private-draft-archive" => {
+            rfc_mcp_docker_sync::draft_acquisition::fixture_private_archive().await?;
+        }
         [command] if command == "qualify-official-drafts" => {
             let revisions = [
                 "draft-ietf-quic-transport-34",
