@@ -3940,3 +3940,8 @@ The RFC scheduler now keeps durable jobs per serving mode and can reuse a
 verified acquisition window when both jobs are due. The offline Rust
 workspace and MCP wire gate passed for the scheduler change. The integrated
 Private RFC acquisition and retry replay remains pending.
+
+The Private Draft worker has separate scheduling, admission budgets, staging,
+coverage review, and sequence checks. All-feature Clippy and workspace tests
+passed for the Draft worker changes. The full archive replay and production
+configuration activation remain pending.

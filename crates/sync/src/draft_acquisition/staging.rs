@@ -42,8 +42,16 @@ pub(super) struct Spool {
 
 impl Spool {
     pub(super) fn open(started: i64) -> Result<Self> {
+        Self::open_for(started, false)
+    }
+
+    pub(super) fn open_for(started: i64, private: bool) -> Result<Self> {
         crate::egress::private_root()?;
-        let root = staging_path();
+        let root = if private {
+            Path::new(crate::egress::ROOT).join("draft-private")
+        } else {
+            staging_path()
+        };
         private_dir(&root)?;
         let path = root.join(started.to_string());
         for item in fs::read_dir(&root)? {
@@ -121,7 +129,7 @@ fn private_dir(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) async fn approved(
+async fn approved(
     db: &impl GenericClient,
     window: &Window,
     id: &DraftRevisionId,
@@ -150,6 +158,59 @@ pub(super) async fn approved(
     .filter(|approval| {
         approval.byte_length as u64 == observation.bytes
             && approval.permits(Operation::Retention, denial)
+    }))
+}
+
+pub(super) struct Retention {
+    digest: BlobDigest,
+    approval: Option<BlobDigest>,
+    review_ref: String,
+    index: bool,
+}
+
+pub(super) async fn retention(
+    db: &impl GenericClient,
+    window: &Window,
+    id: &DraftRevisionId,
+    format: DraftFormat,
+    observation: &Observation,
+) -> Result<Option<Retention>> {
+    if window.private {
+        let deny = super::private_denied(db, id).await?;
+        if window.tracker.submission(id).is_none()
+            || deny
+                & (Operation::Inspection.mask()
+                    | Operation::Retention.mask()
+                    | Operation::Metadata.mask())
+                != 0
+        {
+            return Ok(None);
+        }
+        let digest = observation
+            .https_digest
+            .as_deref()
+            .and_then(BlobDigest::from_hex)
+            .ok_or("missing verified Private Draft digest")?;
+        let basis = window
+            .inspection_basis
+            .as_ref()
+            .ok_or("missing Private Draft inspection basis")?;
+        return Ok(Some(Retention {
+            digest,
+            approval: None,
+            review_ref: format!("private_mode_auto:{basis}"),
+            index: format == DraftFormat::Txt && deny & Operation::InternalSearch.mask() == 0,
+        }));
+    }
+    let Some(approval) = approved(db, window, id, format, observation).await? else {
+        return Ok(None);
+    };
+    let denial = draft_policy::denied(db, id).await?;
+    Ok(Some(Retention {
+        digest: BlobDigest::from_hex(&approval.digest).ok_or("invalid approved digest")?,
+        approval: Some(approval.identity()?),
+        index: format == DraftFormat::Txt && approval.permits(Operation::InternalSearch, denial),
+        review_ref: approval.review_ref,
     }))
 }
 
@@ -301,21 +362,19 @@ pub(super) async fn complete(
             if observation.outcome != "verified" || !observation.staged {
                 continue;
             }
-            let Some(approval) = approved(&writer.client, window, id, format, observation).await?
+            let Some(retention) =
+                retention(&writer.client, window, id, format, observation).await?
             else {
                 continue;
             };
-            let digest = BlobDigest::from_hex(&approval.digest).ok_or("invalid approved digest")?;
+            let digest = retention.digest;
             let bytes = spool.load(&filename, digest, observation.bytes)?;
-            let denial = draft_policy::denied(&writer.client, id).await?;
-            let index = if format == DraftFormat::Txt
-                && approval.permits(Operation::InternalSearch, denial)
-            {
+            let index = if retention.index {
                 Some(indexes(&writer.client, &bytes, digest, stop).await?)
             } else {
                 None
             };
-            approvals.insert(filename.clone(), (approval.identity()?, index));
+            approvals.insert(filename.clone(), (retention.approval, index));
             let correction = prior_correction(&writer.client, id, format, digest).await?;
             stored.insert(
                 filename,
@@ -323,7 +382,7 @@ pub(super) async fn complete(
                     format,
                     bytes,
                     observed_us: observation.observed_us,
-                    review_ref: approval.review_ref,
+                    review_ref: retention.review_ref,
                     correction,
                 },
             );
@@ -410,6 +469,7 @@ pub(super) async fn complete(
         links: vec![],
     };
     let reviewed = ReviewedWindow {
+        private: window.private,
         archive: window.archive,
         started,
         selection,

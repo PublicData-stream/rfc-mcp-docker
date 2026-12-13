@@ -43,11 +43,13 @@ async fn reserve(
     db: &mut tokio_postgres::Client,
     limits: &DraftArchive,
     listing: bool,
+    private: bool,
 ) -> Result<bool> {
     let tx = db.transaction().await?;
+    let table = control_table(private);
     let control = tx
         .query_one(
-            "SELECT paused,budget::text FROM rfc.draft_archive_control FOR UPDATE",
+            &format!("SELECT paused,budget::text FROM {table} FOR UPDATE"),
             &[],
         )
         .await?;
@@ -89,7 +91,7 @@ async fn reserve(
         return Ok(false);
     }
     tx.execute(
-        "UPDATE rfc.draft_archive_control SET budget=$1::text::jsonb",
+        &format!("UPDATE {table} SET budget=$1::text::jsonb"),
         &[&serde_json::to_string(&used)?],
     )
     .await?;
@@ -167,6 +169,7 @@ async fn install_inventory(
             SELECT a.generation_id FROM rfc.draft_archive_runs a
             JOIN rfc.draft_generations g ON g.id=a.generation_id
             WHERE a.generation_id<$1 AND g.state IN ('published','retained','ready')
+              AND g.serving_mode=(SELECT serving_mode FROM rfc.draft_generations WHERE id=$1)
             ORDER BY a.generation_id DESC LIMIT 1
          ) ON CONFLICT DO NOTHING",
         &[&target],
@@ -193,12 +196,17 @@ struct Pending {
     window: Window,
 }
 
-async fn new_run(writer: &mut Writer, basis: BlobDigest, now: i64) -> Result<i64> {
+async fn new_run(writer: &mut Writer, basis: BlobDigest, now: i64, private: bool) -> Result<i64> {
     let _coordinator = writer.acquire_coordinator().await?;
     let tx = writer.client.transaction().await?;
     let row = tx
         .query_one(
-            "SELECT rfc.draft_begin(publication_sequence) FROM rfc.draft_active_generation",
+            if private {
+                "SELECT rfc.draft_begin_private(publication_sequence)
+                 FROM rfc.private_publication_lanes WHERE corpus='internet_draft' AND enabled"
+            } else {
+                "SELECT rfc.draft_begin(publication_sequence) FROM rfc.draft_active_generation"
+            },
             &[],
         )
         .await?;
@@ -221,6 +229,7 @@ async fn start_batch(
     target: i64,
     limits: &DraftArchive,
     basis: BlobDigest,
+    private: bool,
 ) -> Result<Option<Pending>> {
     let rows = writer
         .client
@@ -230,7 +239,7 @@ async fn start_batch(
             &[&target],
         )
         .await?;
-    if rows.is_empty() || !reserve(&mut writer.client, limits, false).await? {
+    if rows.is_empty() || !reserve(&mut writer.client, limits, false, private).await? {
         return Ok(None);
     }
     let mut names = Vec::new();
@@ -259,6 +268,7 @@ async fn start_batch(
     }
     let started = now_us()?;
     let mut window = Window::new(names, 0);
+    window.private = private;
     window.archive = Some(target);
     window.opening = Some(entries);
     window.opening_us = Some(started);
@@ -285,11 +295,19 @@ async fn record_outcomes(
         let metadata = window.metadata(&revision);
         let observation = window.policy_observation(pending.started, &revision)?;
         let metadata_approved = if let Some(facts) = &metadata {
-            let digest = crate::draft_policy::metadata_identity(&revision, facts)?;
-            tx.query_one(
-                "SELECT EXISTS (SELECT FROM rfc.draft_metadata_members WHERE generation_id=$1 AND approval=$2::bytea)",
-                &[&target,&digest.as_bytes().as_slice()],
-            ).await?.try_get(0)?
+            if window.private {
+                tx.query_one(
+                    "SELECT EXISTS (SELECT FROM rfc.private_draft_approvals WHERE generation_id=$1 AND name=$2
+                        AND revision=$3 AND representation='metadata' AND facts=$4::text::jsonb)",
+                    &[&target,&revision.name().as_str(),&i16::from(revision.revision().get()),&facts.to_string()],
+                ).await?.try_get(0)?
+            } else {
+                let digest = crate::draft_policy::metadata_identity(&revision, facts)?;
+                tx.query_one(
+                    "SELECT EXISTS (SELECT FROM rfc.draft_metadata_members WHERE generation_id=$1 AND approval=$2::bytea)",
+                    &[&target,&digest.as_bytes().as_slice()],
+                ).await?.try_get(0)?
+            }
         } else {
             false
         };
@@ -378,6 +396,7 @@ pub(super) async fn run(
     upstream: &Upstream,
     stop: &Shutdown,
     accepted: Option<u64>,
+    private: bool,
 ) -> Result<()> {
     let reference = config
         .inspection_review_ref
@@ -395,15 +414,27 @@ pub(super) async fn run(
             "SET synchronous_commit=on; SET statement_timeout='15s'; SET lock_timeout='2s'",
         )
         .await?;
-    if paused(&writer.client).await? {
+    if paused(&writer.client, private).await? {
         return Ok(());
     }
+    if private {
+        let tx = writer.client.transaction().await?;
+        super::ledger::verify_private_journal(&tx).await?;
+        tx.commit().await?;
+    }
+    let lane = if private {
+        "rfc.private_publication_lanes WHERE corpus='internet_draft' AND enabled"
+    } else {
+        "rfc.draft_active_generation"
+    };
+    let mode = if private { "private" } else { "public" };
     let latest = writer.client.query_opt(
-        "SELECT a.generation_id,a.started_us,a.inspection_basis::bytea,a.inventory='{}'::jsonb,a.pending::text,g.state,
-                a.closing_us, g.expected_sequence=(SELECT publication_sequence FROM rfc.draft_active_generation)
+        &format!("SELECT a.generation_id,a.started_us,a.inspection_basis::bytea,a.inventory='{{}}'::jsonb,a.pending::text,g.state,
+                a.closing_us,g.expected_sequence=(SELECT publication_sequence FROM {lane}),g.expected_sequence,
+                a.rights_epoch
          FROM rfc.draft_archive_runs a JOIN rfc.draft_generations g ON g.id=a.generation_id
-         ORDER BY a.started_us DESC LIMIT 1",
-        &[],
+         WHERE g.serving_mode=$1 ORDER BY a.started_us DESC LIMIT 1"),
+        &[&mode],
     ).await?;
     let now = now_us()?;
     let (target, empty, mut pending) = if let Some(row) = latest.as_ref()
@@ -421,14 +452,38 @@ pub(super) async fn run(
     } else {
         if let Some(row) = latest {
             let last: i64 = row.try_get(1)?;
+            let ready = row.try_get::<_, &str>(5)? == "ready"
+                && row
+                    .try_get::<_, Option<i64>>(6)?
+                    .is_some_and(|closing| now < closing.saturating_add(DAY_US));
+            if private
+                && ready
+                && row.try_get::<_, bool>(7)?
+                && row.try_get::<_, &[u8]>(2)? == basis.as_bytes()
+            {
+                let safety: i64 = writer
+                    .client
+                    .query_one("SELECT safety_epoch FROM rfc.private_safety_state", &[])
+                    .await?
+                    .try_get(0)?;
+                if row.try_get::<_, Option<i64>>(9)? == Some(safety) {
+                    let generation = GenerationId::new(row.try_get(0)?)
+                        .ok_or("invalid Private Draft generation")?;
+                    crate::draft::promote_private(
+                        &mut writer,
+                        generation,
+                        row.try_get(8)?,
+                        false,
+                        stop,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
             if now < last.saturating_add(DAY_US) {
                 return Ok(());
             }
-            if row.try_get::<_, &str>(5)? == "ready"
-                && row
-                    .try_get::<_, Option<i64>>(6)?
-                    .is_some_and(|closing| now < closing.saturating_add(DAY_US))
-            {
+            if !private && ready {
                 return Ok(());
             }
             if row.try_get::<_, &str>(5)? == "building" {
@@ -440,10 +495,10 @@ pub(super) async fn run(
                     .await?;
             }
         }
-        (new_run(&mut writer, basis, now).await?, true, None)
+        (new_run(&mut writer, basis, now, private).await?, true, None)
     };
     if empty {
-        if reserve(&mut writer.client, limits, true).await? {
+        if reserve(&mut writer.client, limits, true, private).await? {
             let inventory = source::archive_listing(upstream, stop).await?;
             if inventory.is_empty() {
                 return Err("Draft archive inventory contains no entries".into());
@@ -468,7 +523,7 @@ pub(super) async fn run(
         return Ok(());
     }
     if pending.is_none() {
-        pending = start_batch(&mut writer, target, limits, basis).await?;
+        pending = start_batch(&mut writer, target, limits, basis, private).await?;
     }
     if let Some(mut batch) = pending {
         let revisions = batch
@@ -478,7 +533,10 @@ pub(super) async fn run(
             .map(|revision| exact(revision))
             .collect::<Result<Vec<_>>>()?;
         let scope = filenames(&revisions);
-        let spool = staging::Spool::open(batch.started)?;
+        if batch.window.private != private {
+            return Err("Draft checkpoint belongs to a different serving mode".into());
+        }
+        let spool = staging::Spool::open_for(batch.started, private)?;
         let remaining = batch
             .started
             .saturating_add((BATCH_SECONDS as i64) * 1_000_000)
@@ -528,7 +586,7 @@ pub(super) async fn run(
             .await?
             .try_get(0)?,
     )?;
-    finish(writer, target, &opening, limits, upstream, stop).await
+    finish(writer, target, &opening, limits, upstream, stop, private).await
 }
 
 fn check_storage(projected: u64) -> Result<()> {
@@ -560,16 +618,22 @@ async fn finish(
     limits: &DraftArchive,
     upstream: &Upstream,
     stop: &Shutdown,
+    private: bool,
 ) -> Result<()> {
     // A durable denial can arrive while the candidate is still accumulating.
     // Remove its affected batch before recomputing rights at the new epoch.
     let denied = writer
         .client
         .query_opt(
-            "SELECT name || '-' || lpad(revision::text,2,'0') FROM (
+            if private {
+                "SELECT name || '-' || lpad(revision::text,2,'0') FROM rfc.private_draft_approvals
+                 WHERE generation_id=$1 AND (rfc.private_draft_denied(name,revision) &
+                    CASE WHEN representation='metadata' THEN 64 WHEN indexes IS NULL THEN 48 ELSE 56 END)<>0
+                 LIMIT 1"
+            } else {"SELECT name || '-' || lpad(revision::text,2,'0') FROM (
             SELECT name,revision,operations FROM rfc.draft_policy_members WHERE generation_id=$1
             UNION ALL SELECT name,revision,64 FROM rfc.draft_metadata_members WHERE generation_id=$1
-         ) members WHERE (operations & rfc.draft_denied(name,revision))<>0 LIMIT 1",
+         ) members WHERE (operations & rfc.draft_denied(name,revision))<>0 LIMIT 1"},
             &[&target],
         )
         .await?;
@@ -588,7 +652,11 @@ async fn finish(
     let summary = writer
         .client
         .query_one(
-            "SELECT rfc.draft_archive_summary($1)::text,rights_epoch FROM rfc.policy_state",
+            if private {
+                "SELECT rfc.draft_archive_summary($1)::text,safety_epoch FROM rfc.private_safety_state"
+            } else {
+                "SELECT rfc.draft_archive_summary($1)::text,rights_epoch FROM rfc.policy_state"
+            },
             &[&target],
         )
         .await?;
@@ -616,7 +684,7 @@ async fn finish(
             return Ok(());
         }
     }
-    if !reserve(&mut writer.client, limits, true).await? {
+    if !reserve(&mut writer.client, limits, true, private).await? {
         return Ok(());
     }
     let closing = source::archive_listing(upstream, stop).await?;
@@ -729,9 +797,18 @@ async fn verify_page(
     Ok(Some(verified))
 }
 
-pub(super) async fn paused(db: &impl GenericClient) -> Result<bool> {
+pub(super) fn control_table(private: bool) -> &'static str {
+    if private {
+        "rfc.private_draft_archive_control"
+    } else {
+        "rfc.draft_archive_control"
+    }
+}
+
+pub(super) async fn paused(db: &impl GenericClient, private: bool) -> Result<bool> {
+    let table = control_table(private);
     Ok(db
-        .query_one("SELECT paused FROM rfc.draft_archive_control", &[])
+        .query_one(&format!("SELECT paused FROM {table}"), &[])
         .await?
         .try_get(0)?)
 }
@@ -753,7 +830,7 @@ pub(super) async fn reuse(
     else {
         return Ok(None);
     };
-    if super::inspection_denied(db, id).await? || entry.size > source::FILE_LIMIT {
+    if super::inspection_denied(db, id, window.private).await? || entry.size > source::FILE_LIMIT {
         return Ok(None);
     }
     let row = db
@@ -769,6 +846,7 @@ pub(super) async fn reuse(
          JOIN rfc.draft_observations h ON h.identity=p.https_observation AND h.digest=a.digest
          JOIN rfc.draft_observations r ON r.identity=p.rsync_observation AND r.digest=a.digest
          WHERE g.id<>$1 AND g.state IN ('ready','published','retained')
+           AND g.serving_mode=(SELECT serving_mode FROM rfc.draft_generations WHERE id=$1)
            AND w.files->$6=$7::text::jsonb
          ORDER BY run.started_us DESC LIMIT 1",
             &[
@@ -795,8 +873,8 @@ pub(super) async fn reuse(
     observation.observed_us = row.try_get(2)?;
     let tx = db.transaction().await?;
     crate::policy_cli::fence(&tx).await?;
-    if super::inspection_denied(&tx, id).await?
-        || staging::approved(&tx, window, id, format, &observation)
+    if super::inspection_denied(&tx, id, window.private).await?
+        || staging::retention(&tx, window, id, format, &observation)
             .await?
             .is_none()
     {
@@ -821,6 +899,30 @@ pub(crate) async fn status(db: &impl GenericClient) -> Result<Value> {
     let row = db
         .query_one("SELECT rfc.draft_archive_status()::text", &[])
         .await?;
+    Ok(serde_json::from_str(row.try_get(0)?)?)
+}
+
+pub(crate) async fn private_status(db: &impl GenericClient) -> Result<Value> {
+    let row = db.query_one(
+        "WITH latest AS (
+            SELECT g.id,g.state FROM rfc.draft_generations g JOIN rfc.draft_archive_runs r ON r.generation_id=g.id
+            WHERE g.serving_mode='private' ORDER BY r.started_us DESC LIMIT 1
+         )
+         SELECT jsonb_build_object('serving_mode','private','generation_id',lane.generation_id,
+            'publication_sequence',lane.publication_sequence,'paused',control.paused,'budget',control.budget,
+            'candidate_generation_id',latest.id,'candidate_state',latest.state,
+            'backlog',(SELECT count(*) FROM rfc.draft_archive_work WHERE generation_id=latest.id AND outcome IS NULL),
+            'review_items',coalesce((SELECT jsonb_agg(to_jsonb(gap) ORDER BY item) FROM (
+                SELECT item,outcome->>'review_evidence' AS evidence FROM rfc.draft_archive_work w
+                WHERE generation_id=latest.id AND outcome ? 'review_evidence' AND NOT EXISTS (
+                    SELECT FROM rfc.private_draft_archive_reviews r WHERE r.item=w.item
+                      AND encode(r.evidence,'hex')=w.outcome->>'review_evidence'
+                ) ORDER BY item LIMIT 128
+            ) gap),'[]'::jsonb))::text
+         FROM rfc.private_publication_lanes lane CROSS JOIN rfc.private_draft_archive_control control
+         LEFT JOIN latest ON true WHERE lane.corpus='internet_draft'",
+        &[],
+    ).await?;
     Ok(serde_json::from_str(row.try_get(0)?)?)
 }
 

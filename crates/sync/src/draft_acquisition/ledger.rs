@@ -272,6 +272,18 @@ pub(crate) async fn verify_journal(db: &impl GenericClient) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn verify_private_journal(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
+    if journal_directory()?.is_none() {
+        return Err("Private acquisition requires RFC_POLICY_JOURNAL_DIR".into());
+    }
+    tx.query_one(
+        "SELECT pg_catalog.pg_advisory_xact_lock_shared(-4::bigint)",
+        &[],
+    )
+    .await?;
+    verify_journal(tx).await
+}
+
 pub(crate) async fn commit_policy(tx: Transaction<'_>) -> Result<()> {
     let Some(directory) = journal_directory()? else {
         return Ok(tx.commit().await?);

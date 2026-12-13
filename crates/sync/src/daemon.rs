@@ -602,10 +602,18 @@ async fn worker(
     let mut daily = Instant::now() + jitter(schedule.daily);
     let mut hourly = Instant::now() + jitter(schedule.hourly);
     let mut draft = None;
-    if config.ingestion.draft.enabled {
+    let draft_configs = [
+        config
+            .ingestion
+            .draft
+            .enabled
+            .then_some(&config.ingestion.draft),
+        config.ingestion.private_draft.as_ref(),
+    ];
+    if draft_configs.iter().any(Option::is_some) {
         live.draft(DraftWork::Idle);
     }
-    let mut draft_due = Instant::now();
+    let mut draft_due = [Instant::now(); 2];
     while shutdown.check().is_ok() {
         if let Some(scope) = manual.claim() {
             stop_draft(&mut draft).await;
@@ -689,15 +697,20 @@ async fn worker(
                 }
             }
             other => {
+                let now = Instant::now();
+                let due = draft_configs
+                    .iter()
+                    .enumerate()
+                    .filter(|(lane, settings)| settings.is_some() && draft_due[*lane] <= now)
+                    .min_by_key(|(lane, _)| draft_due[*lane]);
                 if matches!(other, Ok(NextJob::Idle | NextJob::Waiting(_)))
-                    && config.ingestion.draft.enabled
-                    && Instant::now() >= draft_due
+                    && let Some((lane, Some(settings))) = due
                     && draft.as_ref().is_none_or(
                         |(_, job): &(Shutdown, tokio::task::JoinHandle<()>)| job.is_finished(),
                     )
                 {
                     stop_draft(&mut draft).await;
-                    let draft_config = config.ingestion.draft.clone();
+                    let draft_config = (*settings).clone();
                     let accepted = config.ingestion.max_accepted_bytes;
                     let upstream = upstream.clone();
                     let live = live.clone();
@@ -707,13 +720,23 @@ async fn worker(
                     draft = Some((
                         stop,
                         tokio::spawn(async move {
-                            let result = crate::draft_acquisition::run(
-                                &draft_config,
-                                &upstream,
-                                &child,
-                                Some(accepted),
-                            )
-                            .await;
+                            let result = if lane == 0 {
+                                crate::draft_acquisition::run(
+                                    &draft_config,
+                                    &upstream,
+                                    &child,
+                                    Some(accepted),
+                                )
+                                .await
+                            } else {
+                                crate::draft_acquisition::run_private(
+                                    &draft_config,
+                                    &upstream,
+                                    &child,
+                                    accepted,
+                                )
+                                .await
+                            };
                             let state = match result {
                                 Ok(()) => DraftWork::Idle,
                                 Err(_) if child.check().is_err() => DraftWork::Preempted,
@@ -727,12 +750,12 @@ async fn worker(
                                 diagnostics::event(
                                     Level::Warn,
                                     "draft_work_deferred",
-                                    || json!({"state": state}),
+                                    || json!({"state":state,"mode":if lane==0{"public"}else{"private"}}),
                                 );
                             }
                         }),
                     ));
-                    draft_due = Instant::now() + Duration::from_secs(30);
+                    draft_due[lane] = Instant::now() + Duration::from_secs(30);
                 }
                 tokio::select! {
                     biased;

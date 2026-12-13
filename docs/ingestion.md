@@ -408,3 +408,17 @@ The closing listing must be less than 24 hours old and rights must still
 match the sealed epoch. Sync schedules the next private refresh at least
 24 hours after the previous start and waits while a fresh candidate is
 ready for review.
+
+The Phase 16 Private worker uses its own `[ingestion.private_draft]` settings,
+archive budget, staging directory, and publication sequence. It requires an
+inspection review reference and a complete archive budget. Its automatic
+promotion requires a closed inventory, classified coverage, byte-verified
+batches, and the current trusted safety epoch. The Public Draft worker runs
+on its own schedule. RFC reconciliation can preempt either Draft worker.
+
+Add `--mode private` to `draft status --json`, `draft archive pause`,
+`draft archive resume`, `draft archive retry`, and `draft archive review-gap`
+to operate on the Private archive. Use
+`draft rollback GENERATION --expect-sequence SEQUENCE --mode private`
+to select a retained Private generation. These commands require the Private
+runtime configuration.
