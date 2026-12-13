@@ -8,6 +8,12 @@ ALTER TABLE rfc.draft_generations ADD CONSTRAINT draft_generations_manifest_form
 DROP INDEX rfc.draft_one_published;
 CREATE UNIQUE INDEX draft_one_published ON rfc.draft_generations (serving_mode) WHERE state='published';
 
+ALTER TABLE rfc.sync_jobs ADD COLUMN serving_mode text NOT NULL DEFAULT 'public'
+    CHECK (serving_mode IN ('public','private'));
+DROP INDEX rfc.one_unfinished_sync_job_per_state;
+CREATE UNIQUE INDEX one_unfinished_sync_job_per_mode_state ON rfc.sync_jobs (serving_mode,state)
+    WHERE state IN ('pending','running');
+
 CREATE FUNCTION rfc.guard_draft_mode() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,rfc,pg_temp AS $$
 BEGIN
