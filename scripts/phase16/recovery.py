@@ -2,6 +2,7 @@
 """Rehearse a paired Schema 23 restore with the independent restriction journal."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -71,6 +72,23 @@ def unpack_pair(archive, destination):
     return info
 
 
+@contextmanager
+def canonical_archive(pair, work):
+    with tempfile.TemporaryFile(dir=work) as archive:
+        with tarfile.open(fileobj=archive, mode="w") as mirror:
+            # The independent backup can use different archive modes. The live
+            # mirror must enforce immutable originals and lock inodes.
+            def restore_mode(member):
+                if member.isfile():
+                    member.mode = 0o444
+                return member
+
+            for path in (pair / "mirror").iterdir():
+                mirror.add(path, arcname=path.name, filter=restore_mode)
+        archive.seek(0)
+        yield archive
+
+
 def journal_file(stack, name):
     command = stack.command("run", "--rm", "--no-deps", "-T", "--entrypoint", "cat", POLICY,
                             f"/rfc-policy-journal/{name}.json")
@@ -90,12 +108,8 @@ def start_pair_database(stack, pair):
     admin = ("--profile", "tools", "run", "--rm", "--no-deps", "-T", "volume-admin")
     stack.run(*admin, timeout=40)
     stack.run("up", "-d", "--wait", "postgres", timeout=135)
-    with tempfile.TemporaryFile(dir=stack.work) as archive:
-        with tarfile.open(fileobj=archive, mode="w") as mirror:
-            for path in (pair / "mirror").iterdir():
-                mirror.add(path, arcname=path.name)
-        archive.seek(0)
-        subprocess.run(stack.command(*admin, "tar -xf - -C /mirror; chown -R 10002:10002 /mirror"),
+    with canonical_archive(pair, stack.work) as archive:
+        subprocess.run(stack.command(*admin, "tar -xf - -C /mirror; chown -R 10002:10002 /mirror; sync"),
                        env=stack.env, stdin=archive, check=True, timeout=60)
     stack.restore(pair / "corpus.dump")
     stack.sql("-f", "/migrations/restore-drafts.sql")
@@ -217,14 +231,11 @@ class MinikubeRecovery(MinikubeDeployment):
                             "--if-exists", "--exit-on-error", "-U", "postgres", "-d", "rfc"],
                            stdin=archive, check=True, timeout=75)
         self.database("-f", "/migrations/restore-drafts.sql")
-        with tempfile.TemporaryFile(dir=self.work) as archive:
-            with tarfile.open(fileobj=archive, mode="w") as mirror:
-                for path in (pair / "mirror").iterdir():
-                    mirror.add(path, arcname=path.name)
-            archive.seek(0)
+        with canonical_archive(pair, self.work) as archive:
             subprocess.run([*self.docker, "exec", "-i", "--user", "0", self.node, "tar",
                             "-xf", "-", "-C", f"{self.node_work}/mirror"], stdin=archive, check=True, timeout=75)
         self.node_command("chown", "-R", "10002:10002", f"{self.node_work}/mirror")
+        self.node_command("sync")
         self.operators()
         verify_journal(history, self.control, self.state, self.copy_journal, head=head, pending=pending)
         self.projections(initialize=False)
