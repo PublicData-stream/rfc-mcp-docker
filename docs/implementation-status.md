@@ -4021,3 +4021,15 @@ backend mTLS, all three credential mechanisms, revocation, and rejection of
 invalid forwarding metadata and unauthorized backend TLS peers. Full proxy
 and deployment verification remain activation gates.
 [Private ingress contract](private-ingress.md)
+
+### Phase 16 HTTP edge checkpoint
+
+The Public, Private-only, and dual-mode Compose models rendered with separate
+edge listeners and mode-specific networks. OxiBelt strict data-plane 0.10.0
+at `sha256:fcdbb89f35bf64b960ed3b11c3f218535d26577bee4ddc625a082e3138bb2d6d`
+terminated the disposable Private TLS connections. The loopback probe passed
+client-certificate verification and allowlist revocation, bearer forwarding
+with forged context removed, and OIDC discovery, authorization, and revocation.
+Phase 0 Compose passed on the isolated rootless Docker engine with the native
+AMD64 candidate images. Full Private deployment and recovery qualification
+remain activation gates.

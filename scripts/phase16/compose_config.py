@@ -29,8 +29,10 @@ def verify_private(services):
     assert "RFC_SYNC_SERVE_KEY_FILE" not in private["environment"]
     assert "private_notify" in services["rfc-mcp-docker-sync"]["networks"]
     assert "private_db_read" in services["postgres"]["networks"]
-    assert "private_db_read" not in services["oxibelt"]["networks"]
-    assert "private_notify" not in services["oxibelt"]["networks"]
+    edge = services["oxibelt-private"]
+    assert set(edge["networks"]) == {"edge_frontend", "private_ingress"}
+    assert edge["networks"]["private_ingress"]["ipv4_address"] == "172.30.71.3"
+    assert [port["target"] for port in edge["ports"]] == [8443]
 
 
 if __name__ == "__main__":
@@ -40,10 +42,10 @@ if __name__ == "__main__":
     verify_private(private)
     assert "rfc-mcp-docker-serve" not in private
     assert "db_read" not in private["postgres"]["networks"]
-    assert set(private["oxibelt"]["networks"]) == {"edge_frontend", "private_ingress"}
-    assert [port["target"] for port in private["oxibelt"]["ports"]] == [9443]
+    assert "oxibelt" not in private
     dual = load("deploy/compose.dual.env.example", "compose.yml", "deploy/compose.private.yml", "deploy/compose.dual-edge.yml")
     verify_private(dual)
     assert dual["rfc-mcp-docker-serve"] == public["rfc-mcp-docker-serve"]
-    assert {port["target"] for port in dual["oxibelt"]["ports"]} == {8443, 9443}
+    assert [port["target"] for port in dual["oxibelt"]["ports"]] == [8443]
+    assert set(dual["oxibelt"]["networks"]) == {"public_edge_frontend", "public_ingress"}
     print("Public, private-only and dual-mode Compose routing, mounts and credentials passed")

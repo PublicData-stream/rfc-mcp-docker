@@ -1,0 +1,74 @@
+[runtime]
+linux_only = true
+read_only_rootfs_compatible = true
+memory_only_state = true
+unprivileged_mode = true
+
+[runtime.accept]
+workers = 1
+
+[runtime.hardening.seccomp]
+expectation = "required"
+
+[listeners]
+https_bind = "0.0.0.0:8443"
+http1 = true
+http2 = true
+http3 = false
+
+[tls]
+cert_chain = "fullchain.pem"
+private_key = "privkey.pem"
+
+ssl_early_data = "off"
+
+[tls.resumption]
+mode = "off"
+
+[tls.client_auth]
+mode = "off"
+
+[cache]
+enabled = false
+
+[proxy.forwarded_headers]
+mode = "overwrite"
+client_ip_source = "direct_peer"
+
+[[upstreams]]
+name = "private-mcp"
+origin = "http://172.30.71.2:8780"
+preserve_host = true
+max_http_version = "h1"
+connect_timeout_ms = 3000
+request_timeout_ms = 20000
+
+[[routes]]
+name = "private-mcp"
+hosts = ["rfc-private.example.invalid"]
+path_prefix = "/mcp"
+upstream = "private-mcp"
+
+[routes.client_certificate_forwarding]
+header = "client-cert"
+format = "rfc9440"
+
+[routes.actions.request_headers]
+remove = ["x_forwarded_proto", "x_real_ip", "x_rfc_mcp_client_cert_verified"]
+
+[[routes.actions.request_headers.set]]
+name = "x-rfc-mcp-client-cert-verified"
+value = "none"
+
+[[routes]]
+name = "private-oidc-discovery"
+hosts = ["rfc-private.example.invalid"]
+path_prefix = "/.well-known/oauth-protected-resource/mcp"
+upstream = "private-mcp"
+
+[routes.actions.request_headers]
+remove = ["x_forwarded_proto", "x_real_ip", "x_rfc_mcp_client_cert_verified"]
+
+[[routes.actions.request_headers.set]]
+name = "x-rfc-mcp-client-cert-verified"
+value = "none"

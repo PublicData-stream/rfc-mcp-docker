@@ -35,14 +35,15 @@ def encode(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def certificate(root, name, ca, ca_key, *, server):
+def certificate(root, name, ca, ca_key, *, server, dns=None):
     key, csr, cert = (root / f"{name}.{suffix}" for suffix in ("key", "csr", "crt"))
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
             "-keyout", key, "-out", csr)
     common = ("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
               "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
+    san = f"DNS:{dns}" if dns else "IP:127.0.0.1"
     extensions = private_file(root / f"{name}.ext", common + (
-        "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
+        f"subjectAltName={san}\nextendedKeyUsage=serverAuth\n"
         if server else "extendedKeyUsage=clientAuth\n"))
     openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
             "-CAcreateserial", "-days", "1", "-extfile", extensions, "-out", cert)

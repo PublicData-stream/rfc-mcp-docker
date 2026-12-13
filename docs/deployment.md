@@ -3,7 +3,7 @@
 The production profile runs one serve, one sync, one feed, and PostgreSQL 19. It requires a qualified Linux Docker host, an existing HTTPS reverse proxy, and a dedicated Docker ingress network shared with that proxy. Follow the [deployment prerequisites](deployment-prerequisites.md).
 
 See [Private MCP with OxiBelt](private-serving.md) for the private-only and
-dual-mode overlays, end-to-end Private TLS, and separate Serve credentials.
+dual-mode overlays, Private HTTPS termination, and separate Serve credentials.
 
 ## Provision
 

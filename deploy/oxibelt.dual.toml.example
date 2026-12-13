@@ -37,16 +37,3 @@ name = "public-mcp"
 hosts = ["rfc.example.invalid"]
 path_prefix = "/mcp"
 upstream = "public-mcp"
-
-[[stream_listeners]]
-name = "private-mcp"
-network = "tcp"
-bind = "0.0.0.0:9443"
-connect_timeout_ms = 3000
-idle_timeout_ms = 75000
-proxy_protocol_egress = "off"
-
-[[stream_listeners.sni_rules]]
-name = "private-mcp-host"
-server_names = ["rfc-private.example.invalid"]
-target = "172.30.71.2:8780"
