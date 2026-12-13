@@ -111,7 +111,13 @@ def start_profile(stack, source, mixed):
         token = None
     wait(lambda: snapshot(stack)["rfc_count"] == RFC_COUNT, "the successful 10,000-RFC publication", timeout=1800)
     stack.sql("-c", "ANALYZE")
-    return token
+    identity = stack.sql("-c", """
+        SELECT encode(sha256(convert_to(string_agg(d.rfc_id || ':' || encode(v.txt_digest, 'hex'),
+            E'\n' ORDER BY d.rfc_id), 'UTF8')), 'hex')
+        FROM rfc.active_generation a JOIN rfc.generation_documents d ON d.generation_id=a.generation_id
+        JOIN rfc.document_versions v ON v.identity=d.document_version
+    """)
+    return token, identity
 
 
 def measure(stack, source, mixed, token):
@@ -196,6 +202,8 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     profiles = {}
+    corpus_identity = None
+    report = {"rfc_count": RFC_COUNT, "window_seconds": WINDOW, "profiles": profiles}
     with tempfile.TemporaryDirectory(prefix="rfc-phase16-capacity-", dir="/tmp") as work:
         for profile in ("rfc_only", "mixed"):
             root = Path(work) / profile
@@ -204,11 +212,16 @@ def main():
                           args.proxy_image) as stack:
                 mixed = profile == "mixed"
                 source = root / "seed/source"
-                token = start_profile(stack, source, mixed)
+                print(f"Preparing the {profile} capacity corpus", flush=True)
+                token, identity = start_profile(stack, source, mixed)
+                assert len(identity) == 64 and (corpus_identity is None or corpus_identity == identity)
+                corpus_identity = identity
+                report["rfc_originals_sha256"] = identity
                 profiles[profile] = measure(stack, source, mixed, token)
+                args.evidence.write_text(json.dumps(report, indent=2) + "\n")
     gates = evaluate(profiles)
-    args.evidence.write_text(json.dumps({"rfc_count": RFC_COUNT, "window_seconds": WINDOW,
-                                        "profiles": profiles, "gates": gates}, indent=2) + "\n")
+    report["gates"] = gates
+    args.evidence.write_text(json.dumps(report, indent=2) + "\n")
     if not gates["passed"]:
         raise SystemExit(f"Phase 16 capacity conditions unmet. Measured results are in {args.evidence}")
 
