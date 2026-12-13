@@ -2,6 +2,7 @@
 """Compare the maintained Public edge with and without Private backfill."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -123,9 +124,8 @@ def start_profile(stack, source, mixed):
     return token, identity
 
 
-def measure(stack, source, mixed, token):
+def measure(stack, source, mixed, token, entries, write_report):
     benchmark.SECONDS = WINDOW
-    entries = {}
     if token is not None:
         token_file = private_file(stack.keys / "load-token", token)
         stack.key_ownership("chown 10004:10004 /keys/load-token")
@@ -139,7 +139,8 @@ def measure(stack, source, mixed, token):
         role = "oxibelt-private" if private else "oxibelt"
         authority = NAME if private else PUBLIC_NAME
         options = ["-e", f"RFC_CAPACITY_EDGE={role}", "-e", f"RFC_CAPACITY_AUTHORITY={authority}",
-                   "-e", f"RFC_CAPACITY_TLS_NAME={authority}", "-e", f"RFC_CAPACITY_WORKLOAD={json.dumps(WORKLOAD)}"]
+                   "-e", f"RFC_CAPACITY_TLS_NAME={authority}", "-e", f"RFC_CAPACITY_WORKLOAD={json.dumps(WORKLOAD)}",
+                   "-e", "RFC_CAPACITY_REPORT_EDGE_ERRORS=1"]
         if private:
             options += ["-e", "RFC_CAPACITY_TOKEN_FILE=/capacity-token",
                         "-v", f"{token_file}:/capacity-token:ro"]
@@ -159,14 +160,15 @@ def measure(stack, source, mixed, token):
         entry = {
             "rfc": benchmark.statistics(records, WINDOW, WORKLOAD),
             "private_draft_successes": sum(tool.startswith("draft_") and result == "ok" for tool, result, *_ in records),
+            "edge_errors": [record[:2] for record in records if record[1].startswith("HTTP 5")],
             "before": before, "after": after, "samples": samples, "idle": idle,
             "free_fraction": disk_reserve(stack),
             "cpu_usec": {service: stopped_cpu[service] - value for service, value in started_cpu.items()},
             "wal_bytes": int(stack.sql("-c", f"SELECT pg_wal_lsn_diff('{after['wal_lsn']}','{before['wal_lsn']}')")),
         }
         entries[count] = entry
+        write_report()
         print(f"Capacity profile {'mixed' if mixed else 'RFC-only'} finished at {count} RFC clients", flush=True)
-    return entries
 
 
 def error_rate(row):
@@ -193,8 +195,10 @@ def evaluate(profiles):
     fresh = all(tier["after"]["rfc_freshness_seconds"] is not None and
                 tier["after"]["rfc_freshness_seconds"] <= RFC_FRESHNESS_SECONDS for tier in samples)
     space = all(value >= 0.25 for tier in samples for value in tier["free_fraction"].values())
+    edge_available = all(not tier["edge_errors"] for tier in samples)
     return {"tool_gates": tools, "active_backfill": real_backfill, "rfc_freshness": fresh, "disk_reserve": space,
-            "passed": real_backfill and fresh and space and all(row["passed"] for row in tools.values())}
+            "edge_available": edge_available,
+            "passed": real_backfill and fresh and space and edge_available and all(row["passed"] for row in tools.values())}
 
 
 def main():
@@ -216,12 +220,18 @@ def main():
     profiles = {}
     corpus_identity = None
     workload = [[name, parameters] for name, parameters in WORKLOAD]
+    proxy_config = hashlib.sha256((ROOT / "deploy/oxibelt.dual.toml.example").read_bytes()).hexdigest()
     report = {"rfc_count": RFC_COUNT, "window_seconds": WINDOW, "image_ids": identities,
-              "workload": workload, "profiles": profiles}
+              "public_edge_config_sha256": proxy_config, "workload": workload, "profiles": profiles}
+
+    def write_report():
+        args.evidence.write_text(json.dumps(report, indent=2) + "\n")
+
     if args.baseline_evidence is not None:
         baseline = json.loads(args.baseline_evidence.read_text())
         assert baseline["rfc_count"] == RFC_COUNT and baseline["window_seconds"] == WINDOW
         assert baseline["image_ids"] == identities and baseline["workload"] == workload
+        assert baseline["public_edge_config_sha256"] == proxy_config
         assert set(baseline["profiles"]) == {"rfc_only"}
         tiers = {int(clients): measurements for clients, measurements in baseline["profiles"]["rfc_only"].items()}
         assert set(tiers) == set(benchmark.CONCURRENCY)
@@ -242,11 +252,11 @@ def main():
                 assert len(identity) == 64 and (corpus_identity is None or corpus_identity == identity)
                 corpus_identity = identity
                 report["rfc_originals_sha256"] = identity
-                profiles[profile] = measure(stack, source, mixed, token)
-                args.evidence.write_text(json.dumps(report, indent=2) + "\n")
+                profiles[profile] = {}
+                measure(stack, source, mixed, token, profiles[profile], write_report)
     gates = evaluate(profiles)
     report["gates"] = gates
-    args.evidence.write_text(json.dumps(report, indent=2) + "\n")
+    write_report()
     if not gates["passed"]:
         raise SystemExit(f"Phase 16 capacity conditions unmet. Measured results are in {args.evidence}")
 

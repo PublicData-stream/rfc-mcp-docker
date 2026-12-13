@@ -60,7 +60,7 @@ class Connection(http.client.HTTPSConnection):
 
 
 def exchange(address, port, context, name, arguments, *, report_unavailable=False,
-             authority="rfc.test", tls_name="localhost", token=None):
+             authority="rfc.test", tls_name="localhost", token=None, report_edge_errors=False):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": name, "arguments": arguments, "_meta": {
             PREFIX + "protocolVersion": VERSION,
@@ -88,6 +88,8 @@ def exchange(address, port, context, name, arguments, *, report_unavailable=Fals
     elapsed = time.monotonic() - started
     if status == 429:
         return [name, "HTTP 429", elapsed, 0]
+    if report_edge_errors and 500 <= status < 600:
+        return [name, f"HTTP {status}", elapsed, 0]
     assert status == 200, (name, status, payload[:240])
     result = json.loads(payload)
     assert result["id"] == 1 and result["result"]["resultType"] == "complete", result
@@ -112,6 +114,7 @@ def main():
     tls_name = os.environ.get("RFC_CAPACITY_TLS_NAME", "localhost")
     token_path = os.environ.get("RFC_CAPACITY_TOKEN_FILE")
     token = Path(token_path).read_text().strip() if token_path else None
+    report_edge_errors = os.environ.get("RFC_CAPACITY_REPORT_EDGE_ERRORS") == "1"
     context = ssl.create_default_context(cafile="/capacity-ca.crt")
     gate = Path("/capacity-gate/go")
     print("ready", flush=True)
@@ -139,7 +142,7 @@ def main():
             else:
                 record = exchange(address, 8443, context, *workload[index % len(workload)],
                                   report_unavailable=mode == "draft-comparison", authority=authority,
-                                  tls_name=tls_name, token=token)
+                                  tls_name=tls_name, token=token, report_edge_errors=report_edge_errors)
             if tick >= started + warmup:
                 records.append(record)
             index += 1
