@@ -4042,3 +4042,12 @@ The repair applies at fresh and repeated migration and on existing Schema 23
 maintenance startup. The Schema 23 storage probe passed the exact Sync
 insert, rejected mode updates and reader inserts, and reconciled the missing
 grant on repeat migration.
+
+The pinned OxiBelt proxy reconstructs a single `X-Forwarded-For` field.
+A loopback capture showed that `X-Real-IP` is passed through. The dual
+Public overlay and Private Serve now use the reconstructed forwarding field.
+The Rust workspace and all-feature gates, the 258-case Public HTTP smoke,
+and the Private address-accounting regression passed after the change.
+The Private-only Compose replay passed on rootful and rootless Docker,
+including publication, notifications, byte-exact reads, direct backend
+access denial, and revocation for all three application credentials.

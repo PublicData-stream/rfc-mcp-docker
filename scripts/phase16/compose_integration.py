@@ -285,6 +285,39 @@ else:
             "-B", "-c", probe, self.private_backend, NAME,
         ], env={**os.environ, "FIXTURE_TOKEN": token})
 
+    def deny_bad_proxy_context(self, token):
+        proxy = self.capture("ps", "-q", "oxibelt-private")
+        probe = """
+import http.client
+import os
+import sys
+
+for context in (
+    [("X-Forwarded-Proto", "https")],
+    [("X-Forwarded-Proto", "https"), ("X-RFC-MCP-Client-Cert-Verified", "verified")],
+    [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http"),
+     ("X-RFC-MCP-Client-Cert-Verified", "none")],
+):
+    backend = http.client.HTTPConnection(sys.argv[1], 8780, timeout=5)
+    try:
+        backend.putrequest("POST", "/mcp", skip_host=True)
+        backend.putheader("Host", sys.argv[2])
+        backend.putheader("Authorization", "Bearer " + os.environ["FIXTURE_TOKEN"])
+        for name, value in context:
+            backend.putheader(name, value)
+        backend.endheaders()
+        response = backend.getresponse()
+        assert response.status == 401, response.status
+    finally:
+        backend.close()
+"""
+        phase7.phase0.run([
+            *self.docker, "run", "--rm", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--network", f"container:{proxy}",
+            "--env", "FIXTURE_TOKEN", "--entrypoint", "python3", f"{self.prefix}-fixtures",
+            "-B", "-c", probe, self.private_backend, NAME,
+        ], env={**os.environ, "FIXTURE_TOKEN": token})
+
     def close(self):
         try:
             self.run("stop", phase7.SYNC, PRIVATE_SERVE, *((phase7.SERVE,) if self.mode == "dual" else ()), timeout=40)
@@ -372,6 +405,17 @@ def qualify(stack):
         assert request(public_port, stack.edge_ca, hostname=PUBLIC_NAME, host=NAME)[0] == 404
         assert request(private_port, stack.edge_ca, client=stack.client, host=PUBLIC_NAME)[0] == 404
         assert stack.sql("-c", "SET ROLE rfc_serve; SELECT count(*) FROM rfc_public_read.draft_public_revisions") == "0"
+        public = {"hostname": PUBLIC_NAME, "host": PUBLIC_NAME}
+        private = {"client": stack.client}
+        _, public_page = tool(stack, "oxibelt", "list", {"limit": 1}, **public)
+        _, private_page = tool(stack, "oxibelt-private", "list", {"limit": 1}, **private)
+        for service, foreign, authentication in (
+            ("oxibelt", private_page, public), ("oxibelt-private", public_page, private),
+        ):
+            cursor = foreign["structuredContent"]["next_cursor"]
+            assert cursor
+            _, denied = tool(stack, service, "list", {"limit": 1, "cursor": cursor}, **authentication)
+            assert denied.get("isError"), denied
     else:
         assert stack.sql("-c", "SELECT publication_sequence FROM rfc.active_generation") == "0"
     stack.write_registry(stack.registry, [])
@@ -383,6 +427,7 @@ def qualify(stack):
     assert request(private_port, stack.edge_ca, headers=headers)[0] == 401
     assert request(private_port, stack.edge_ca, token=token, headers=headers)[0] == 200
     stack.deny_direct_backend(token)
+    stack.deny_bad_proxy_context(token)
     stack.write_registry(stack.private_auth / "credentials.json", [])
     assert request(private_port, stack.edge_ca, token=token)[0] == 401
 
