@@ -3,6 +3,7 @@
 
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -45,16 +46,21 @@ BYTE_SEARCH = (
 
 
 class Connection(http.client.HTTPSConnection):
+    def __init__(self, *args, tls_name="localhost", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tls_name = tls_name
+
     def connect(self):
         raw = socket.create_connection((self.host, self.port), self.timeout)
         try:
-            self.sock = self._context.wrap_socket(raw, server_hostname="localhost")
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.tls_name)
         except BaseException:
             raw.close()
             raise
 
 
-def exchange(address, port, context, name, arguments, *, report_unavailable=False):
+def exchange(address, port, context, name, arguments, *, report_unavailable=False,
+             authority="rfc.test", tls_name="localhost", token=None):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": name, "arguments": arguments, "_meta": {
             PREFIX + "protocolVersion": VERSION,
@@ -62,11 +68,13 @@ def exchange(address, port, context, name, arguments, *, report_unavailable=Fals
             PREFIX + "clientCapabilities": {},
         },
     }}
-    headers = {"Host": "rfc.test", "Accept": "application/json, text/event-stream",
+    headers = {"Host": authority, "Accept": "application/json, text/event-stream",
                "Content-Type": "application/json", "Mcp-Method": "tools/call",
                "Mcp-Name": name, "MCP-Protocol-Version": VERSION}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
     started = time.monotonic()
-    connection = Connection(address, port, context=context, timeout=18)
+    connection = Connection(address, port, context=context, timeout=18, tls_name=tls_name)
     try:
         connection.request("POST", "/mcp", json.dumps(body), headers)
         response = connection.getresponse()
@@ -97,6 +105,13 @@ def main():
     index, duration = map(int, sys.argv[1:3])
     draft = sys.argv[3] if len(sys.argv) > 3 else None
     workload = (("draft_get", {"id": draft}), ("draft_list", {"series": draft[:-3]})) if draft else MIX
+    if not draft and "RFC_CAPACITY_WORKLOAD" in os.environ:
+        workload = json.loads(os.environ["RFC_CAPACITY_WORKLOAD"])
+    address = os.environ.get("RFC_CAPACITY_EDGE", "test-proxy")
+    authority = os.environ.get("RFC_CAPACITY_AUTHORITY", "rfc.test")
+    tls_name = os.environ.get("RFC_CAPACITY_TLS_NAME", "localhost")
+    token_path = os.environ.get("RFC_CAPACITY_TOKEN_FILE")
+    token = Path(token_path).read_text().strip() if token_path else None
     context = ssl.create_default_context(cafile="/capacity-ca.crt")
     gate = Path("/capacity-gate/go")
     print("ready", flush=True)
@@ -107,7 +122,7 @@ def main():
     mode = gate.read_text().strip()
     assert mode in {"mixed", "admission", "comparison", "search", "byte-search", "draft-comparison"}
     if mode == "admission":
-        records = [exchange("test-proxy", 8443, context, *MIX[1])]
+        records = [exchange(address, 8443, context, *MIX[1], authority=authority, tls_name=tls_name, token=token)]
     else:
         records = []
         started = time.monotonic()
@@ -117,12 +132,14 @@ def main():
             if mode in {"search", "byte-search"}:
                 workload = BYTE_SEARCH if mode == "byte-search" else SEARCH
                 label, arguments = workload[index % len(workload)]
-                record = exchange("test-proxy", 8443, context, "search", {"limit": 20, **arguments},
-                                  report_unavailable=mode == "byte-search")
+                record = exchange(address, 8443, context, "search", {"limit": 20, **arguments},
+                                  report_unavailable=mode == "byte-search", authority=authority,
+                                  tls_name=tls_name, token=token)
                 record[0] = label
             else:
-                record = exchange("test-proxy", 8443, context, *workload[index % len(workload)],
-                                  report_unavailable=mode == "draft-comparison")
+                record = exchange(address, 8443, context, *workload[index % len(workload)],
+                                  report_unavailable=mode == "draft-comparison", authority=authority,
+                                  tls_name=tls_name, token=token)
             if tick >= started + warmup:
                 records.append(record)
             index += 1

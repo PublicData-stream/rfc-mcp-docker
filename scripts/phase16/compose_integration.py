@@ -238,19 +238,19 @@ class Deployment(phase7.Deployment):
         temporary.replace(path)
         self.key_ownership(f"chown 10001:10001 /keys/application/{path.name}")
 
-    def start_data(self):
+    def start_data(self, *, publication_timeout=WAIT_SECONDS):
         self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin", timeout=45)
         self.run("up", "-d", "--wait", "postgres", timeout=180)
         self.run("run", "--rm", "--no-deps", "sync-rights-preflight", "policy", "init-ledger", timeout=45)
         self.run("up", "-d", "--wait", "--wait-timeout", "90", timeout=120)
-        self.wait_published()
+        self.wait_published(timeout=publication_timeout)
 
-    def wait_published(self):
+    def wait_published(self, *, timeout=WAIT_SECONDS):
         wait(lambda: self.sql("-c", "SELECT count(*) FROM rfc.private_publication_lanes "
-                             "WHERE publication_sequence > 0") == "2", "Private RFC and Draft publication")
+                             "WHERE publication_sequence > 0") == "2", "Private RFC and Draft publication", timeout)
         if self.mode == "dual":
             wait(lambda: int(self.sql("-c", "SELECT publication_sequence FROM rfc.active_generation")) > 0,
-                 "Public RFC publication")
+                 "Public RFC publication", timeout)
 
     def edge_port(self, service):
         return int(self.capture("port", service, "8443").rsplit(":", 1)[1])

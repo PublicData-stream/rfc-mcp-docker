@@ -148,14 +148,14 @@ def measure(stack, work, revision, driver, *, capacity, backfill=False):
     return profiles
 
 
-def prepare_archive(source, retained):
+def prepare_archive(source, retained, *, revision_count=48):
     tracker_path = source / "draft-tracker.json"
     tracker = json.loads(tracker_path.read_text())
     for directory in ("draft-https", "draft-rsync"):
         for path in (source / directory).iterdir():
             if not path.name.startswith(retained + "."):
                 path.unlink()
-    for index in range(2, 50):
+    for index in range(2, 2 + revision_count):
         revision = f"draft-test-benchmark-series-{index:03d}-00"
         uri = f"/api/v1/doc/document/{100+index}/"
         tracker["document"].append({"id":100+index, "name":revision[:-3], "rev":"00", "resource_uri":uri})

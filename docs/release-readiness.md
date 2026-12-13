@@ -220,13 +220,24 @@ sample establishes evidence for that run or sample.
 [Paired backup and restore](publication.md#backup-and-restore) ·
 [Exact-commit CI and signed release procedure](ghcr-release.md)
 
-## Phase 16 storage and ingress fixtures
+## Phase 16 qualification
 
-The Schema 22 SQL probe checks fresh and populated migrations, the scoped
-database logins, and the disabled Private RFC lane. The native runtime
-probe also exercises synthetic Private RFC publication and restriction
-ledger recovery. The Private ingress probe exercises the three TLS-backed
-authentication mechanisms with a test-only MCP listener. These fixtures
-provide local and CI component evidence. Private-only and mixed-mode release
-qualification requires the complete corpus-serving workflow and the RFC
-latency gate. [Implementation status](implementation-status.md#phase-16-schema-22-integration-checkpoint)
+Use the Schema 23 storage probe for fresh and populated migration and scoped
+roles. The native runtime and ingress probes cover the worker, restriction
+journal, authentication methods, and the OxiBelt HTTP header contract.
+Run the deployment gates on the same candidate application images before
+removing the production Private Mode guards.
+
+| Gate | Runner and evidence |
+| --- | --- |
+| Private-only and mixed deployment | `scripts/phase16/compose_integration.py --mode private` and `--mode dual` on rootful and rootless Docker. Verify publishes, notification delivery, byte-exact reads, proxy identity, direct access denial, bearer and OIDC without certificates, and revocation. |
+| Kubernetes | `scripts/phase16/minikube.py` in both modes on Minikube with Calico. Verify the backend mTLS connection, isolated ingress, scopes, and pod replacement. [Minikube setup](private-serving.md#disposable-minikube-rehearsal) |
+| Paired recovery | `scripts/phase16/recovery.py` in Compose and with `--minikube-profile` for Kubernetes. Verify a Maintenance backup, fresh destination storage, and trusted journal replay before reopening ingress. |
+| RFC serving during Private backfill | `scripts/phase16/capacity_gate.py --evidence /tmp/phase16-capacity.json`. Compare the same 10,000 synthetic RFCs and 60-second request windows on the maintained Public edge. The 1- and 16-client acceptance tiers require each RFC tool's p95 to stay at or below 110% of baseline with zero increase in errors. Measure 4 and 32 clients, prove live Private archive progress and RFC freshness, and preserve at least 25% disk headroom. |
+
+Supply the candidate image prefix and the intended Docker context to these
+runners. They use an isolated synthetic upstream and the existing fixture Sync
+build. The capacity runner accelerates the synthetic RFC transport; official
+acquisition retains its one-second pacing. Retain the pinned image identities,
+environment, observed outcomes, and any remaining blockers in the
+[implementation status](implementation-status.md#phase-16-schema-22-integration-checkpoint).

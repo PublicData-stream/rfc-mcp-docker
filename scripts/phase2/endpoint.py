@@ -66,6 +66,9 @@ class Https(BaseHTTPRequestHandler):
                 return self.status(429, {"Retry-After": "2"})
             if not path.is_file():
                 return self.status(404)
+            delay = ROOT / "draft-artifact-delay"
+            if delay.is_file():
+                time.sleep(float(delay.read_text()))
             return self.response(path.read_bytes(), "text/plain" if path.suffix == ".txt" else "application/xml")
         resource = url.path.split("/")[-2]
         query = parse_qs(url.query)

@@ -71,7 +71,7 @@ def sample(stack, *, include_companions=True):
             "db_readers": readers, "sync_pending": pending, "sync_running": running}
 
 
-def clients(stack, work, count, mode, *, draft_revision=None, on_start=None):
+def clients(stack, work, count, mode, *, draft_revision=None, on_start=None, edge=None):
     with tempfile.TemporaryDirectory(prefix="capacity-gate-", dir=work) as gate_dir:
         gate = Path(gate_dir)
         gate.chmod(0o755)
@@ -82,12 +82,14 @@ def clients(stack, work, count, mode, *, draft_revision=None, on_start=None):
             total = count + int(draft_revision is not None)
             for index in range(total):
                 name = f"{stack.name}-load-{index}"
+                network, ca, options = (edge(index == count) if edge else
+                                        (f"{stack.name}_test_edge", stack.ca, ()))
                 command = [*stack.docker, "run", *phase7.phase0.local_image_args(), "--rm", "--name", name,
-                           "--network", f"{stack.name}_test_edge", "--read-only",
+                           "--network", network, "--read-only", *options,
                            "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                            "--pids-limit", "16", "--entrypoint", "python3",
                            "-v", f"{HERE / 'load_client.py'}:/client.py:ro",
-                           "-v", f"{stack.ca}:/capacity-ca.crt:ro", "-v", f"{gate}:/capacity-gate:ro",
+                           "-v", f"{ca}:/capacity-ca.crt:ro", "-v", f"{gate}:/capacity-gate:ro",
                            f"{stack.prefix}-fixtures", "-B", "/client.py", str(index), str(SECONDS)]
                 if index == count:
                     command.append(draft_revision)
