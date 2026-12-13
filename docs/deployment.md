@@ -5,7 +5,9 @@ The production profile runs one serve, one sync, one feed, and PostgreSQL 19. It
 See [Private MCP with OxiBelt](private-serving.md) for the private-only and
 dual-mode overlays, Private HTTPS termination, and separate Serve credentials. Existing Schema 23
 installations must run the updated maintenance image before starting the
-updated Sync image so the scheduler's scoped column grant is applied.
+updated Sync image so the scheduler's scoped column grant is applied. The
+dual OxiBelt overlay uses its overwritten single `X-Forwarded-For` value
+for Public admission accounting.
 
 ## Provision
 

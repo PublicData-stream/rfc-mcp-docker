@@ -169,6 +169,15 @@ class Deployment(phase7.Deployment):
             compose.extend(("-f", str(path)))
         return [*compose, *phase7.phase0.compose_args(*args)]
 
+    def use_preloaded_postgres(self, image):
+        pinned = next(line.split("@", 1)[1] for line in (ROOT / "compose.yml").read_text().splitlines()
+                      if "image: docker.io/library/postgres:" in line)
+        actual = phase7.phase0.capture([*self.docker, "image", "inspect", "--format", "{{.Id}}", image])
+        assert actual == pinned, "preloaded PostgreSQL differs from the pinned image"
+        overlay = self.work / "preloaded-postgres.json"
+        overlay.write_text(json.dumps({"services": {"postgres": {"image": image}}}))
+        self.files.append(overlay)
+
     def configure_upstream(self, seed):
         driver = self.work / "fixture-sync"
         copy_from(self.docker, f"{self.prefix}-control-fixture", "/rfc-phase6-sync", driver)
@@ -289,7 +298,7 @@ else:
                 paths = "/keys/application /keys/journal /keys/private-edge"
                 if self.mode == "dual":
                     paths += " /keys/public-edge"
-                self.key_ownership("chown -R 0:0 " + paths)
+                self.key_ownership('owner=$(stat -c "%u:%g" /keys); chown -R "$owner" ' + paths)
 
 
 def replacement(path, content):
@@ -338,7 +347,7 @@ def assert_original(result, expected):
 
 def qualify(stack):
     stack.start_data()
-    assert stack.storage_schema_version() == 23
+    assert stack.sql("-c", "SELECT max(version) FROM rfc.schema_migrations") == "23"
     private_port = stack.edge_port("oxibelt-private")
     assert request(private_port, stack.edge_ca, client=stack.unapproved)[0] == 401
     for identity in (None, stack.untrusted):
@@ -358,7 +367,8 @@ def qualify(stack):
     assert stack.sql("-c", "SET ROLE rfc_serve_private; SELECT count(*) FROM rfc_private_read.draft_artifacts") == "1"
     if stack.mode == "dual":
         public_port = stack.edge_port("oxibelt")
-        assert request(public_port, stack.edge_ca, hostname=PUBLIC_NAME, host=PUBLIC_NAME)[0] == 200
+        status, _, body = request(public_port, stack.edge_ca, hostname=PUBLIC_NAME, host=PUBLIC_NAME)
+        assert status == 200, (status, body[:512])
         assert request(public_port, stack.edge_ca, hostname=PUBLIC_NAME, host=NAME)[0] == 404
         assert request(private_port, stack.edge_ca, client=stack.client, host=PUBLIC_NAME)[0] == 404
         assert stack.sql("-c", "SET ROLE rfc_serve; SELECT count(*) FROM rfc_public_read.draft_public_revisions") == "0"
@@ -391,11 +401,14 @@ def main():
     parser.add_argument("--context", default="rootless")
     parser.add_argument("--image-prefix", required=True)
     parser.add_argument("--proxy-image", default=DEFAULT_IMAGE)
+    parser.add_argument("--preloaded-postgres", help="local tag for the exact pinned image in an offline engine")
     parser.add_argument("--mode", choices=("private", "dual"), required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="rfc-phase16-compose-", dir="/tmp") as work:
         with deployed(Path(work), ["docker", "--context", args.context], args.image_prefix, args.mode,
                       args.proxy_image) as stack:
+            if args.preloaded_postgres:
+                stack.use_preloaded_postgres(args.preloaded_postgres)
             qualify(stack)
 
 

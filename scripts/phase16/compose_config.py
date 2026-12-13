@@ -49,7 +49,10 @@ if __name__ == "__main__":
     assert "oxibelt" not in private
     dual = load("deploy/compose.dual.env.example", "compose.yml", "deploy/compose.private.yml", "deploy/compose.dual-edge.yml")
     verify_private(dual)
-    assert dual["rfc-mcp-docker-serve"] == public["rfc-mcp-docker-serve"]
+    public_serve = public["rfc-mcp-docker-serve"]
+    public_serve["environment"].update(RFC_MCP_CLIENT_IP_HEADER="X-Forwarded-For",
+                                       RFC_MCP_CLIENT_IP_HEADER_MODE="single")
+    assert dual["rfc-mcp-docker-serve"] == public_serve
     assert [port["target"] for port in dual["oxibelt"]["ports"]] == [8443]
     assert set(dual["oxibelt"]["networks"]) == {"public_edge_frontend", "public_ingress"}
     print("Public, private-only and dual-mode Compose routing, mounts and credentials passed")

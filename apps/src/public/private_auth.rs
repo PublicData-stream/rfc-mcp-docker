@@ -76,7 +76,7 @@ pub(super) struct RequestContext {
 
 impl RequestContext {
     pub(super) fn source(&self, headers: &HeaderMap) -> Result<IpAddr, StatusCode> {
-        match single(headers, "x-real-ip").map_err(|()| StatusCode::BAD_REQUEST)? {
+        match single(headers, "x-forwarded-for").map_err(|()| StatusCode::BAD_REQUEST)? {
             Some(value) => value
                 .to_str()
                 .ok()
@@ -647,6 +647,28 @@ fn decode_json<T: DeserializeOwned>(value: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_rate_limit_uses_one_proxy_forwarded_address() {
+        let peer = "172.30.71.3".parse().unwrap();
+        let context = RequestContext {
+            proxy_peer: peer,
+            proxy_certificate: None,
+            certificate: None,
+            authorization: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.10"));
+        assert_eq!(context.source(&headers).unwrap(), peer);
+
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.11"));
+        assert_eq!(
+            context.source(&headers).unwrap(),
+            "192.0.2.11".parse::<IpAddr>().unwrap()
+        );
+        headers.append("x-forwarded-for", HeaderValue::from_static("192.0.2.12"));
+        assert_eq!(context.source(&headers), Err(StatusCode::BAD_REQUEST));
+    }
 
     #[test]
     fn bearer_rejects_ambiguous_or_noncanonical_headers() {

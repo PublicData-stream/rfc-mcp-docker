@@ -22,7 +22,7 @@ private_key = "privkey.pem"
 
 [proxy.forwarded_headers]
 mode = "overwrite"
-client_ip_source = "resolved"
+client_ip_source = "direct_peer"
 
 [[upstreams]]
 name = "public-mcp"
