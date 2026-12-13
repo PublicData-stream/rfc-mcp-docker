@@ -131,7 +131,8 @@ class Deployment(phase7.Deployment):
         mode_config = "dual" if mode == "dual" else "private"
         replacement(self.ingestion, (ROOT / f"deploy/ingestion.{mode_config}.toml.example").read_text()
                     .replace('review_ref = ""', 'review_ref = "synthetic fixture review"')
-                    .replace('budget_ref = ""', 'budget_ref = "synthetic fixture budget"'))
+                    .replace('budget_ref = ""', 'budget_ref = "synthetic fixture budget"')
+                    .replace("projected_storage_bytes = 68719476736", "projected_storage_bytes = 1048576"))
         self.configure_auth("mtls")
         self.configure_upstream(seed)
 
