@@ -320,7 +320,12 @@ for context in (
 
     def close(self):
         try:
-            self.run("stop", phase7.SYNC, PRIVATE_SERVE, *((phase7.SERVE,) if self.mode == "dual" else ()), timeout=40)
+            services = [phase7.SYNC]
+            if ROOT / "deploy/compose.private.yml" in self.files:
+                services.append(PRIVATE_SERVE)
+            if self.mode == "dual":
+                services.append(phase7.SERVE)
+            self.run("stop", *services, timeout=40)
             self.run("--profile", "tools", "run", "--rm", "--no-deps", "volume-admin",
                      "find /mirror -mindepth 1 -maxdepth 1 -exec rm -rf {} +; "
                      "chown 0:0 /mirror; chmod 0755 /mirror", timeout=45)
