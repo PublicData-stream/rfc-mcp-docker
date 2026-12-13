@@ -233,7 +233,7 @@ removing the production Private Mode guards.
 | Private-only and mixed deployment | `scripts/phase16/compose_integration.py --mode private` and `--mode dual` on rootful and rootless Docker. Verify publishes, notification delivery, byte-exact reads, proxy identity, direct access denial, bearer and OIDC without certificates, and revocation. |
 | Kubernetes | `scripts/phase16/minikube.py` in both modes on Minikube with Calico. Verify the backend mTLS connection, isolated ingress, scopes, and pod replacement. [Minikube setup](private-serving.md#disposable-minikube-rehearsal) |
 | Paired recovery | `scripts/phase16/recovery.py` in Compose and with `--minikube-profile` for Kubernetes. Verify a Maintenance backup, fresh destination storage, and trusted journal replay before reopening ingress. |
-| RFC serving during Private backfill | `scripts/phase16/capacity_gate.py --evidence /tmp/phase16-capacity.json`. Compare the same 10,000 synthetic RFCs and 60-second request windows on the maintained Public edge. The 1- and 16-client acceptance tiers require each RFC tool's p95 to stay at or below 110% of baseline with zero increase in errors. Measure 4 and 32 clients, prove live Private archive progress and RFC freshness, and preserve at least 25% disk headroom. |
+| RFC serving during Private backfill | `scripts/phase16/capacity_gate.py --evidence /tmp/phase16-capacity.json`. Compare the same 10,000 synthetic RFCs and 60-second request windows on the maintained Public edge. The 1- and 16-client acceptance tiers require each RFC tool's p95 to stay at or below 110% of baseline with zero increase in errors. Measure 4 and 32 clients, reject any edge 5xx response, prove live Private archive progress and RFC freshness, and preserve at least 25% disk headroom. |
 
 Supply the candidate image prefix and the intended Docker context to these
 runners. They use an isolated synthetic upstream and the existing fixture Sync
@@ -244,3 +244,8 @@ begin after the initial small publication. The worker still enforces the
 configured acquisition budgets and disk reserve. Retain the pinned image
 identities, environment, observed outcomes, and any remaining blockers in the
 [implementation status](implementation-status.md#phase-16-schema-22-integration-checkpoint).
+
+The recorded 16-client comparison failed the RFC latency limit and increased
+the error rates for Search and Table. Production Private Mode activation is
+blocked at the current qualification result.
+[Capacity measurements](implementation-status.md#phase-16-capacity-and-rfc-latency)

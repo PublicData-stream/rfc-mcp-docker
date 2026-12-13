@@ -4088,3 +4088,38 @@ idempotent. The restored Private edge still denied the taken-down Draft and
 served the unaffected RFC byte for byte. The separate Public edge remained
 available. These runs used the same synthetic activation candidate as the
 deployment gates.
+
+### Phase 16 capacity and RFC latency
+
+On the KVM host, the same Schema 23 candidate published the same 10,000
+synthetic RFC originals in each profile. Both profiles used the maintained
+OxiBelt Public edge and 60-second windows at 1, 4, 16, and 32 clients.
+PostgreSQL had two CPUs in both profiles. The initial edge run returned
+sporadic upstream HTTP 502s. The final edge buffers MCP request bodies up to
+Serve's 256 KiB limit and uses fresh upstream connections. Its configuration
+was verified on both profiles before sampling. The final dual Compose
+rechecks on rootful and rootless Docker and the dual Minikube recheck
+passed with that edge.
+
+The final capacity run returned zero edge 5xx responses. The Private archive
+verified six additional TXT captures and served 222 authenticated Draft
+calls in each mixed window. Public RFC freshness stayed within 729 seconds,
+and the minimum sampled disk headroom was 86.8%.
+
+All five tools met the latency and error-rate limits at one client. At 16
+clients, all five exceeded the allowed 10% p95 increase.
+
+| RFC tool | RFC-only p95 | Mixed p95 | Increase | Error-rate change |
+| --- | ---: | ---: | ---: | ---: |
+| List | 733.98 ms | 828.55 ms | 12.88% | 0.00 percentage points |
+| Search | 1,680.23 ms | 1,995.05 ms | 18.74% | +0.28 percentage points |
+| Get | 607.69 ms | 740.66 ms | 21.88% | 0.00 percentage points |
+| Table | 606.22 ms | 780.86 ms | 28.81% | +0.23 percentage points |
+| Ripgrep | 637.88 ms | 781.55 ms | 22.52% | −0.18 percentage points |
+
+The 16-client tier used 127.3 PostgreSQL CPU-seconds in the RFC-only profile
+and 127.9 in mixed mode, including client warmup and sampling. The profiles
+used the same database CPU allocation.
+
+The 16-client regression failed the activation gate. Both Private Mode
+production startup guards remain active.
