@@ -1,0 +1,299 @@
+# Private-only base. Load with compose.private.yml and --project-directory .
+x-runtime: &runtime
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  tmpfs:
+    - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+  restart: unless-stopped
+
+x-db-client: &db-client
+  RFC_DB_HOST: postgres
+  RFC_DB_CA_FILE: /run/secrets/db_ca
+  RFC_DB_PASSWORD_FILE: /run/secrets/db_password
+
+x-schema-target: &schema-target
+  RFC_STORAGE_SCHEMA_TARGET: "23"
+
+x-sync-staging: &sync-staging
+  volumes:
+    - type: bind
+      source: ${RFC_SYNC_CONFIG_HOST_FILE:?Set RFC_SYNC_CONFIG_HOST_FILE}
+      target: /etc/rfc-mcp/ingestion.toml
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${RFC_SYNC_SPOOL_HOST_DIR:?Provision a private disk-backed HTTPS spool}
+      target: /rfc-https-spool
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${RFC_SYNC_AUDIT_HOST_DIR:?Provision a private disk-backed rsync audit volume}
+      target: /rfc-rsync-audit
+      bind: {create_host_path: false}
+
+x-db-preflight: &db-preflight
+  <<: *runtime
+  command: [--phase1-check-storage]
+  restart: "no"
+  depends_on:
+    postgres: {condition: service_healthy}
+
+x-db-verified: &db-verified
+  postgres: {condition: service_healthy}
+  sync-db-preflight: {condition: service_completed_successfully}
+  sync-rights-preflight: {condition: service_completed_successfully}
+
+services:
+  serve-schema-preflight:
+    <<: *runtime
+    image: ${RFC_SERVE_IMAGE:?Set RFC_SERVE_IMAGE}
+    user: "10001:10001"
+    environment: *schema-target
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        actual=$$(rfc-mcp-docker-serve --storage-schema-version)
+        test "$$actual" = "$$RFC_STORAGE_SCHEMA_TARGET" ||
+          { echo "Serve image schema $$actual differs from target $$RFC_STORAGE_SCHEMA_TARGET" >&2; exit 1; }
+    network_mode: none
+    restart: "no"
+
+  sync-config-preflight:
+    <<: [*runtime, *sync-staging]
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    mem_limit: 2g
+    tmpfs:
+      - /tmp:size=512m,mode=1777,nosuid,nodev,noexec
+    environment:
+      <<: *schema-target
+      RFC_SYNC_CONFIG_FILE: /etc/rfc-mcp/ingestion.toml
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        actual=$$(rfc-mcp-docker-sync --storage-schema-version)
+        test "$$actual" = "$$RFC_STORAGE_SCHEMA_TARGET" ||
+          { echo "Sync image schema $$actual differs from target $$RFC_STORAGE_SCHEMA_TARGET" >&2; exit 1; }
+        exec rfc-mcp-docker-sync --check-config
+    network_mode: none
+    restart: "no"
+
+  db-maintenance:
+    <<: *runtime
+    image: ${RFC_MAINTENANCE_IMAGE:?Set RFC_MAINTENANCE_IMAGE}
+    user: "70:70"
+    mem_limit: 2g
+    pids_limit: 128
+    shm_size: 128m
+    stop_grace_period: 75s
+    restart: "no"
+    network_mode: none
+    environment:
+      <<: *schema-target
+      RFC_PRIVATE_ONLY: "1"
+      RFC_POSTGRES18_DATA_DIR: ${RFC_POSTGRES18_DATA_DIR:-}
+    depends_on:
+      serve-schema-preflight: {condition: service_completed_successfully}
+      sync-config-preflight: {condition: service_completed_successfully}
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - mirror:/mirror:ro
+      - db_backups:/backups
+    secrets:
+      - {source: postgres_password, target: postgres}
+      - {source: bootstrap_sync_password, target: rfc_sync}
+
+  sync-db-preflight:
+    <<: *db-preflight
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    environment: *db-client
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: sync_database_password, target: db_password}
+    volumes: [mirror:/mirror:rw]
+    networks: [db_write]
+
+  sync-rights-preflight:
+    <<: *db-preflight
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    mem_limit: 2g
+    command: [policy, refresh-startup]
+    depends_on:
+      postgres: {condition: service_healthy}
+      sync-db-preflight: {condition: service_completed_successfully}
+    environment: *db-client
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: sync_database_password, target: db_password}
+    # Rights refresh acquires the same mirror coordinator as Sync.
+    volumes: [mirror:/mirror:rw]
+    networks: [db_write]
+
+  rfc-mcp-docker-sync:
+    <<: *runtime
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    cpus: 2.0
+    mem_limit: 2g
+    tmpfs:
+      - /tmp:size=512m,mode=1777,nosuid,nodev,noexec
+    depends_on: *db-verified
+    environment:
+      <<: *db-client
+      RFC_SYNC_CONFIG_FILE: /etc/rfc-mcp/ingestion.toml
+      RFC_SYNC_LOG_LEVEL: ${RFC_SYNC_LOG_LEVEL:-info}
+      RFC_SYNC_CONTROL_BIND: ${RFC_CONTROL_SYNC_IP:?Set RFC_CONTROL_SYNC_IP}:8783
+      RFC_FEED_SYNC_KEY_ID: ${RFC_FEED_SYNC_KEY_ID:?Set RFC_FEED_SYNC_KEY_ID}
+      RFC_FEED_SYNC_KEY_FILE: /run/secrets/feed_key
+    volumes:
+      - mirror:/mirror:rw
+      - type: bind
+        source: ${RFC_SYNC_CONFIG_HOST_FILE:?Set RFC_SYNC_CONFIG_HOST_FILE}
+        target: /etc/rfc-mcp/ingestion.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RFC_SYNC_SPOOL_HOST_DIR:?Provision a private disk-backed HTTPS spool}
+        target: /rfc-https-spool
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RFC_SYNC_AUDIT_HOST_DIR:?Provision a private disk-backed rsync audit volume}
+        target: /rfc-rsync-audit
+        bind:
+          create_host_path: false
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: sync_database_password, target: db_password}
+      - {source: sync_feed_key, target: feed_key}
+    networks:
+      db_write: {}
+      feed_control: {ipv4_address: "${RFC_CONTROL_SYNC_IP:?Set RFC_CONTROL_SYNC_IP}"}
+      sync_egress: {gw_priority: 1}
+
+  rfc-mcp-docker-feed:
+    <<: *runtime
+    image: ${RFC_FEED_IMAGE:?Set RFC_FEED_IMAGE}
+    user: "10003:10003"
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 32
+    depends_on:
+      rfc-mcp-docker-sync: {condition: service_started}
+    environment:
+      RFC_FEED_SYNC_ADDR: ${RFC_CONTROL_SYNC_IP:?Set RFC_CONTROL_SYNC_IP}:8783
+      RFC_FEED_SYNC_KEY_ID: ${RFC_FEED_SYNC_KEY_ID:?Set RFC_FEED_SYNC_KEY_ID}
+      RFC_FEED_SYNC_KEY_FILE: /run/secrets/feed_key
+      RFC_FEED_FORMAT: ${RFC_FEED_FORMAT:-atom}
+    secrets:
+      - {source: feed_feed_key, target: feed_key}
+    networks:
+      feed_control: {}
+
+  postgres:
+    <<: *runtime
+    image: docker.io/library/postgres:19.0-alpine3.24@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    user: "70:70"
+    cpus: 2.0
+    mem_limit: 1g
+    pids_limit: 128
+    shm_size: 128m
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: rfc
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C --locale-provider=icu --icu-locale=und --auth-host=scram-sha-256 --auth-local=peer
+    entrypoint: [/bin/sh, /etc/rfc-postgres-start.sh]
+    depends_on:
+      db-maintenance: {condition: service_completed_successfully}
+    tmpfs:
+      - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
+      - /run/postgresql:size=2m,uid=70,gid=70,mode=0770,nosuid,nodev,noexec
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./migrations:/migrations:ro
+    configs:
+      - {source: pg_hba, target: /etc/rfc-pg-hba.conf}
+      - {source: postgres_start, target: /etc/rfc-postgres-start.sh}
+    secrets:
+      - postgres_password
+      - postgres_cert
+      - postgres_key
+    networks: [db_write]
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, rfc]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  volume-admin:
+    <<: *runtime
+    profiles: [tools]
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "0:0"
+    cpus: 0.5
+    mem_limit: 64m
+    restart: "no"
+    network_mode: none
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    entrypoint: [/bin/sh, -ec]
+    command: ["chown 10002:10002 /mirror; chmod 0755 /mirror; chown 70:70 /pgdata; chmod 0700 /pgdata"]
+    volumes:
+      - mirror:/mirror
+      - pgdata:/pgdata
+
+networks:
+  db_write:
+    internal: true
+    ipam:
+      config: [{subnet: "${RFC_DB_WRITE_SUBNET:?Set RFC_DB_WRITE_SUBNET}"}]
+  feed_control:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${RFC_CONTROL_SUBNET:?Set RFC_CONTROL_SUBNET}"
+          ip_range: "${RFC_CONTROL_DYNAMIC_RANGE:-${RFC_CONTROL_SUBNET:?Set RFC_CONTROL_SUBNET}}"
+  sync_egress: {}
+
+volumes:
+  mirror:
+    driver: local
+    driver_opts: {type: none, o: bind, device: "${RFC_MIRROR_DIR:?Set RFC_MIRROR_DIR}"}
+  pgdata:
+    driver: local
+    driver_opts: {type: none, o: bind, device: "${RFC_PGDATA_DIR:?Set RFC_PGDATA_DIR}"}
+
+  db_backups:
+    driver: local
+    driver_opts: {type: none, o: bind, device: "${RFC_DB_BACKUP_HOST_DIR:?Provision a private backup filesystem}"}
+
+configs:
+  postgres_start:
+    file: ./deploy/postgres-start.sh
+  pg_hba:
+    file: ${RFC_PG_HBA:?Set RFC_PG_HBA}
+
+secrets:
+  bootstrap_sync_password:
+    file: ${RFC_BOOTSTRAP_SYNC_DB_PASSWORD:?Set the PostgreSQL-owned copy of the Sync database password}
+  db_ca:
+    file: ${RFC_DB_CA:?Set RFC_DB_CA}
+  postgres_cert:
+    file: ${RFC_POSTGRES_CERT:?Set RFC_POSTGRES_CERT}
+  postgres_key:
+    file: ${RFC_POSTGRES_KEY:?Set RFC_POSTGRES_KEY}
+  postgres_password:
+    file: ${RFC_POSTGRES_PASSWORD:?Set RFC_POSTGRES_PASSWORD}
+  sync_database_password:
+    file: ${RFC_SYNC_DB_PASSWORD:?Set RFC_SYNC_DB_PASSWORD}
+  sync_feed_key:
+    file: ${RFC_SYNC_FEED_KEY:?Set RFC_SYNC_FEED_KEY}
+  feed_feed_key:
+    file: ${RFC_FEED_FEED_KEY:?Set RFC_FEED_FEED_KEY}

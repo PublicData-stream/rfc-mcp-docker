@@ -1,0 +1,13 @@
+serving_mode = "private"
+
+[draft]
+expose = true
+
+[private_auth]
+certificate_file = "/run/private-auth/server.crt"
+private_key_file = "/run/private-auth/server.key"
+
+[private_auth.mechanism]
+method = "mtls"
+client_ca_file = "/run/private-auth/client-ca.crt"
+clients_file = "/run/private-auth/clients.json"

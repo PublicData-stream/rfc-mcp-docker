@@ -1,0 +1,229 @@
+# Load after compose.yml for dual mode or compose.private-only.yml for Private only.
+x-private-service: &private-service
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  restart: unless-stopped
+  tmpfs: [/tmp:size=16m,mode=1777,nosuid,nodev,noexec]
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+x-private-reader: &private-reader
+  <<: *private-service
+  image: ${RFC_SERVE_IMAGE:?Set RFC_SERVE_IMAGE}
+  user: "10001:10001"
+  environment: &private-db
+    RFC_DB_HOST: postgres
+    RFC_DB_CA_FILE: /run/secrets/db_ca
+    RFC_DB_PASSWORD_FILE: /run/secrets/db_password
+    RFC_MIRROR_LAYOUT: projection
+    RFC_SERVE_CONFIG_FILE: /etc/rfc-mcp/private-serve.toml
+  secrets: &private-db-secrets
+    - {source: db_ca, target: db_ca}
+    - {source: private_serve_database_password, target: db_password}
+  volumes: &private-read-volumes
+    - type: volume
+      source: mirror
+      target: /mirror
+      read_only: true
+      volume: {nocopy: true, subpath: serve/private}
+    - type: bind
+      source: ${RFC_PRIVATE_SERVE_CONFIG_HOST_FILE:?Set RFC_PRIVATE_SERVE_CONFIG_HOST_FILE}
+      target: /etc/rfc-mcp/private-serve.toml
+      read_only: true
+      bind: {create_host_path: false}
+  networks: [private_db_read]
+
+x-policy-journal: &policy-journal
+  type: bind
+  source: ${RFC_POLICY_JOURNAL_HOST_DIR:?Provision the independent policy journal}
+  target: /rfc-policy-journal
+  bind: {create_host_path: false}
+
+services:
+  db-maintenance:
+    environment:
+      RFC_PROVISION_PRIVATE_SERVE: "1"
+    secrets:
+      - {source: bootstrap_private_serve_password, target: rfc_serve_private}
+
+  postgres:
+    networks: [private_db_read]
+
+  sync-rights-preflight:
+    environment:
+      RFC_POLICY_JOURNAL_DIR: /rfc-policy-journal
+    volumes: [*policy-journal]
+
+  sync-private-projection-preflight:
+    <<: *private-service
+    image: ${RFC_SYNC_IMAGE:?Set RFC_SYNC_IMAGE}
+    user: "10002:10002"
+    restart: "no"
+    mem_limit: 2g
+    tmpfs: [/tmp:size=512m,mode=1777,nosuid,nodev,noexec]
+    command: [--prepare-private-projection]
+    depends_on:
+      sync-rights-preflight: {condition: service_completed_successfully}
+    environment:
+      RFC_DB_HOST: postgres
+      RFC_DB_CA_FILE: /run/secrets/db_ca
+      RFC_DB_PASSWORD_FILE: /run/secrets/db_password
+      RFC_POLICY_JOURNAL_DIR: /rfc-policy-journal
+      RFC_SYNC_CONFIG_FILE: /etc/rfc-mcp/ingestion.toml
+    volumes:
+      - mirror:/mirror:rw
+      - *policy-journal
+      - type: bind
+        source: ${RFC_SYNC_CONFIG_HOST_FILE:?Set RFC_SYNC_CONFIG_HOST_FILE}
+        target: /etc/rfc-mcp/ingestion.toml
+        read_only: true
+        bind: {create_host_path: false}
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: sync_database_password, target: db_password}
+    networks: [db_write]
+
+  serve-private-db-preflight:
+    <<: *private-reader
+    restart: "no"
+    command: [--phase1-check-storage]
+    depends_on:
+      sync-private-projection-preflight: {condition: service_completed_successfully}
+
+  rfc-mcp-docker-serve-private:
+    <<: *private-reader
+    cpus: 2.0
+    mem_limit: 768m
+    stop_grace_period: 25s
+    depends_on:
+      serve-private-db-preflight: {condition: service_completed_successfully}
+    environment:
+      <<: *private-db
+      RFC_MCP_BIND: ${RFC_PRIVATE_INGRESS_SERVE_IP:?Set RFC_PRIVATE_INGRESS_SERVE_IP}:8780
+      RFC_MCP_HOSTS: ${RFC_PRIVATE_MCP_HOSTS:?Set the external Private MCP authority}
+      RFC_MCP_ORIGINS: ${RFC_PRIVATE_MCP_ORIGINS:-}
+      RFC_MCP_CURSOR_KEY_FILE: /run/secrets/cursor_key
+      RFC_SERVE_NOTIFY_BIND: ${RFC_PRIVATE_NOTIFY_SERVE_IP:?Set RFC_PRIVATE_NOTIFY_SERVE_IP}:8782
+      RFC_SYNC_PRIVATE_SERVE_KEY_ID: ${RFC_SYNC_PRIVATE_SERVE_KEY_ID:?Set the Private notification key ID}
+      RFC_SYNC_PRIVATE_SERVE_KEY_FILE: /run/secrets/notify_key
+    volumes:
+      - type: volume
+        source: mirror
+        target: /mirror
+        read_only: true
+        volume: {nocopy: true, subpath: serve/private}
+      - type: bind
+        source: ${RFC_PRIVATE_SERVE_CONFIG_HOST_FILE:?Set RFC_PRIVATE_SERVE_CONFIG_HOST_FILE}
+        target: /etc/rfc-mcp/private-serve.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RFC_PRIVATE_AUTH_HOST_DIR:?Provision Private Serve authentication files}
+        target: /run/private-auth
+        read_only: true
+        bind: {create_host_path: false}
+    secrets:
+      - {source: db_ca, target: db_ca}
+      - {source: private_serve_database_password, target: db_password}
+      - {source: private_serve_cursor_key, target: cursor_key}
+      - {source: private_serve_notify_key, target: notify_key}
+    networks:
+      private_db_read: {}
+      private_ingress:
+        ipv4_address: ${RFC_PRIVATE_INGRESS_SERVE_IP:?Set RFC_PRIVATE_INGRESS_SERVE_IP}
+      private_notify:
+        ipv4_address: ${RFC_PRIVATE_NOTIFY_SERVE_IP:?Set RFC_PRIVATE_NOTIFY_SERVE_IP}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8781/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  rfc-mcp-docker-sync:
+    depends_on:
+      serve-private-db-preflight: {condition: service_completed_successfully}
+    environment:
+      RFC_POLICY_JOURNAL_DIR: /rfc-policy-journal
+      RFC_SYNC_PRIVATE_SERVE_ADDR: ${RFC_PRIVATE_NOTIFY_SERVE_IP:?Set RFC_PRIVATE_NOTIFY_SERVE_IP}:8782
+      RFC_SYNC_PRIVATE_SERVE_KEY_ID: ${RFC_SYNC_PRIVATE_SERVE_KEY_ID:?Set the Private notification key ID}
+      RFC_SYNC_PRIVATE_SERVE_KEY_FILE: /run/secrets/private_notify_key
+    volumes: [*policy-journal]
+    secrets:
+      - {source: private_sync_notify_key, target: private_notify_key}
+    networks: [private_notify]
+
+  oxibelt:
+    <<: *private-service
+    image: ${RFC_OXIBELT_IMAGE:?Set a qualified OxiBelt image digest}
+    user: "10001:10001"
+    depends_on:
+      rfc-mcp-docker-serve-private: {condition: service_healthy}
+    ports:
+      - target: 9443
+        published: "${RFC_PRIVATE_EDGE_PORT:-443}"
+        host_ip: ${RFC_PRIVATE_EDGE_IP:?Set the private host interface address}
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: ${RFC_OXIBELT_CONFIG_HOST_FILE:?Set the OxiBelt routing configuration}
+        target: /etc/oxibelt/config/oxibelt.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RFC_OXIBELT_CERT_DIR:?Provision the OxiBelt listener certificate}
+        target: /etc/oxibelt/cert
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [private_ingress, edge_frontend]
+
+  private-oidc-refresh:
+    <<: *private-service
+    profiles: [tools]
+    image: ${RFC_SERVE_IMAGE:?Set RFC_SERVE_IMAGE}
+    user: "10001:10001"
+    restart: "no"
+    command: [--refresh-oidc-keys]
+    environment:
+      RFC_SERVE_CONFIG_FILE: /etc/rfc-mcp/private-serve.toml
+    volumes:
+      - type: bind
+        source: ${RFC_PRIVATE_SERVE_CONFIG_HOST_FILE:?Set RFC_PRIVATE_SERVE_CONFIG_HOST_FILE}
+        target: /etc/rfc-mcp/private-serve.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RFC_PRIVATE_AUTH_HOST_DIR:?Provision Private Serve authentication files}
+        target: /run/private-auth
+        bind: {create_host_path: false}
+    networks: [private_oidc_egress]
+
+networks:
+  private_ingress:
+    internal: true
+    ipam:
+      config: [{subnet: "${RFC_PRIVATE_INGRESS_SUBNET:?Set the Private ingress subnet}"}]
+  private_db_read:
+    internal: true
+    ipam:
+      config: [{subnet: "${RFC_PRIVATE_DB_SUBNET:?Set the Private database subnet}"}]
+  private_notify:
+    internal: true
+    ipam:
+      config: [{subnet: "${RFC_PRIVATE_NOTIFY_SUBNET:?Set the Private notification subnet}"}]
+  private_oidc_egress: {}
+  edge_frontend: {}
+
+secrets:
+  bootstrap_private_serve_password:
+    file: ${RFC_BOOTSTRAP_PRIVATE_SERVE_DB_PASSWORD:?Set the PostgreSQL-owned Private Serve DB password}
+  private_serve_database_password:
+    file: ${RFC_PRIVATE_SERVE_DB_PASSWORD:?Set the Private Serve DB password}
+  private_serve_cursor_key:
+    file: ${RFC_PRIVATE_SERVE_CURSOR_KEY:?Set the Private cursor key}
+  private_serve_notify_key:
+    file: ${RFC_PRIVATE_SERVE_NOTIFY_KEY:?Set the Private notification receiver key}
+  private_sync_notify_key:
+    file: ${RFC_PRIVATE_SYNC_NOTIFY_KEY:?Set the Private notification sender key}

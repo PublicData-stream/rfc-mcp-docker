@@ -34,6 +34,7 @@ mod monitor;
 mod parse;
 mod policy;
 mod projection;
+pub use projection::prepare_private as prepare_private_projection;
 pub use projection::prepare_public as prepare_public_projection;
 pub mod policy_cli;
 mod publication;

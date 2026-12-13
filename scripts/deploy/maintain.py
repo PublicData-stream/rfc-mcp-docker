@@ -234,6 +234,8 @@ def bootstrap(socket, *, create_database=True, verifiers=None):
         if verifiers is None:
             if role == "rfc_serve_private" and not (SECRET_DIR / role).is_file():
                 continue
+            if role == "rfc_serve" and os.environ.get("RFC_PRIVATE_ONLY") == "1":
+                continue
             role_password(socket, role, role)
         elif verifiers.get(role):
             verifier = verifiers[role]
@@ -241,6 +243,18 @@ def bootstrap(socket, *, create_database=True, verifiers=None):
                                  verifier), f"{role} requires a SCRAM password verifier")
             sql(socket, args=("-f", "-"), secret=f"ALTER ROLE {role} PASSWORD '{verifier}';\n")
     sql(socket, args=("-f", str(MIGRATIONS / "bootstrap.sql")))
+
+
+def provision_private_serving(socket, target):
+    if os.environ.get("RFC_PROVISION_PRIVATE_SERVE") != "1":
+        return
+    require(target >= 23, "Private Serve provisioning requires Schema 23")
+    private = password("rfc_serve_private")
+    for role in ("rfc_serve", "rfc_sync"):
+        if (SECRET_DIR / role).is_file():
+            require(private != password(role), "Private Serve requires a distinct database password")
+    role_password(socket, "rfc_serve_private", "rfc_serve_private")
+    sql(socket, "UPDATE rfc.private_publication_lanes SET enabled=true WHERE NOT enabled")
 
 
 def get_history(socket, *, readonly=False):
@@ -608,6 +622,7 @@ def prepare(source, major, target, *, backup_only=False):
             with cluster(staged, 19, sockets / "fresh") as fresh:
                 bootstrap(fresh)
                 migrate(fresh, [], target)
+                provision_private_serving(fresh, target)
             install(staged)
             print(f"Initialized PostgreSQL 19 at application schema {target}")
             return
@@ -637,6 +652,7 @@ def prepare(source, major, target, *, backup_only=False):
                 require(major == 19 and len(history) == target, "backup requires the current schema")
             if not backup_only and major == 19 and len(history) == target:
                 sql(live, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
+                provision_private_serving(live, target)
                 print(f"PostgreSQL 19 already uses application schema {target}")
                 return
             dedicated(live, history)
@@ -649,6 +665,7 @@ def prepare(source, major, target, *, backup_only=False):
                 destination = restored if major == 18 else live
                 migrate(destination, history, target, files)
                 sql(destination, args=("-f", str(MIGRATIONS / "serve-resource-limits.sql")))
+                provision_private_serving(destination, target)
         if major == 18:
             publish_json(staged / RECEIPT, {"source": source_id, "target": control(staged, 19)[0], "backup": token})
             install(staged)

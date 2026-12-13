@@ -1,0 +1,12 @@
+serving_mode = "private"
+
+[draft]
+expose = true
+
+[private_auth]
+certificate_file = "/run/private-auth/server.crt"
+private_key_file = "/run/private-auth/server.key"
+
+[private_auth.mechanism]
+method = "bearer"
+credentials_file = "/run/private-auth/credentials.json"
