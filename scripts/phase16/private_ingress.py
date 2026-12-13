@@ -50,16 +50,31 @@ def certificate(root, name, ca, ca_key, *, server):
     return cert, key
 
 
-def fixture_environment(root, cert, key, method, **fields):
-    config = f'serving_mode = "private"\n[private_auth]\ncertificate_file = "{cert}"\nprivate_key_file = "{key}"\n'
+def fixture_environment(root, method, *, proxy=None, **fields):
+    if proxy is None:
+        proxy = {"transport": "http", "trusted_peers": ["127.0.0.1"]}
+    config = 'serving_mode = "private"\n[private_auth.proxy]\n'
+    config += "".join(f"{key} = {json.dumps(value)}\n" for key, value in proxy.items())
     config += f'[private_auth.mechanism]\nmethod = "{method}"\n'
-    config += "".join(f"{k} = {json.dumps(str(v))}\n" for k, v in fields.items())
+    config += "".join(f"{key} = {json.dumps(str(value))}\n" for key, value in fields.items())
     path = private_file(root / "serve.toml", config)
     return {**os.environ, "RFC_SERVE_CONFIG_FILE": str(path)}
 
 
+def proxy_headers(cert=None):
+    headers = {
+        "X-Forwarded-Proto": "https",
+        "X-RFC-MCP-Client-Cert-Verified": "none",
+    }
+    if cert is not None:
+        der = openssl("x509", "-in", cert, "-outform", "DER")
+        headers["X-RFC-MCP-Client-Cert-Verified"] = "verified"
+        headers["Client-Cert"] = f":{base64.b64encode(der).decode()}:"
+    return headers
+
+
 @contextmanager
-def fixture(binary, env):
+def fixture(binary, env, *, scheme="http"):
     with subprocess.Popen([binary, "--phase16-ingress-fixture"], env=env, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
@@ -68,13 +83,13 @@ def fixture(binary, env):
             if not port_line:
                 raise AssertionError(f"Private ingress startup failed: {process.stderr.read(2048)}")
             port = int(port_line)
-            yield f"https://127.0.0.1:{port}"
+            yield f"{scheme}://127.0.0.1:{port}"
         finally:
             process.terminate()
             process.wait(timeout=10)
 
 
-def request(endpoint, ca, *, token=None, client=None, path="/mcp", get=False):
+def request(endpoint, ca=None, *, token=None, client=None, path="/mcp", get=False, forwarded=None):
     context = ssl.create_default_context(cafile=ca)
     if client is not None:
         context.load_cert_chain(*client)
@@ -82,6 +97,7 @@ def request(endpoint, ca, *, token=None, client=None, path="/mcp", get=False):
         "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/list",
     }
+    headers.update(proxy_headers() if forwarded is None else forwarded)
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     metadata = {
@@ -160,17 +176,19 @@ def run(binary):
         client = certificate(root, "client", ca, ca_key, server=False)
         fingerprint = hashlib.sha256(openssl("x509", "-in", client[0], "-outform", "DER")).hexdigest()
         registry = private_file(root / "clients.json", json.dumps([fingerprint]))
-        env = fixture_environment(root, cert, key, "mtls", client_ca_file=ca, clients_file=registry)
+        env = fixture_environment(root, "mtls", clients_file=registry)
+        verified = proxy_headers(client[0])
         with fixture(binary, env) as endpoint:
-            try:
-                request(endpoint, ca)
-            except (urllib.error.URLError, ssl.SSLError, ConnectionError):
-                pass
-            else:
-                raise AssertionError("missing mTLS certificate passed")
-            assert request(endpoint, ca, client=client)[0] == 200
+            assert request(endpoint, forwarded={})[0] == 401
+            assert request(endpoint)[0] == 401
+            assert request(endpoint, forwarded=verified | {"X-Forwarded-Proto": "http"})[0] == 401
+            assert request(endpoint, forwarded=verified | {"Client-Cert": ":AA==:"})[0] == 401
+            assert request(endpoint, forwarded=verified | {"Client-Cert-Chain": ":AA==:"})[0] == 401
+            assert request(endpoint, forwarded=verified | {"Client_Cert": ":AA==:"})[0] == 401
+            assert request(endpoint, forwarded=verified, token="conflicting")[0] == 401
+            assert request(endpoint, forwarded=verified)[0] == 200
             private_file(registry, "[]")
-            assert request(endpoint, ca, client=client)[0] == 401
+            assert request(endpoint, forwarded=verified)[0] == 401
 
         secret = bytes(range(32))
         now = int(time.time())
@@ -178,7 +196,7 @@ def run(binary):
             "verifier": hashlib.sha256(secret).hexdigest(),
             "not_before": now - 1, "expires_at": now + 120,
         }]))
-        env = fixture_environment(root, cert, key, "bearer", credentials_file=creds)
+        env = fixture_environment(root, "bearer", credentials_file=creds)
         with fixture(binary, env) as endpoint:
             assert request(endpoint, ca)[0] == 401
             assert request(endpoint, ca, token=encode(secret), path="/mcp?fixture=1")[0] == 401
@@ -186,11 +204,31 @@ def run(binary):
             private_file(creds, "[]")
             assert request(endpoint, ca, token=encode(secret))[0] == 401
 
+        proxy_client = certificate(root, "proxy", ca, ca_key, server=False)
+        proxy_fingerprint = hashlib.sha256(openssl("x509", "-in", proxy_client[0], "-outform", "DER")).hexdigest()
+        proxy_clients = private_file(root / "proxy-clients.json", json.dumps([proxy_fingerprint]))
+        private_file(creds, json.dumps([{
+            "verifier": hashlib.sha256(secret).hexdigest(), "not_before": now - 1, "expires_at": now + 120,
+        }]))
+        proxy = {"transport": "mtls", "certificate_file": str(cert), "private_key_file": str(key),
+                 "proxy_ca_file": str(ca), "proxy_clients_file": str(proxy_clients)}
+        env = fixture_environment(root, "bearer", proxy=proxy, credentials_file=creds)
+        with fixture(binary, env, scheme="https") as endpoint:
+            assert request(endpoint, ca, token=encode(secret), client=proxy_client)[0] == 200
+            for identity in (None, client):
+                try:
+                    request(endpoint, ca, token=encode(secret), client=identity)
+                except (OSError, urllib.error.URLError):
+                    pass
+                else:
+                    raise AssertionError("unauthorized backend TLS peer reached HTTP")
+            assert request(endpoint, ca, token=encode(secret), client=proxy_client, forwarded={})[0] == 401
+
         with issuer_service(cert, key) as issuer:
             subjects = private_file(root / "subjects.json", '{"subjects":["reader"]}')
             jwks = root / "jwks.json"
             resource = "https://private.fixture.invalid/mcp"
-            env = fixture_environment(root, cert, key, "oidc", issuer=issuer,
+            env = fixture_environment(root, "oidc", issuer=issuer,
                                       resource=resource, jwks_url=issuer + "/jwks",
                                       provider_ca_file=ca, jwks_file=jwks, subjects_file=subjects)
             subprocess.run([binary, "--refresh-oidc-keys"], env=env, check=True, timeout=20,

@@ -61,7 +61,7 @@ mod config;
 mod private_auth;
 
 use client_ip::ClientIp;
-use private_auth::{Authentication, PeerCertificate};
+use private_auth::{Authentication, ProxyTransport};
 
 const RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource/mcp";
 
@@ -496,7 +496,18 @@ async fn admit(
         .get::<Peer>()
         .expect("listener supplies peer")
         .0;
-    let source = match admission.client_ip.source(peer, request.headers()) {
+    let mut credential = None;
+    let source = if let Some(authentication) = &admission.authentication {
+        let Ok(context) = authentication.context(&request) else {
+            return authentication.reject();
+        };
+        let source = context.source(request.headers());
+        credential = Some(context);
+        source
+    } else {
+        admission.client_ip.source(peer, request.headers())
+    };
+    let source = match source {
         Ok(source) => source,
         Err(status) => return status.into_response(),
     };
@@ -506,28 +517,13 @@ async fn admit(
     if !admission.take(source, now) {
         return admission.overloaded();
     }
-    let mut credential = None;
-    if let Some(authentication) = &admission.authentication {
-        let has_query = request.uri().query().is_some();
-        if request.method() == Method::GET
-            && request.uri().path() == RESOURCE_METADATA
-            && !has_query
-        {
+    if let (Some(authentication), Some(context)) = (&admission.authentication, &credential) {
+        if request.method() == Method::GET && request.uri().path() == RESOURCE_METADATA {
             return authentication.discovery();
         }
-        if !authentication.authorized(&request) {
+        if !authentication.authorized(context) {
             return authentication.reject();
         }
-        let mut headers = axum::http::HeaderMap::new();
-        if let Some(value) = request.headers().get(header::AUTHORIZATION) {
-            let mut value = value.clone();
-            value.set_sensitive(true);
-            headers.insert(header::AUTHORIZATION, value);
-        }
-        credential = Some((
-            headers,
-            request.extensions().get::<PeerCertificate>().cloned(),
-        ));
     }
     let deadline = now + REQUEST_TIMEOUT;
     let rights = Arc::new(Mutex::new(None));
@@ -541,9 +537,8 @@ async fn admit(
         let Ok(body) = to_bytes(body, RESPONSE_LIMIT).await else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        if let (Some(authentication), Some((headers, peer))) =
-            (&admission.authentication, &credential)
-            && !authentication.authorized_parts(headers, peer.as_ref(), false)
+        if let (Some(authentication), Some(context)) = (&admission.authentication, &credential)
+            && !authentication.authorized(context)
         {
             return authentication.reject();
         }
@@ -569,9 +564,8 @@ async fn admit(
             let response = admission
                 .pool
                 .authorize_response(rights.epoch, deadline, move || {
-                    if let (Some(authentication), Some((headers, peer))) =
-                        (&authentication, &credential)
-                        && !authentication.authorized_parts(headers, peer.as_ref(), false)
+                    if let (Some(authentication), Some(context)) = (&authentication, &credential)
+                        && !authentication.authorized(context)
                     {
                         return authentication.reject();
                     }
@@ -734,13 +728,13 @@ pub async fn ingress_fixture() -> ProbeResult {
         .route_layer(middleware::from_fn_with_state(
             authentication.clone(),
             async |State(auth): State<Authentication>, request: Request, next: Next| {
-                if request.method() == Method::GET
-                    && request.uri().path() == RESOURCE_METADATA
-                    && request.uri().query().is_none()
-                {
+                let Ok(context) = auth.context(&request) else {
+                    return auth.reject();
+                };
+                if request.method() == Method::GET && request.uri().path() == RESOURCE_METADATA {
                     return auth.discovery();
                 }
-                if !auth.authorized(&request) {
+                if !auth.authorized(&context) {
                     return auth.reject();
                 }
                 next.run(request).await
@@ -749,7 +743,7 @@ pub async fn ingress_fixture() -> ProbeResult {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     println!("{}", listener.local_addr()?.port());
     let (_stop, stopped) = watch::channel(false);
-    serve_http(listener, router, true, stopped, Some(authentication)).await?;
+    serve_http(listener, router, true, stopped, Some(authentication.proxy)).await?;
     Ok(())
 }
 
@@ -793,7 +787,9 @@ pub async fn run() -> ProbeResult {
     let mode = settings.mode()?;
     if mode == rfc_core::ServingMode::Private {
         if !proxies.is_empty() {
-            return Err(invalid("Private Serve authenticates direct TLS peers").into());
+            return Err(
+                invalid("Private Serve configures proxy trust in private_auth.proxy").into(),
+            );
         }
         // Reject a mismatched role or schema before binding ingress.
         rfc_storage::postgres::Reader::connect_mode(mode).await?;
@@ -869,8 +865,14 @@ pub async fn run() -> ProbeResult {
             tokio::try_join!(
                 async {
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        serve_http(pub_listener, public, true, stopped.clone(), authentication)
-                            .await?,
+                        serve_http(
+                            pub_listener,
+                            public,
+                            true,
+                            stopped.clone(),
+                            authentication.map(|auth| auth.proxy),
+                        )
+                        .await?,
                     )
                 },
                 async {
@@ -988,7 +990,7 @@ async fn serve_http(
     router: Router,
     public: bool,
     mut stop: watch::Receiver<bool>,
-    authentication: Option<Authentication>,
+    transport: Option<ProxyTransport>,
 ) -> io::Result<()> {
     let connections = Arc::new(Semaphore::new(CONNECTIONS));
     let mut requests = JoinSet::new();
@@ -1002,31 +1004,29 @@ async fn serve_http(
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
-        let router = router
-            .clone()
-            .layer(Extension(Peer(peer.ip().to_canonical())));
+        let peer = peer.ip().to_canonical();
+        let router = router.clone().layer(Extension(Peer(peer)));
         let stopping = stop.clone();
-        let authentication = authentication.clone();
+        let transport = transport.clone();
         requests.spawn(async move {
             let _permit = permit;
-            if let Some(authentication) = authentication {
-                let Ok(Ok(stream)) =
-                    timeout(HEADER_TIMEOUT, authentication.tls.accept(stream)).await
-                else {
-                    return;
-                };
-                let peer = stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(PeerCertificate::verified_chain);
-                let router = match peer {
-                    Some(peer) => router.layer(Extension(peer)),
-                    None => router,
-                };
-                serve_connection(stream, router, public, stopping).await;
-            } else {
-                serve_connection(stream, router, public, stopping).await;
+            match &transport {
+                Some(transport @ ProxyTransport::Mtls { acceptor, .. }) => {
+                    let Ok(Ok(stream)) = timeout(HEADER_TIMEOUT, acceptor.accept(stream)).await
+                    else {
+                        return;
+                    };
+                    let certificate =
+                        ProxyTransport::proxy_certificate(stream.get_ref().1.peer_certificates());
+                    if let Some(certificate) = certificate
+                        && transport.trusts(peer, Some(certificate))
+                    {
+                        let router = router.layer(Extension(certificate));
+                        serve_connection(stream, router, public, stopping).await;
+                    }
+                }
+                Some(transport) if !transport.trusts(peer, None) => (),
+                _ => serve_connection(stream, router, public, stopping).await,
             }
         });
     }

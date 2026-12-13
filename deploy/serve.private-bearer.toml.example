@@ -3,9 +3,9 @@ serving_mode = "private"
 [draft]
 expose = true
 
-[private_auth]
-certificate_file = "/run/private-auth/server.crt"
-private_key_file = "/run/private-auth/server.key"
+[private_auth.proxy]
+transport = "http"
+trusted_peers = ["172.30.71.3"]
 
 [private_auth.mechanism]
 method = "bearer"
