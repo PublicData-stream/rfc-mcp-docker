@@ -88,3 +88,13 @@ verified older event as superseded. Sync retries delivery across crashes
 and restarts. Serve reads the database pointer and applies current rights
 regardless of notification delivery. Draft acquisition runs on the daily
 schedule and Feed continues sending RFC publication hints.
+## Private publication notifications
+
+Private Serve receives RFC and Internet-Draft publication notifications on
+its own internal listener. Set `RFC_SYNC_PRIVATE_SERVE_ADDR` on Sync and
+`RFC_SERVE_NOTIFY_BIND` on Private Serve. Provision a separate key set using
+`RFC_SYNC_PRIVATE_SERVE_KEY_ID` and `RFC_SYNC_PRIVATE_SERVE_KEY_FILE` on both
+sides. Use the same receiver-first rotation procedure as the Public link.
+The signed event binds the corpus, sequence, generation, manifest and
+publication or rollback action. Private Serve acknowledges an event only
+after observing that exact event in its scoped PostgreSQL lane.

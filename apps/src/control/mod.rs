@@ -21,6 +21,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub enum Link {
     FeedSync,
     SyncServe,
+    SyncPrivateServe,
 }
 
 impl Link {
@@ -28,6 +29,7 @@ impl Link {
         match self {
             Self::FeedSync => ("rfc-mcp-docker-feed", "rfc-mcp-docker-sync"),
             Self::SyncServe => ("rfc-mcp-docker-sync", "rfc-mcp-docker-serve"),
+            Self::SyncPrivateServe => ("rfc-mcp-docker-sync", "rfc-mcp-docker-serve-private"),
         }
     }
 
@@ -35,6 +37,7 @@ impl Link {
         match self {
             Self::FeedSync => "RFC_FEED_SYNC",
             Self::SyncServe => "RFC_SYNC_SERVE",
+            Self::SyncPrivateServe => "RFC_SYNC_PRIVATE_SERVE",
         }
     }
 }
@@ -46,6 +49,7 @@ enum Route {
     Sync,
     Generation,
     DraftGeneration,
+    PrivatePublication,
 }
 
 impl Route {
@@ -56,6 +60,7 @@ impl Route {
             Self::Sync => "/internal/v1/sync-requested",
             Self::Generation => "/internal/v1/generation-committed",
             Self::DraftGeneration => "/internal/v1/draft-generation-committed",
+            Self::PrivatePublication => "/internal/v1/private-publication-committed",
         }
     }
 
@@ -63,6 +68,7 @@ impl Route {
         let business = match link {
             Link::FeedSync => Self::Sync,
             Link::SyncServe => Self::Generation,
+            Link::SyncPrivateServe => Self::PrivatePublication,
         };
         if link == Link::FeedSync && path == Self::FeedPoll.path() {
             return Some(Self::FeedPoll);
@@ -140,11 +146,60 @@ impl DraftGenerationCommitted {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateCorpus {
+    Rfc,
+    InternetDraft,
+}
+
+impl PrivateCorpus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rfc => "rfc",
+            Self::InternetDraft => "internet_draft",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivatePublication {
+    pub corpus: PrivateCorpus,
+    pub generation_id: i64,
+    pub publication_sequence: i64,
+    pub manifest_digest: String,
+    pub rollback: bool,
+}
+
+impl PrivatePublication {
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        digest(&self.manifest_digest)
+    }
+
+    pub fn action(&self) -> &'static str {
+        if self.rollback { "rollback" } else { "publish" }
+    }
+
+    fn ack_id(&self) -> Result<Uuid> {
+        self.digest()?;
+        if self.generation_id <= 0 || self.publication_sequence <= 0 {
+            return Err(invalid("invalid Private publication event").into());
+        }
+        Ok(event_identity(blake3::derive_key(
+            "rfc-mcp Private publication event v1",
+            &serde_json::to_vec(self)?,
+        ))
+        .0)
+    }
+}
+
 pub enum Command {
     FeedPoll(FeedPoll),
     Sync(SyncRequested),
     Generation(GenerationCommitted),
     DraftGeneration(DraftGenerationCommitted, Uuid),
+    PrivatePublication(PrivatePublication, Uuid),
 }
 
 impl Command {
@@ -188,6 +243,11 @@ impl Command {
                 }
                 Ok(Self::Generation(event))
             }
+            Route::PrivatePublication => {
+                let event: PrivatePublication = serde_json::from_slice(body)?;
+                let id = event.ack_id()?;
+                Ok(Self::PrivatePublication(event, id))
+            }
         }
     }
 
@@ -196,7 +256,7 @@ impl Command {
             Self::FeedPoll(_) => None,
             Self::Sync(event) => Some(event.event_id),
             Self::Generation(event) => Some(event.event_id),
-            Self::DraftGeneration(_, id) => Some(*id),
+            Self::DraftGeneration(_, id) | Self::PrivatePublication(_, id) => Some(*id),
         }
     }
 }
@@ -210,6 +270,50 @@ fn digest(value: &str) -> Result<[u8; 32]> {
         return Err(invalid("invalid observation or manifest digest").into());
     }
     Ok(*blake3::Hash::from_hex(value)?.as_bytes())
+}
+
+#[cfg(test)]
+mod private_publication_tests {
+    use super::*;
+
+    #[test]
+    fn private_acknowledgments_bind_corpus_and_publication() {
+        let event = PrivatePublication {
+            corpus: PrivateCorpus::Rfc,
+            generation_id: 8,
+            publication_sequence: 1,
+            manifest_digest: "a".repeat(64),
+            rollback: false,
+        };
+        let id = event.ack_id().unwrap();
+        for changed in [
+            PrivatePublication {
+                corpus: PrivateCorpus::InternetDraft,
+                ..event.clone()
+            },
+            PrivatePublication {
+                generation_id: 9,
+                ..event.clone()
+            },
+            PrivatePublication {
+                publication_sequence: 2,
+                ..event.clone()
+            },
+            PrivatePublication {
+                manifest_digest: "b".repeat(64),
+                ..event.clone()
+            },
+            PrivatePublication {
+                rollback: true,
+                ..event.clone()
+            },
+        ] {
+            assert_ne!(changed.ack_id().unwrap(), id);
+        }
+        assert!(Route::for_link(Route::PrivatePublication.path(), Link::SyncServe).is_none());
+        assert!(Route::for_link(Route::Generation.path(), Link::SyncPrivateServe).is_none());
+        assert!(Route::for_link(Route::DraftGeneration.path(), Link::SyncPrivateServe).is_none());
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

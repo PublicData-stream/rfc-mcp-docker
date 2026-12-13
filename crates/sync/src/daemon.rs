@@ -15,7 +15,7 @@ use crate::{
 use rfc_core::ServingMode;
 use rfc_mcp_docker::control::{
     self, Client, Command, DraftGenerationCommitted, GenerationCommitted, Keys, Link, Outcome,
-    Rejection, SyncRequested, jitter,
+    PrivateCorpus, PrivatePublication, Rejection, SyncRequested, jitter,
 };
 use rfc_storage::{fixture_boundary, postgres::Result};
 use serde_json::json;
@@ -85,15 +85,58 @@ pub async fn run_daemon() -> Result<()> {
     result
 }
 
-pub(crate) fn control_settings() -> Result<(SocketAddr, SocketAddr, Keys, Keys)> {
-    let listen = control::address(&env::var("RFC_SYNC_CONTROL_BIND")?)?;
-    let notify = control::address(&env::var("RFC_SYNC_SERVE_ADDR")?)?;
-    let feed_keys = Keys::load(Link::FeedSync)?;
-    let notify_keys = Keys::load(Link::SyncServe)?;
-    if feed_keys.overlaps(&notify_keys) {
-        return Err("feed and notification key sets overlap".into());
+struct ControlSettings {
+    listen: SocketAddr,
+    feed: Keys,
+    public: Option<Client>,
+    private: Option<Client>,
+}
+
+impl ControlSettings {
+    fn load(config: &SyncConfig) -> Result<Self> {
+        let listen = control::address(&env::var("RFC_SYNC_CONTROL_BIND")?)?;
+        let feed = Keys::load(Link::FeedSync)?;
+        let load = |mode, link, variable| -> Result<Option<(SocketAddr, Keys)>> {
+            if !config.serves(mode) {
+                return Ok(None);
+            }
+            Ok(Some((
+                control::address(&env::var(variable)?)?,
+                Keys::load(link)?,
+            )))
+        };
+        let public = load(ServingMode::Public, Link::SyncServe, "RFC_SYNC_SERVE_ADDR")?;
+        let private = load(
+            ServingMode::Private,
+            Link::SyncPrivateServe,
+            "RFC_SYNC_PRIVATE_SERVE_ADDR",
+        )?;
+        if public.as_ref().is_some_and(|(_, keys)| feed.overlaps(keys))
+            || private
+                .as_ref()
+                .is_some_and(|(_, keys)| feed.overlaps(keys))
+            || public.as_ref().zip(private.as_ref()).is_some_and(
+                |((public_addr, public_keys), (private_addr, private_keys))| {
+                    public_addr == private_addr || public_keys.overlaps(private_keys)
+                },
+            )
+        {
+            return Err(
+                "feed and mode-specific notification credentials or receivers overlap".into(),
+            );
+        }
+        Ok(Self {
+            listen,
+            feed,
+            public: public.map(|(address, keys)| Client::new(address, Link::SyncServe, keys)),
+            private: private
+                .map(|(address, keys)| Client::new(address, Link::SyncPrivateServe, keys)),
+        })
     }
-    Ok((listen, notify, feed_keys, notify_keys))
+}
+
+pub(crate) fn control_settings() -> Result<()> {
+    ControlSettings::load(&SyncConfig::load()?).map(drop)
 }
 
 async fn daemon() -> Result<()> {
@@ -117,14 +160,18 @@ async fn daemon() -> Result<()> {
             .full_reconcile_interval_seconds
             .min(settings.revalidation.interval_seconds),
     ))?;
-    let (listen, notify, feed_keys, notify_keys) = control_settings()?;
+    let ControlSettings {
+        listen,
+        feed,
+        public,
+        private,
+    } = ControlSettings::load(&config)?;
     let mut leader = Writer::connect().await?;
     leader.acquire_egress_leader().await?;
     let primary_mode = config.primary_mode();
     let dual_mode = config.serves(ServingMode::Public) && config.serves(ServingMode::Private);
     enqueue(&mut leader, None, true, primary_mode, dual_mode).await?;
     let listener = TcpListener::bind(listen).await?;
-    let notify = Client::new(notify, Link::SyncServe, notify_keys);
     let outbox_retry = schedule.outbox_retry;
     let shutdown = Shutdown::new();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -182,11 +229,22 @@ async fn daemon() -> Result<()> {
         tokio::spawn(async move { manual.serve(operator, &operator_shutdown).await });
     let services = async {
         tokio::try_join!(
-            control::serve(listener, Link::FeedSync, feed_keys, move |command| {
+            control::serve(listener, Link::FeedSync, feed, move |command| {
                 let broker = broker_control.clone();
                 async move { accept(command, &broker, primary_mode, dual_mode).await }
             }),
-            dispatch(notify, outbox_retry),
+            async {
+                match public {
+                    Some(notify) => dispatch(notify, outbox_retry).await,
+                    None => std::future::pending().await,
+                }
+            },
+            async {
+                if let Some(notify) = private {
+                    dispatch_private(notify, outbox_retry).await;
+                }
+                std::future::pending::<Result<()>>().await
+            },
             watch_leader(&leader),
         )?;
         Result::Ok(())
@@ -258,7 +316,9 @@ async fn accept(
     let event = match command {
         Command::FeedPoll(poll) => return Ok(Outcome::Feed(broker.poll(&poll))),
         Command::Sync(event) => event,
-        Command::Generation(_) | Command::DraftGeneration(..) => return Err(Rejection::Conflict),
+        Command::Generation(_) | Command::DraftGeneration(..) | Command::PrivatePublication(..) => {
+            return Err(Rejection::Conflict);
+        }
     };
     let mut writer = Writer::connect()
         .await
@@ -965,6 +1025,102 @@ async fn dispatch_draft(
     diagnostics::event(Level::Info, "draft_notification_delivered", || {
         json!({
             "publication_sequence":event.publication_sequence,"attempt":attempt,"outcome":outcome,
+        })
+    });
+    Ok(true)
+}
+
+async fn dispatch_private(mut client: Client, base_retry: Duration) {
+    loop {
+        let replay = async {
+            let writer = Writer::connect().await?;
+            while !writer.client.is_closed() {
+                let rfc =
+                    notify_private(&writer, &mut client, PrivateCorpus::Rfc, base_retry).await?;
+                let draft = notify_private(
+                    &writer,
+                    &mut client,
+                    PrivateCorpus::InternetDraft,
+                    base_retry,
+                )
+                .await?;
+                if !rfc && !draft {
+                    sleep(LOOP_TICK).await;
+                }
+            }
+            Result::Ok(())
+        };
+        let _ = replay.await;
+        diagnostics::event(Level::Warn, "private_notification_dispatcher_retry", || {
+            json!({})
+        });
+        sleep(base_retry).await;
+    }
+}
+
+async fn notify_private(
+    writer: &Writer,
+    client: &mut Client,
+    corpus: PrivateCorpus,
+    base_retry: Duration,
+) -> Result<bool> {
+    let table = match corpus {
+        PrivateCorpus::Rfc => "rfc.private_rfc_outbox",
+        PrivateCorpus::InternetDraft => "rfc.private_draft_outbox",
+    };
+    let Some(row) = writer.client.query_opt(
+        &format!("SELECT publication_sequence,generation_id,encode(manifest_digest,'hex'),action,attempts
+         FROM {table} WHERE delivered_at IS NULL AND next_attempt_at<=clock_timestamp()
+         ORDER BY next_attempt_at,publication_sequence LIMIT 1"),
+        &[],
+    ).await? else {return Ok(false);};
+    let event = PrivatePublication {
+        corpus,
+        publication_sequence: row.try_get(0)?,
+        generation_id: row.try_get(1)?,
+        manifest_digest: row.try_get(2)?,
+        rollback: row.try_get::<_, &str>(3)? == "rollback",
+    };
+    let attempts: i32 = row.try_get(4)?;
+    let retry = jitter((base_retry * (1 << attempts.min(10))).min(Duration::from_secs(3600)))
+        .as_secs() as i64;
+    let Some(claim) = writer.client.query_opt(
+        &format!("UPDATE {table} SET attempts=CASE WHEN attempts<2147483647 THEN attempts+1 ELSE attempts END,
+            next_attempt_at=clock_timestamp()+make_interval(secs=>$3::bigint)
+         WHERE publication_sequence=$1 AND attempts=$2 AND delivered_at IS NULL AND next_attempt_at<=clock_timestamp()
+         RETURNING attempts,next_attempt_at::text"),
+        &[&event.publication_sequence,&attempts,&retry],
+    ).await? else {return Ok(false);};
+    let attempt: i32 = claim.try_get(0)?;
+    let reserved: &str = claim.try_get(1)?;
+    let outcome = match client.notify_private(&event).await {
+        Ok(Outcome::Observed) => "observed",
+        Ok(Outcome::Superseded) => "superseded",
+        _ => {
+            diagnostics::event(Level::Warn, "private_notification_retry", || {
+                json!({
+                    "corpus":corpus.as_str(),"publication_sequence":event.publication_sequence,"attempt":attempt,
+                })
+            });
+            return Ok(true);
+        }
+    };
+    fixture_boundary("before_private_outbox_ack");
+    writer
+        .client
+        .execute(
+            &format!(
+                "UPDATE {table} SET delivered_at=clock_timestamp(),outcome=$4
+         WHERE publication_sequence=$1 AND attempts=$2 AND next_attempt_at=$3::text::timestamptz
+           AND delivered_at IS NULL"
+            ),
+            &[&event.publication_sequence, &attempt, &reserved, &outcome],
+        )
+        .await?;
+    fixture_boundary("after_private_outbox_ack");
+    diagnostics::event(Level::Info, "private_notification_delivered", || {
+        json!({
+            "corpus":corpus.as_str(),"publication_sequence":event.publication_sequence,"attempt":attempt,"outcome":outcome,
         })
     });
     Ok(true)
