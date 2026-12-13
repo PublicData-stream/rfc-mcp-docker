@@ -55,6 +55,8 @@ def stock_configuration(stack, mixed):
     overlay = stack.files[-1]
     settings = json.loads(overlay.read_text())
     settings["services"][phase7.SYNC]["environment"]["RFC_HTTPS_FIXTURE_UNPACED"] = "1"
+    if mixed:
+        settings["services"][phase7.SYNC]["environment"]["RFC_PHASE6_PRIVATE_ARCHIVE_INTERVAL_SECS"] = "180"
     overlay.write_text(json.dumps(settings))
     if mixed:
         # Budget only the controlled archive, while retaining the runtime's disk reserve.
@@ -88,6 +90,7 @@ def snapshot(stack):
                                   FROM rfc.sync_jobs WHERE state='succeeded' AND serving_mode='public'),
           'private_draft_items',(SELECT count(*) FROM rfc.draft_archive_work w JOIN rfc.draft_generations g
                                   ON g.id=w.generation_id WHERE g.serving_mode='private'
+                                  AND w.item LIKE 'draft-test-benchmark-series-%'
                                   AND w.outcome->'txt'->>'digest' IS NOT NULL),
           'wal_lsn',pg_current_wal_insert_lsn()::text,
           'database_bytes',pg_database_size(current_database()),
@@ -130,7 +133,7 @@ def measure(stack, source, mixed, token):
         backfill.prepare_archive(source, REVISION, revision_count=768)
         # Keep local Draft service time measurable after rapidly preparing the synthetic RFC corpus.
         (source / "draft-artifact-delay").write_text("1")
-        wait(lambda: snapshot(stack)["private_draft_items"] > captured, "Private Draft backfill progress", timeout=180)
+        wait(lambda: snapshot(stack)["private_draft_items"] > captured, "Private Draft backfill progress", timeout=360)
 
     def edge(private):
         role = "oxibelt-private" if private else "oxibelt"
@@ -200,16 +203,38 @@ def main():
     parser.add_argument("--image-prefix", required=True)
     parser.add_argument("--proxy-image", default=DEFAULT_IMAGE)
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--baseline-evidence", type=Path,
+                        help="reuse a complete RFC-only measurement from the same host and candidate images")
     args = parser.parse_args()
+    docker = ["docker", "--context", args.context]
+    postgres = next(line.split("image: ", 1)[1] for line in (ROOT / "compose.yml").read_text().splitlines()
+                    if "image: docker.io/library/postgres:" in line)
+    images = {role: f"{args.image_prefix}-{role}" for role in ("serve", "sync", "feed", "maintenance", "fixtures")}
+    images.update(postgres=postgres, proxy=args.proxy_image)
+    identities = {role: phase7.phase0.capture([*docker, "image", "inspect", "--format", "{{.Id}}", image])
+                  for role, image in images.items()}
     profiles = {}
     corpus_identity = None
-    report = {"rfc_count": RFC_COUNT, "window_seconds": WINDOW, "profiles": profiles}
+    workload = [[name, parameters] for name, parameters in WORKLOAD]
+    report = {"rfc_count": RFC_COUNT, "window_seconds": WINDOW, "image_ids": identities,
+              "workload": workload, "profiles": profiles}
+    if args.baseline_evidence is not None:
+        baseline = json.loads(args.baseline_evidence.read_text())
+        assert baseline["rfc_count"] == RFC_COUNT and baseline["window_seconds"] == WINDOW
+        assert baseline["image_ids"] == identities and baseline["workload"] == workload
+        assert set(baseline["profiles"]) == {"rfc_only"}
+        tiers = {int(clients): measurements for clients, measurements in baseline["profiles"]["rfc_only"].items()}
+        assert set(tiers) == set(benchmark.CONCURRENCY)
+        profiles["rfc_only"] = tiers
+        corpus_identity = baseline["rfc_originals_sha256"]
+        report["rfc_originals_sha256"] = corpus_identity
     with tempfile.TemporaryDirectory(prefix="rfc-phase16-capacity-", dir="/tmp") as work:
         for profile in ("rfc_only", "mixed"):
+            if profile in profiles:
+                continue
             root = Path(work) / profile
             root.mkdir()
-            with deployed(root, ["docker", "--context", args.context], args.image_prefix, "dual",
-                          args.proxy_image) as stack:
+            with deployed(root, docker, args.image_prefix, "dual", args.proxy_image) as stack:
                 mixed = profile == "mixed"
                 source = root / "seed/source"
                 print(f"Preparing the {profile} capacity corpus", flush=True)

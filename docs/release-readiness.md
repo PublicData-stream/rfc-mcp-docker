@@ -238,6 +238,9 @@ removing the production Private Mode guards.
 Supply the candidate image prefix and the intended Docker context to these
 runners. They use an isolated synthetic upstream and the existing fixture Sync
 build. The capacity runner accelerates the synthetic RFC transport; official
-acquisition retains its one-second pacing. Retain the pinned image identities,
-environment, observed outcomes, and any remaining blockers in the
+acquisition retains its one-second pacing. The fixture build also shortens the
+interval between Private Draft archive runs so the measured backfill can
+begin after the initial small publication. The worker still enforces the
+configured acquisition budgets and disk reserve. Retain the pinned image
+identities, environment, observed outcomes, and any remaining blockers in the
 [implementation status](implementation-status.md#phase-16-schema-22-integration-checkpoint).

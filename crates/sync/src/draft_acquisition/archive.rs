@@ -480,7 +480,24 @@ pub(super) async fn run(
                     return Ok(());
                 }
             }
-            if now < last.saturating_add(DAY_US) {
+            let interval = DAY_US;
+            #[cfg(feature = "phase6-fixtures")]
+            let interval = if private && crate::daemon::acquisition_fixture() {
+                match std::env::var("RFC_PHASE6_PRIVATE_ARCHIVE_INTERVAL_SECS") {
+                    Ok(value) => {
+                        let seconds: i64 = value.parse()?;
+                        if !(1..=DAY_US / 1_000_000).contains(&seconds) {
+                            return Err("invalid fixture Private archive interval".into());
+                        }
+                        seconds * 1_000_000
+                    }
+                    Err(std::env::VarError::NotPresent) => interval,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                interval
+            };
+            if now < last.saturating_add(interval) {
                 return Ok(());
             }
             if !private && ready {
