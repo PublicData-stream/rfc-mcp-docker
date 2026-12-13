@@ -4051,3 +4051,7 @@ and the Private address-accounting regression passed after the change.
 The Private-only Compose replay passed on rootful and rootless Docker,
 including publication, notifications, byte-exact reads, direct backend
 access denial, and revocation for all three application credentials.
+The dual-mode replay also passed on both engines. It exercised separate
+Public and Private edges, rejected cross-mode authorities and cursors,
+and checked missing, malformed, and conflicting context at the Private
+backend. The candidate image identities matched across the two engines.
