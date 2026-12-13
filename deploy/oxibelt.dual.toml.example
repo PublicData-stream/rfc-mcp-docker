@@ -31,9 +31,15 @@ preserve_host = true
 max_http_version = "h1"
 connect_timeout_ms = 3000
 request_timeout_ms = 20000
+# Serve can terminate a connection after responding at admission.
+pool_max_idle_per_host = 0
 
 [[routes]]
 name = "public-mcp"
 hosts = ["rfc.example.invalid"]
 path_prefix = "/mcp"
 upstream = "public-mcp"
+
+[routes.buffering]
+request = "memory"
+max_memory_body_bytes = 262144
