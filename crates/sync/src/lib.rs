@@ -51,7 +51,7 @@ pub use daemon::run_daemon;
 pub use discovery::reconcile_audited_fixture;
 pub use discovery::{Scope, reconcile};
 pub use monitor::{Command as MonitorCommand, inspect};
-pub use publication::promote;
+pub use publication::{promote, promote_mode};
 pub use recovery::{Maintenance, maintain, maintain_drafts};
 pub use xml::validate_feed;
 
@@ -155,9 +155,10 @@ impl Writer {
                     &format!(
                         "UPDATE rfc.sync_jobs SET generation_id = $2,
                     expected_publication_sequence = (SELECT publication_sequence FROM {pointer})
-                 WHERE id = $1 AND state = 'running'"
+                 WHERE id = $1 AND state = 'running'
+                   AND coalesce(to_jsonb(sync_jobs)->>'serving_mode','public')=$3"
                     ),
-                    &[&job, &id],
+                    &[&job, &id, &mode.as_str()],
                 )
                 .await?;
             if attached != 1 {

@@ -86,6 +86,22 @@ impl Report {
                 )?,
             }
             writeln!(output, "Source rights epoch {}", db.rights_epoch)?;
+            if let Some(private) = &db.private_rfc {
+                writeln!(
+                    output,
+                    "Private RFC generation {:?}, publication sequence {}",
+                    private.generation_id, private.publication_sequence
+                )?;
+                for job in &private.jobs {
+                    writeln!(
+                        output,
+                        "Private RFC job {} {}, {} retries",
+                        job.id,
+                        job.state.label(),
+                        job.retries
+                    )?;
+                }
+            }
             if let Some(draft) = &db.draft {
                 writeln!(
                     output,

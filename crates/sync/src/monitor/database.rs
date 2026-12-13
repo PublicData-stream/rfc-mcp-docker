@@ -169,6 +169,13 @@ async fn draft_snapshot(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<D
 }
 
 #[derive(Serialize)]
+pub(super) struct PrivateRfcSnapshot {
+    pub generation_id: Option<i64>,
+    pub publication_sequence: i64,
+    pub jobs: Vec<Job>,
+}
+
+#[derive(Serialize)]
 pub(super) struct Snapshot {
     pub sampled_at_ms: i64,
     pub active_generation_id: Option<i64>,
@@ -180,6 +187,8 @@ pub(super) struct Snapshot {
     pub rights_epoch: i64,
     pub policy_documents: BTreeMap<String, i64>,
     pub draft: Option<DraftSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_rfc: Option<PrivateRfcSnapshot>,
 }
 
 pub(super) async fn read() -> std::result::Result<Snapshot, Availability> {
@@ -200,21 +209,28 @@ async fn snapshot() -> Result<Snapshot> {
         .start()
         .await?;
     let pointer = tx.query_one(
-        "SELECT generation_id, publication_sequence, (extract(epoch FROM transaction_timestamp()) * 1000)::bigint
+        "SELECT generation_id, publication_sequence, (extract(epoch FROM transaction_timestamp()) * 1000)::bigint,
+                EXISTS (SELECT FROM rfc.schema_migrations WHERE version=23)
          FROM rfc.active_generation WHERE singleton", &[],
     ).await?;
-    let rows = tx.query(
-        "WITH selected AS (
-            SELECT id FROM rfc.sync_jobs WHERE state IN ('pending', 'running')
+    let rows = tx
+        .query(
+            "WITH jobs AS (
+            SELECT *,coalesce(to_jsonb(j)->>'serving_mode','public') AS mode FROM rfc.sync_jobs j
+         ), selected AS (
+            SELECT id FROM jobs WHERE state IN ('pending', 'running')
             UNION ALL
-            (SELECT id FROM rfc.sync_jobs WHERE state IN ('succeeded', 'failed') ORDER BY id DESC LIMIT 1)
+            (SELECT DISTINCT ON (mode) id FROM jobs
+             WHERE state IN ('succeeded', 'failed') ORDER BY mode,id DESC)
          )
-         SELECT j.id, j.state, j.generation_id, j.retries, j.outcome, j.diagnostic,
+         SELECT j.id,j.mode, j.state, j.generation_id, j.retries, j.outcome, j.diagnostic,
             (extract(epoch FROM j.next_attempt_at) * 1000)::bigint AS next_attempt_ms,
             (extract(epoch FROM j.started_at) * 1000)::bigint AS started_at_ms,
             (extract(epoch FROM j.finished_at) * 1000)::bigint AS finished_at_ms
-         FROM selected JOIN rfc.sync_jobs j USING (id)", &[],
-    ).await?;
+         FROM selected JOIN jobs j USING (id) ORDER BY j.id",
+            &[],
+        )
+        .await?;
     let notification = tx.query_opt(
         "SELECT publication_sequence, generation_id, attempts, (extract(epoch FROM next_attempt_at) * 1000)::bigint
          FROM rfc.notification_outbox WHERE delivery_state = 'pending' ORDER BY publication_sequence LIMIT 1", &[],
@@ -243,6 +259,24 @@ async fn snapshot() -> Result<Snapshot> {
     ).await?.into_iter().map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<_>>()?;
     let draft = draft_snapshot(&tx).await?;
+    let private_rfc = if pointer.try_get(3)? {
+        tx.query_opt(
+            "SELECT generation_id,publication_sequence FROM rfc.private_publication_lanes
+             WHERE corpus='rfc' AND enabled",
+            &[],
+        )
+        .await?
+        .map(|row| -> Result<_> {
+            Ok(PrivateRfcSnapshot {
+                generation_id: row.try_get(0)?,
+                publication_sequence: row.try_get(1)?,
+                jobs: Vec::new(),
+            })
+        })
+        .transpose()?
+    } else {
+        None
+    };
     tx.commit().await?;
 
     let mut snapshot = Snapshot {
@@ -256,9 +290,17 @@ async fn snapshot() -> Result<Snapshot> {
         rights_epoch: epoch,
         policy_documents,
         draft,
+        private_rfc,
     };
     for row in rows {
+        let private = row.try_get::<_, &str>("mode")? == "private";
         let job = Job::read(row)?;
+        if private {
+            if let Some(lane) = &mut snapshot.private_rfc {
+                lane.jobs.push(job);
+            }
+            continue;
+        }
         match job.state {
             JobState::Pending => snapshot.pending_job = Some(job),
             JobState::Running => snapshot.running_job = Some(job),
