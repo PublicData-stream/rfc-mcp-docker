@@ -80,8 +80,9 @@ async fn run(args: &[String]) -> ProbeResult {
             Ok(())
         }
         [option] if option == "--phase1-check-storage" => {
-            let reader = Reader::connect().await?;
-            BlobReader::open_serve(&mirror_root(), rfc_core::ServingMode::Public)?;
+            let mode = public::serving_mode()?;
+            let reader = Reader::connect_mode(mode).await?;
+            BlobReader::open_serve(&mirror_root(), mode)?;
             let (active, mut sequence) = reader.active().await?;
             if active.is_some() {
                 sequence = reader

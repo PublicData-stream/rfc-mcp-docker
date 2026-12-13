@@ -38,9 +38,11 @@ impl FileSettings {
         match self.mode()? {
             ServingMode::Public if self.private_auth.is_none() => Ok(()),
             ServingMode::Public => Err(invalid("Public Serve cannot configure private_auth")),
-            // Do not enable a license-bypassing listener until its database,
-            // mirror and authentication boundaries have been implemented.
-            ServingMode::Private => Err(invalid("private serving mode is not available")),
+            ServingMode::Private if self.private_auth.is_none() => Err(invalid("private_auth")),
+            ServingMode::Private if self.draft.allow_sample => {
+                Err(invalid("draft.allow_sample in Private Mode"))
+            }
+            ServingMode::Private => Ok(()),
         }
     }
 }
@@ -134,6 +136,9 @@ fn override_value<T: str::FromStr>(name: &str, fallback: T) -> io::Result<T> {
 pub(super) fn load() -> io::Result<(FileSettings, PoolConfig)> {
     let mut file = load_file()?;
     file.validate_mode()?;
+    if file.mode()? == ServingMode::Private {
+        return Err(invalid("private serving mode is not available"));
+    }
     let pool = file
         .database
         .take()

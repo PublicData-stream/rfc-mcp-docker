@@ -716,6 +716,10 @@ pub fn check_private_ingress() -> ProbeResult {
     Ok(())
 }
 
+pub fn serving_mode() -> io::Result<rfc_core::ServingMode> {
+    config::load()?.0.mode()
+}
+
 pub async fn refresh_oidc_keys() -> ProbeResult {
     private_auth::refresh_oidc_keys(config::private_auth_settings()?).await?;
     println!("Private OIDC key snapshot refreshed");
@@ -787,6 +791,13 @@ pub async fn run() -> ProbeResult {
         .collect::<io::Result<Vec<_>>>()?;
     let (mut settings, pool_config) = config::load()?;
     let mode = settings.mode()?;
+    if mode == rfc_core::ServingMode::Private {
+        if !proxies.is_empty() {
+            return Err(invalid("Private Serve authenticates direct TLS peers").into());
+        }
+        // Reject a mismatched role or schema before binding ingress.
+        rfc_storage::postgres::Reader::connect_mode(mode).await?;
+    }
     if env::var_os("RFC_MIRROR_LAYOUT").is_some() || mode == rfc_core::ServingMode::Private {
         rfc_storage::blob::BlobReader::open_serve(&rfc_storage::postgres::mirror_root(), mode)?;
     }

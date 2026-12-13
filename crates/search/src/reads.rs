@@ -321,7 +321,7 @@ async fn lookup(guard: &GenerationReadGuard<'_>, id: i32) -> Result<(Source, Str
         .query_opt(DOCUMENT, &[&generation(guard)?, &id])
         .await?;
     let row = row.ok_or(SearchError::RfcNotFound)?;
-    Ok((Source::from_row(&row)?, row.get(10)))
+    Ok((Source::from_row(&row, guard)?, row.get(10)))
 }
 
 impl Search {

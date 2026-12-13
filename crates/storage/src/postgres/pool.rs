@@ -517,7 +517,8 @@ impl ServePool {
         let client = lease.session.client.as_mut().expect("leased client");
         let result = timeout_at(deadline, async {
             let Some(guard) =
-                crate::draft::DraftReadGuard::public(client, pinned, allow_sample).await?
+                crate::draft::DraftReadGuard::serving(client, self.0.mode, pinned, allow_sample)
+                    .await?
             else {
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(None);
             };
@@ -588,8 +589,13 @@ impl ServePool {
         let lease = self.acquire(class, deadline).await?;
         let client = lease.session.client.as_ref().expect("leased client");
         let row = timeout_at(deadline, client.query_one(
-            "SELECT EXISTS (SELECT FROM draft_public_generations WHERE active_sequence IS NOT NULL
-                 AND (manifest_format = 9 OR $1::boolean))",
+            match self.0.mode {
+                ServingMode::Public => "SELECT EXISTS (SELECT FROM draft_public_generations WHERE active_sequence IS NOT NULL
+                     AND (manifest_format = 9 OR $1::boolean))",
+                ServingMode::Private => "SELECT EXISTS (SELECT FROM rfc_private_read.draft_generations g
+                    WHERE g.active_sequence IS NOT NULL AND EXISTS (SELECT FROM rfc_private_read.draft_revisions r
+                        WHERE r.generation_id=g.id)) AND NOT $1::boolean",
+            },
             &[&allow_sample],
         )).await.map_err(|_| PoolError::Deadline)??;
         self.release(class, lease.session);

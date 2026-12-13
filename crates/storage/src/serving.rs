@@ -97,6 +97,23 @@ impl PrivateApproval {
     pub fn matches(&self, mode: ServingMode, member: &ValidatedMember) -> bool {
         Self::for_member(mode, member).as_ref() == Some(self)
     }
+
+    /// Check the identity carried by a format-6 member in the Private read
+    /// projection. Publication independently verifies its source observation.
+    pub fn matches_rfc_txt(
+        &self,
+        generation: GenerationId,
+        rfc: rfc_core::RfcNumber,
+        digest: BlobDigest,
+        byte_length: u64,
+    ) -> bool {
+        self.generation == generation.get()
+            && self.corpus == ApprovalCorpus::Rfc
+            && self.upstream_id == rfc.get().to_string()
+            && self.representation == Representation::Txt
+            && self.digest == digest.to_string()
+            && self.byte_length == byte_length
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
