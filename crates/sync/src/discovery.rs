@@ -292,6 +292,11 @@ async fn execute_with_fixture(
         let _corpus = shutdown
             .until(deadline, writer.acquire_coordinator())
             .await?;
+        if mode == ServingMode::Private {
+            let tx = writer.client.transaction().await?;
+            crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
+            tx.commit().await?;
+        }
         Spool::sweep().await?;
         config.preflight()?;
         run.phase(Phase::Recovery);
@@ -755,6 +760,9 @@ async fn discover(
         if let Some((job, mut private_selection)) = private_selection {
             let attempt = async {
                 shutdown.check()?;
+                let tx = writer.client.transaction().await?;
+                crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
+                tx.commit().await?;
                 let mut resumed = Report::default();
                 if resume_candidate(writer, ServingMode::Private, job, &mut resumed).await? {
                     let generation = resumed

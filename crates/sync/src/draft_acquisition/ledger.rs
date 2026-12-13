@@ -276,11 +276,8 @@ pub(crate) async fn verify_private_journal(tx: &tokio_postgres::Transaction<'_>)
     if journal_directory()?.is_none() {
         return Err("Private acquisition requires RFC_POLICY_JOURNAL_DIR".into());
     }
-    tx.query_one(
-        "SELECT pg_catalog.pg_advisory_xact_lock_shared(-4::bigint)",
-        &[],
-    )
-    .await?;
+    tx.query_one("SELECT rfc.lock_private_policy_read()", &[])
+        .await?;
     verify_journal(tx).await
 }
 

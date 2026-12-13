@@ -413,8 +413,10 @@ The Phase 16 Private worker uses its own `[ingestion.private_draft]` settings,
 archive budget, staging directory, and publication sequence. It requires an
 inspection review reference and a complete archive budget. Its automatic
 promotion requires a closed inventory, classified coverage, byte-verified
-batches, and the current trusted safety epoch. The Public Draft worker runs
-on its own schedule. RFC reconciliation can preempt either Draft worker.
+batches, and the current trusted safety epoch. The Public and Private Draft
+workers can run concurrently on independent schedules and budget state. Both
+use the same HTTPS pacing gate and reserve capacity for overlapping writes.
+RFC reconciliation preempts both Draft workers.
 
 Add `--mode private` to `draft status --json`, `draft archive pause`,
 `draft archive resume`, `draft archive retry`, and `draft archive review-gap`

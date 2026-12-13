@@ -62,7 +62,7 @@ Choose one Private credential mechanism.
 | Mechanism | TOML example | Material under the Private auth directory |
 | --- | --- | --- |
 | mTLS | [serve.private-mtls.toml.example](../deploy/serve.private-mtls.toml.example) | `server.crt`, `server.key`, `client-ca.crt`, and `clients.json` containing lowercase SHA-256 fingerprints of allowed DER client leaf certificates. |
-| Static bearer | [serve.private-bearer.toml.example](../deploy/serve.private-bearer.toml.example) | `server.crt`, `server.key`, and `credentials.json` containing entries with the lowercase SHA-256 `verifier` of the exact bearer token, and integer Unix-second `not_before` and `expires_at` cutoffs. |
+| Static bearer | [serve.private-bearer.toml.example](../deploy/serve.private-bearer.toml.example) | `server.crt`, `server.key`, and `credentials.json` containing entries with the lowercase SHA-256 `verifier` of the 32-byte secret and integer Unix-second `not_before` and `expires_at` cutoffs. Clients send the unpadded base64url encoding of that secret. |
 | OIDC | [serve.private-oidc.toml.example](../deploy/serve.private-oidc.toml.example) | `server.crt`, `server.key`, `subjects.json` with a `subjects` array and optional `revoked_token_ids` array, and `jwks.json` produced by the refresh service. Configure the issuer, JWKS URL, exact external MCP resource URL, and an optional `provider_ca_file`. |
 
 For example, fingerprint a client certificate with

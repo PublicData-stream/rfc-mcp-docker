@@ -65,6 +65,9 @@ impl Report {
                 )?;
             }
             writeln!(output, "Draft Sync {}", live.draft.label())?;
+            if !live.private_draft.disabled() {
+                writeln!(output, "Private Draft Sync {}", live.private_draft.label())?;
+            }
             if let Some(run) = &live.last {
                 write_run(output, "Last run", run)?;
             }

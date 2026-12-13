@@ -661,7 +661,7 @@ async fn worker(
     let primary = config.primary_mode();
     let mut daily = Instant::now() + jitter(schedule.daily);
     let mut hourly = Instant::now() + jitter(schedule.hourly);
-    let mut draft = None;
+    let mut drafts: [Option<DraftTask>; 2] = [None, None];
     let draft_configs = [
         config
             .ingestion
@@ -670,13 +670,16 @@ async fn worker(
             .then_some(&config.ingestion.draft),
         config.ingestion.private_draft.as_ref(),
     ];
-    if draft_configs.iter().any(Option::is_some) {
-        live.draft(DraftWork::Idle);
+    let draft_modes = [ServingMode::Public, ServingMode::Private];
+    for (mode, settings) in draft_modes.into_iter().zip(draft_configs) {
+        if settings.is_some() {
+            live.draft(mode, DraftWork::Idle);
+        }
     }
     let mut draft_due = [Instant::now(); 2];
     while shutdown.check().is_ok() {
         if let Some(scope) = manual.claim() {
-            stop_draft(&mut draft).await;
+            stop_drafts(&mut drafts).await;
             let run = live.start(scope, None);
             let result = discovery::execute(&run, &config, upstream, shutdown).await;
             live.finish();
@@ -699,7 +702,7 @@ async fn worker(
         }
         match next {
             Ok(NextJob::Ready(job)) => {
-                stop_draft(&mut draft).await;
+                stop_drafts(&mut drafts).await;
                 let companion = if dual && job.mode == ServingMode::Public {
                     match claim(&mut writer, false, true).await {
                         Ok(NextJob::Ready(private)) => Some(private.id),
@@ -727,7 +730,7 @@ async fn worker(
                 }
             }
             Ok(NextJob::Idle) if Instant::now() >= hourly => {
-                stop_draft(&mut draft).await;
+                stop_drafts(&mut drafts).await;
                 hourly = Instant::now() + jitter(schedule.hourly);
                 let changed = catalog_changed(
                     upstream,
@@ -758,29 +761,34 @@ async fn worker(
             }
             other => {
                 let now = Instant::now();
-                let due = draft_configs
-                    .iter()
-                    .enumerate()
-                    .filter(|(lane, settings)| settings.is_some() && draft_due[*lane] <= now)
-                    .min_by_key(|(lane, _)| draft_due[*lane]);
-                if matches!(other, Ok(NextJob::Idle | NextJob::Waiting(_)))
-                    && let Some((lane, Some(settings))) = due
-                    && draft.as_ref().is_none_or(
-                        |(_, job): &(Shutdown, tokio::task::JoinHandle<()>)| job.is_finished(),
-                    )
-                {
-                    stop_draft(&mut draft).await;
+                for (lane, settings) in draft_configs.into_iter().enumerate() {
+                    let Some(settings) = settings.filter(|_| {
+                        matches!(other, Ok(NextJob::Idle | NextJob::Waiting(_)))
+                            && draft_due[lane] <= now
+                            && drafts[lane]
+                                .as_ref()
+                                .is_none_or(|(_, job)| job.is_finished())
+                    }) else {
+                        continue;
+                    };
+                    stop_draft(&mut drafts[lane]).await;
                     let draft_config = (*settings).clone();
-                    let accepted = config.ingestion.max_accepted_bytes;
+                    let accepted = config.ingestion.max_accepted_bytes
+                        + if draft_configs[1 - lane].is_some() {
+                            crate::draft_acquisition::PEER_CAPACITY_RESERVE
+                        } else {
+                            0
+                        };
+                    let mode = draft_modes[lane];
                     let upstream = upstream.clone();
                     let live = live.clone();
                     let stop = Shutdown::new();
                     let child = stop.clone();
-                    live.draft(DraftWork::Running);
-                    draft = Some((
+                    live.draft(mode, DraftWork::Running);
+                    drafts[lane] = Some((
                         stop,
                         tokio::spawn(async move {
-                            let result = if lane == 0 {
+                            let result = if mode == ServingMode::Public {
                                 crate::draft_acquisition::run(
                                     &draft_config,
                                     &upstream,
@@ -805,12 +813,12 @@ async fn worker(
                                 }
                                 Err(_) => DraftWork::Failed,
                             };
-                            live.draft(state);
+                            live.draft(mode, state);
                             if !matches!(state, DraftWork::Idle) {
                                 diagnostics::event(
                                     Level::Warn,
                                     "draft_work_deferred",
-                                    || json!({"state":state,"mode":if lane==0{"public"}else{"private"}}),
+                                    || json!({"state":state,"mode":mode.as_str()}),
                                 );
                             }
                         }),
@@ -825,15 +833,22 @@ async fn worker(
             }
         }
         if writer.client.is_closed() {
-            stop_draft(&mut draft).await;
+            stop_drafts(&mut drafts).await;
             return Err("synchronization worker lost its database connection".into());
         }
     }
-    stop_draft(&mut draft).await;
+    stop_drafts(&mut drafts).await;
     Ok(())
 }
 
-async fn stop_draft(task: &mut Option<(Shutdown, tokio::task::JoinHandle<()>)>) {
+type DraftTask = (Shutdown, tokio::task::JoinHandle<()>);
+
+async fn stop_drafts(tasks: &mut [Option<DraftTask>; 2]) {
+    let [public, private] = tasks;
+    tokio::join!(stop_draft(public), stop_draft(private));
+}
+
+async fn stop_draft(task: &mut Option<DraftTask>) {
     if let Some((stop, mut job)) = task.take() {
         stop.stop();
         let result = match timeout(Duration::from_secs(5), &mut job).await {
@@ -1131,23 +1146,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn preemption_reaps_a_draft_worker_that_ignores_cancellation() {
-        let stop = Shutdown::new();
-        let worker_stop = stop.clone();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (released, owns_resource) = tokio::sync::oneshot::channel::<()>();
-        let worker = tokio::spawn(async move {
-            started.send(()).unwrap();
-            worker_stop.cancelled().await;
-            std::future::pending::<()>().await;
-            let _ = released.send(());
-        });
-        ready.await.unwrap();
-        let mut draft = Some((stop, worker));
-        timeout(Duration::from_secs(7), stop_draft(&mut draft))
+    async fn preemption_reaps_both_draft_workers_that_ignore_cancellation() {
+        let mut workers = [None, None];
+        let mut held = Vec::new();
+        for task in &mut workers {
+            let stop = Shutdown::new();
+            let worker_stop = stop.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (released, owns_resource) = tokio::sync::oneshot::channel::<()>();
+            let worker = tokio::spawn(async move {
+                started.send(()).unwrap();
+                worker_stop.cancelled().await;
+                std::future::pending::<()>().await;
+                let _ = released.send(());
+            });
+            ready.await.unwrap();
+            *task = Some((stop, worker));
+            held.push(owns_resource);
+        }
+        timeout(Duration::from_secs(7), stop_drafts(&mut workers))
             .await
             .unwrap();
-        assert!(draft.is_none());
-        assert!(owns_resource.await.is_err());
+        assert!(workers.iter().all(Option::is_none));
+        for owns_resource in held {
+            assert!(owns_resource.await.is_err());
+        }
     }
 }
