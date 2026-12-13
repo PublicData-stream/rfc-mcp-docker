@@ -1,0 +1,34 @@
+[runtime]
+linux_only = true
+read_only_rootfs_compatible = true
+memory_only_state = true
+unprivileged_mode = true
+
+[runtime.accept]
+workers = 1
+
+[runtime.hardening.seccomp]
+expectation = "required"
+
+[listeners]
+https_bind = "127.0.0.1:8443"
+http1 = true
+http2 = true
+http3 = false
+
+[tls]
+cert_chain = "fullchain.pem"
+private_key = "privkey.pem"
+
+[[stream_listeners]]
+name = "private-mcp"
+network = "tcp"
+bind = "0.0.0.0:9443"
+connect_timeout_ms = 3000
+idle_timeout_ms = 75000
+proxy_protocol_egress = "off"
+
+[[stream_listeners.sni_rules]]
+name = "private-mcp-host"
+server_names = ["rfc-private.example.invalid"]
+target = "172.30.71.2:8780"

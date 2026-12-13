@@ -3945,3 +3945,26 @@ The Private Draft worker has separate scheduling, admission budgets, staging,
 coverage review, and sequence checks. All-feature Clippy and workspace tests
 passed for the Draft worker changes. The full archive replay and production
 configuration activation remain pending.
+
+### Authenticated Private reads, notifications, and deployment
+
+The native Private ingress fixture passed mTLS, static bearer, and OIDC
+authentication. The MCP HTTP smoke passed its 258 request mutations. The
+control tests passed with separate Private notification identities and
+corpus-bound acknowledgments.
+
+The Public, Private-only, and dual-mode Compose models rendered successfully.
+The configuration probe checked role credentials, read-only projection mounts,
+ingress and notification networks, and the unchanged Public Serve definition
+in the dual model. The OxiBelt stream fixture on disposable rootful Docker
+used strict dataplane digest
+`sha256:43558e73ad7d70d89587fe971120d80d348595b8756fd2db64f75c930d4f7389`.
+It confirmed that clients saw Serve's TLS certificate, Serve required the
+native client certificate, allowlist revocation took effect, and the stream
+route rejected an unconfigured SNI name.
+
+The Phase 0 official RFC spot-check captured the catalog prefix, RFC 2119
+and RFC 8174 TXT, and RFC 9110 XML. The integrated offline Compose and
+Minikube matrices and the bounded official RFC and Draft acquisition
+validation still gate removal of the startup guards. The Compose deployment
+examples require an activation-qualified build.

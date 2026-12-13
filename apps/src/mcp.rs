@@ -97,6 +97,12 @@ pub fn router() -> Router {
     transport(Probe, None, Vec::new())
 }
 
+#[cfg(feature = "phase16-fixtures")]
+pub(crate) fn ingress_fixture_router(hosts: Vec<String>) -> Router {
+    let hosts = (!hosts.is_empty()).then_some(hosts);
+    transport(Probe, hosts, Vec::new())
+}
+
 pub(crate) fn transport<S: ServerHandler + Clone>(
     handler: S,
     allowed_hosts: Option<Vec<String>>,

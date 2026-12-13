@@ -1,0 +1,16 @@
+serving_mode = "private"
+
+[draft]
+expose = true
+
+[private_auth]
+certificate_file = "/run/private-auth/server.crt"
+private_key_file = "/run/private-auth/server.key"
+
+[private_auth.mechanism]
+method = "oidc"
+issuer = "https://id.example.invalid"
+resource = "https://rfc-private.example.invalid/mcp"
+jwks_url = "https://id.example.invalid/jwks"
+jwks_file = "/run/private-auth/jwks.json"
+subjects_file = "/run/private-auth/subjects.json"

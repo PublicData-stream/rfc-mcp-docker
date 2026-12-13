@@ -106,9 +106,32 @@ pub async fn prepare_public() -> Result<()> {
     prepare(ServingMode::Public).await
 }
 
+pub async fn prepare_private() -> Result<()> {
+    let config = crate::config::SyncConfig::load()?;
+    if !config.serves(ServingMode::Private) {
+        return Err("Private projection requires Private Sync configuration".into());
+    }
+    prepare(ServingMode::Private).await
+}
+
 pub(crate) async fn prepare(mode: ServingMode) -> Result<()> {
-    let writer = Writer::connect().await?;
+    let mut writer = Writer::connect().await?;
     let _coordinator = writer.acquire_coordinator().await?;
+    if mode == ServingMode::Private {
+        let tx = writer.client.transaction().await?;
+        crate::draft_acquisition::ledger::verify_private_journal(&tx).await?;
+        let lanes: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM rfc.private_publication_lanes WHERE enabled",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if lanes != 2 {
+            return Err("Private RFC and Draft database lanes must be provisioned".into());
+        }
+        tx.commit().await?;
+    }
     let mirror = BlobWriter::open(&mirror_root())?;
     mirror.prepare_projection(mode)?;
     for corpus in [Corpus::Rfc, Corpus::Draft] {

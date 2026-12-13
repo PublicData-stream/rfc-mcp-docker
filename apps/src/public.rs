@@ -729,7 +729,7 @@ pub async fn refresh_oidc_keys() -> ProbeResult {
 #[cfg(feature = "phase16-fixtures")]
 pub async fn ingress_fixture() -> ProbeResult {
     let authentication = Authentication::load(config::private_auth_settings()?)?;
-    let router = super::mcp::router()
+    let router = super::mcp::ingress_fixture_router(settings("RFC_MCP_HOSTS")?)
         .route(RESOURCE_METADATA, get(|| async { StatusCode::NOT_FOUND }))
         .route_layer(middleware::from_fn_with_state(
             authentication.clone(),

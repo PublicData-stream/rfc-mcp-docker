@@ -2,6 +2,9 @@
 
 The production profile runs one serve, one sync, one feed, and PostgreSQL 19. It requires a qualified Linux Docker host, an existing HTTPS reverse proxy, and a dedicated Docker ingress network shared with that proxy. Follow the [deployment prerequisites](deployment-prerequisites.md).
 
+See [Private MCP with OxiBelt](private-serving.md) for the private-only and
+dual-mode overlays, end-to-end Private TLS, and separate Serve credentials.
+
 ## Provision
 
 1. Use the four qualified image references in a private copy of [the environment example](../deploy/compose.env.example). For a registry release, use the four published index digests and verify the host's CPU baseline. For a local build, build the `serve`, `sync`, `feed`, and `maintenance` Dockerfile targets and set their tags in that file. [GHCR release and digest verification](ghcr-release.md)

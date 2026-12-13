@@ -1,0 +1,16 @@
+schema_version = 2
+serving_modes = ["private"]
+
+[ingestion.private_draft]
+enabled = true
+inspection_review_ref = ""
+
+# Replace the example limits and reference with the authorized budget.
+[ingestion.private_draft.archive]
+budget_ref = ""
+daily_https_starts = 480
+daily_rsync_listings = 12
+daily_https_bytes = 536870912
+daily_rsync_bytes = 2147483648
+daily_runtime_seconds = 4200
+projected_storage_bytes = 68719476736

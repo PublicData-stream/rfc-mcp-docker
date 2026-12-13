@@ -1,0 +1,6 @@
+local   all  postgres                             peer
+local   all  all                                  reject
+hostssl rfc  rfc_serve_private  172.30.71.16/28   scram-sha-256
+hostssl rfc  rfc_sync           172.30.70.32/28   scram-sha-256
+host    all  all                0.0.0.0/0         reject
+host    all  all                ::/0              reject

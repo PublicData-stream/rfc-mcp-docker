@@ -65,6 +65,9 @@ async fn run(args: &[String]) -> ProbeResult {
             Ok(())
         }
         [option] if option == "--check-config" => check_config(),
+        [option] if option == "--prepare-private-projection" => {
+            rfc_mcp_docker_sync::prepare_private_projection().await
+        }
         [option] if option == "--prepare-public-projection" => {
             rfc_mcp_docker_sync::prepare_public_projection().await
         }
