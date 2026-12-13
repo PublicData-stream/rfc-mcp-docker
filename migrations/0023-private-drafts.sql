@@ -409,6 +409,42 @@ CREATE VIEW rfc_private_read.rfc_approvals WITH (security_barrier=true) AS
 SELECT a.generation_id,a.rfc_id,a.representation,a.approval
 FROM rfc.private_rfc_approvals a JOIN rfc_private_read.generations g ON g.id=a.generation_id;
 
+-- Keep the indexed search interface. Its Private search capability comes
+-- from the sealed operational approval, separately from the original rights.
+CREATE OR REPLACE VIEW rfc_private_read.source_rights WITH (security_barrier=true) AS
+SELECT a.generation_id,a.rfc_id,coalesce(rights.identity,a.approval_digest)::rfc.digest AS identity,
+       jsonb_build_object('search',true,'private_approval',a.approval,'classified_rights',rights.evidence) AS evidence
+FROM rfc.private_rfc_approvals a
+JOIN rfc_private_read.generations g ON g.id=a.generation_id
+JOIN rfc_private_read.generation_documents m ON (m.generation_id,m.rfc_id)=(a.generation_id,a.rfc_id)
+LEFT JOIN rfc.source_rights rights ON (rights.generation_id,rights.rfc_id)=(a.generation_id,a.rfc_id)
+WHERE a.representation='txt';
+
+CREATE OR REPLACE VIEW rfc_private_read.generation_documents WITH (security_barrier=true) AS
+SELECT m.* FROM rfc.generation_documents m JOIN rfc_private_read.generations g ON g.id=m.generation_id
+WHERE EXISTS (SELECT FROM rfc.private_rfc_approvals a
+              WHERE (a.generation_id,a.rfc_id,a.representation)=(m.generation_id,m.rfc_id,'metadata'))
+  AND NOT EXISTS (SELECT FROM rfc.effective_restriction_domains hold
+                  WHERE hold.corpus='rfc' AND hold.reason='legal_takedown'
+                    AND hold.upstream_id=m.rfc_id::text);
+
+CREATE OR REPLACE VIEW rfc_private_read.rfc_approvals WITH (security_barrier=true) AS
+SELECT a.generation_id,a.rfc_id,a.representation,a.approval
+FROM rfc.private_rfc_approvals a
+JOIN rfc_private_read.generation_documents m USING (generation_id,rfc_id);
+
+CREATE OR REPLACE VIEW rfc_private_read.rfc_relations WITH (security_barrier=true) AS
+SELECT edge.* FROM rfc.rfc_relations edge
+JOIN rfc_private_read.generation_documents member
+     ON (member.generation_id,member.rfc_id)=(edge.generation_id,edge.source_rfc)
+WHERE NOT EXISTS (SELECT FROM rfc.effective_restriction_domains hold
+                  WHERE hold.corpus='rfc' AND hold.reason='legal_takedown'
+                    AND hold.upstream_id=edge.target_rfc::text);
+
+CREATE OR REPLACE VIEW rfc_private_read.edge_evidence WITH (security_barrier=true) AS
+SELECT e.* FROM rfc.edge_evidence e
+JOIN rfc_private_read.rfc_relations edge USING (generation_id,source_rfc,kind,target_rfc);
+
 CREATE FUNCTION rfc_private_read.lock_draft(target bigint) RETURNS boolean
 LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path=pg_catalog,rfc_private_read,pg_temp AS $$
 BEGIN
