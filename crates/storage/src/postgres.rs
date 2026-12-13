@@ -445,6 +445,7 @@ impl RuntimeRole {
                 [
                     "draft_begin_private(bigint):EXECUTE",
                     "draft_promote_private(bigint,bigint,boolean,bytea):EXECUTE",
+                    "lock_private_policy_read():EXECUTE",
                     "private_draft_denied(text,smallint):EXECUTE",
                     "record_private_draft_approval(bigint,text,smallint,text,jsonb,jsonb):EXECUTE",
                     "private_draft_approvals:SELECT",

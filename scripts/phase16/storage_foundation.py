@@ -149,10 +149,13 @@ def run(context, image=None):
                 who + f"UPDATE rfc_{scope}_read.generations SET state='published';", fail=True)
             assert "permission denied" in sql(who + "SELECT * FROM rfc.restriction_clarifications;", fail=True)
             assert "permission denied" in sql(who + "SELECT pg_advisory_xact_lock_shared(123456);", fail=True)
+            assert "permission denied" in sql(who + "SELECT rfc.lock_private_policy_read();", fail=True)
             assert "permission denied" in sql(who + "SELECT * FROM rfc.private_draft_outbox;", fail=True)
         assert "Private Draft lane is disabled" in sql("""SET SESSION AUTHORIZATION rfc_sync;
             SELECT pg_try_advisory_lock(-1::bigint);
             SELECT rfc.draft_begin_private(0);""", fail=True)
+        assert "permission denied" in sql("SET ROLE rfc_sync; SELECT pg_advisory_xact_lock_shared(123456);", fail=True)
+        assert sql("SET ROLE rfc_sync; SELECT rfc.lock_private_policy_read();") == ""
         assert "Public publication" in sql("""BEGIN;
             UPDATE rfc.private_publication_lanes SET enabled=true WHERE corpus='internet_draft';
             SET SESSION AUTHORIZATION rfc_sync;

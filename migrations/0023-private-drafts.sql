@@ -57,6 +57,13 @@ CREATE TABLE rfc.private_draft_archive_control (LIKE rfc.draft_archive_control I
 INSERT INTO rfc.private_draft_archive_control DEFAULT VALUES;
 CREATE TABLE rfc.private_draft_archive_reviews (LIKE rfc.draft_archive_reviews INCLUDING ALL);
 
+CREATE FUNCTION rfc.lock_private_policy_read() RETURNS void
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+    SELECT pg_catalog.pg_advisory_xact_lock_shared(-4::bigint)
+$$;
+REVOKE ALL ON FUNCTION rfc.lock_private_policy_read() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION rfc.lock_private_policy_read() TO rfc_sync;
+
 CREATE TABLE rfc.private_draft_approvals (
     generation_id bigint NOT NULL,
     name text COLLATE "C" NOT NULL,
