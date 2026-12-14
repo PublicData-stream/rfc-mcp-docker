@@ -1,0 +1,237 @@
+# Apply in the RFC MCP namespace after creating the referenced ConfigMaps,
+# Secrets, and mirror claim. See docs/private-serving.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rfc-private-serve
+spec:
+  selector:
+    app.kubernetes.io/name: rfc-mcp
+    app.kubernetes.io/component: private-serve
+  ports:
+    - {name: backend-mtls, port: 8780, targetPort: 8780}
+    - {name: sync-notify, port: 8782, targetPort: 8782}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rfc-private-serve
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rfc-mcp
+      app.kubernetes.io/component: private-serve
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rfc-mcp
+        app.kubernetes.io/component: private-serve
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 25
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: install-credentials
+          image: rfc-mcp-local-serve:local
+          command: [/bin/sh, -ec, 'umask 077; for file in /input/*; do cp "$file" "/run/private-auth/${file##*/}"; done']
+          securityContext: &confined
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: credentials, mountPath: /input, readOnly: true}
+            - {name: runtime, mountPath: /run/private-auth}
+      containers:
+        - name: serve
+          image: rfc-mcp-local-serve:local
+          securityContext: *confined
+          ports:
+            - {name: backend-mtls, containerPort: 8780}
+            - {name: sync-notify, containerPort: 8782}
+          env:
+            - {name: RFC_DB_HOST, value: postgres}
+            - {name: RFC_DB_CA_FILE, value: /run/private-auth/db-ca.crt}
+            - {name: RFC_DB_PASSWORD_FILE, value: /run/private-auth/database-password}
+            - {name: RFC_MIRROR_LAYOUT, value: projection}
+            - {name: RFC_SERVE_CONFIG_FILE, value: /config/serve.toml}
+            - {name: RFC_MCP_CURSOR_KEY_FILE, value: /run/private-auth/cursor-key}
+            - {name: RFC_SYNC_PRIVATE_SERVE_KEY_ID, value: private-notification-v1}
+            - {name: RFC_SYNC_PRIVATE_SERVE_KEY_FILE, value: /run/private-auth/notification-key}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - {name: RFC_MCP_BIND, value: '$(POD_IP):8780'}
+            - {name: RFC_SERVE_NOTIFY_BIND, value: '$(POD_IP):8782'}
+          envFrom:
+            - configMapRef: {name: rfc-private-serve-environment}
+          readinessProbe:
+            exec: {command: [wget, -q, -O, /dev/null, 'http://127.0.0.1:8781/ready']}
+          livenessProbe:
+            exec: {command: [wget, -q, -O, /dev/null, 'http://127.0.0.1:8781/live']}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "2", memory: 768Mi}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: mirror, mountPath: /mirror, subPath: serve/private, readOnly: true}
+            - {name: runtime, mountPath: /run/private-auth, readOnly: true}
+            - {name: scratch, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap: {name: rfc-private-serve}
+        - name: credentials
+          secret: {secretName: rfc-private-serve, defaultMode: 288}
+        - name: runtime
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: scratch
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: mirror
+          persistentVolumeClaim: {claimName: rfc-mirror, readOnly: true}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rfc-private-edge
+spec:
+  selector:
+    app.kubernetes.io/name: rfc-mcp
+    app.kubernetes.io/component: private-edge
+  ports:
+    - {name: https, port: 443, targetPort: 8443}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rfc-private-edge
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rfc-mcp
+      app.kubernetes.io/component: private-edge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rfc-mcp
+        app.kubernetes.io/component: private-edge
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: install-credentials
+          image: rfc-mcp-local-serve:local
+          command: [/bin/sh, -ec, 'umask 077; for file in /input/*; do cp "$file" "/etc/oxibelt/cert/${file##*/}"; done']
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: credentials, mountPath: /input, readOnly: true}
+            - {name: runtime, mountPath: /etc/oxibelt/cert}
+      containers:
+        - name: oxibelt
+          image: ghcr.io/oxibelt/oxibelt-dataplane-strict@sha256:fcdbb89f35bf64b960ed3b11c3f218535d26577bee4ddc625a082e3138bb2d6d
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            tcpSocket: {port: https}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "2", memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/oxibelt/config, readOnly: true}
+            - {name: runtime, mountPath: /etc/oxibelt/cert, readOnly: true}
+            - {name: scratch, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap: {name: rfc-private-edge}
+        - name: credentials
+          secret: {secretName: rfc-private-edge, defaultMode: 288}
+        - name: runtime
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: scratch
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rfc-private-serve
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rfc-mcp
+      app.kubernetes.io/component: private-serve
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rfc-mcp
+              app.kubernetes.io/component: private-edge
+      ports:
+        - {protocol: TCP, port: 8780}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rfc-mcp
+              app.kubernetes.io/component: sync
+      ports:
+        - {protocol: TCP, port: 8782}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rfc-mcp
+              app.kubernetes.io/component: postgres
+      ports:
+        - {protocol: TCP, port: 5432}
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rfc-private-edge
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: rfc-mcp
+      app.kubernetes.io/component: private-edge
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 8443}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rfc-mcp
+              app.kubernetes.io/component: private-serve
+      ports:
+        - {protocol: TCP, port: 8780}
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

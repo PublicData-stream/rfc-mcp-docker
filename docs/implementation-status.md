@@ -4055,3 +4055,18 @@ The dual-mode replay also passed on both engines. It exercised separate
 Public and Private edges, rejected cross-mode authorities and cursors,
 and checked missing, malformed, and conflicting context at the Private
 backend. The candidate image identities matched across the two engines.
+
+### Phase 16 Kubernetes deployment
+
+Private-only and mixed mode passed on an isolated rootless Docker Minikube
+1.39.0 profile with Kubernetes 1.37.0, containerd, and Calico. The fresh
+profile used explicit API server SANs and an ext4-backed test volume. The
+PostgreSQL HBA admitted the RFC roles over TLS from the configured workload
+CIDR. NetworkPolicy restricted those connections to the RFC workloads.
+
+Both runs exercised the maintained OxiBelt HTTP edge with backend mTLS,
+native Private RFC and Draft publication and byte-exact MCP reads, ingress
+isolation, and credential revocation across Serve pod replacement. The
+mixed-mode run also exercised the Public edge and the independent corpus
+projections. The runs used approved synthetic sources and the local
+guard-removal candidate. Paired restore and capacity remain activation gates.

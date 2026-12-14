@@ -162,3 +162,50 @@ hostname. The two listener ports belong to OxiBelt.
   `policy refresh-startup`. Start the projection preflights before
   either Serve. Compare each mode's pointers, sequence, manifests, original
   ranges, and notification state before reopening ingress.
+
+## Kubernetes Private edge
+
+The [Private edge manifest](../deploy/kubernetes/private-edge.yaml) uses a
+dedicated client-facing proxy and backend mTLS. Apply it in the same namespace
+as the RFC MCP Sync and PostgreSQL workloads, with a CNI that enforces
+NetworkPolicy. PostgreSQL must be available as `postgres` and labeled
+`app.kubernetes.io/name=rfc-mcp` and `app.kubernetes.io/component=postgres`.
+Use the same name label on Sync with the `sync` component. Point Sync's Private
+notification setting at the `rfc-private-serve` Service IP and port 8782.
+Provision Schema 23 and run rights and projection preflights before starting the
+workloads. The `rfc-mirror` claim must expose the prepared `serve/private`
+subpath read-only to Serve.
+
+Supply these namespace resources with the qualified image references.
+
+| Object | Required data |
+| --- | --- |
+| ConfigMap `rfc-private-serve` | `serve.toml` with Private mode, the selected mechanism, and backend mTLS settings pointing to files in `/run/private-auth`. |
+| ConfigMap `rfc-private-serve-environment` | `RFC_MCP_HOSTS` and `RFC_MCP_ORIGINS` for the client-facing Private authority. |
+| Secret `rfc-private-serve` | `db-ca.crt`, `database-password`, `cursor-key`, and `notification-key`. Include the backend server certificate and key, proxy-client CA and fingerprint allowlist, and the chosen application credential files. |
+| ConfigMap `rfc-private-edge` | `oxibelt.toml` using the matching client-facing TLS policy, `https://rfc-private-serve:8780` as upstream, and dedicated backend trust and client identity. |
+| Secret `rfc-private-edge` | The edge certificate and key, downstream client CA for mTLS, backend server CA, and the separate proxy-client certificate and key. |
+
+Bind the backend server certificate to `rfc-private-serve` and keep the Serve
+Service internal. Expose the edge Service on the intended private ingress.
+For mixed deployments, use the existing Public Serve and edge on their own
+authority and ingress with separately scoped credentials and mounts. Keep the
+private edge selector and credentials exclusive to the Private edge. The
+init containers copy credentials from Kubernetes Secret projections into
+read-only regular files for the application containers. For revocation or
+rotation, close the affected route, update the Secret, replace the affected
+pods, and verify the new configuration before reopening ingress.
+
+### Disposable Minikube rehearsal
+
+Use an isolated Docker store and a fresh profile with `MINIKUBE_HOME` and
+`KUBECONFIG` under `/tmp`. Use the Minikube 1.39.0 Docker driver and its verified
+node-image digest with Kubernetes 1.37.0, containerd, and Calico. Set
+`--apiserver-name=localhost --apiserver-names=localhost,PROFILE
+--apiserver-ips=127.0.0.1` so the host endpoint resolves and verifies against
+the generated certificate. Select `--rootless` when using a rootless engine.
+Confirm a Ready node and Ready Calico pods before running
+`scripts/phase16/minikube.py` for `--mode private` and `--mode dual`. The
+rehearsal uses an ext4-backed node work directory inside the disposable
+Docker store and verifies connectivity from the authorized edge as well as
+denial for other workloads.
