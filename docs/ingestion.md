@@ -358,6 +358,12 @@ for the compact operational view. [Enable or withdraw Draft tools](deployment.md
 
 ### Private archive backfill
 
+Set the projected storage budget from the approved workload before enabling
+the archive. The mirror and HTTPS spool must each retain at least 25% free
+space after charging that budget. The example's 64 GiB projection requires
+a spool sized for that charge and reserve. The 5 GiB RFC-only spool example
+does not meet that archive budget.
+
 Schema 20 adds archive mode to the existing Sync daemon. Set
 `[ingestion.draft].enabled = true`, leave `sample_revisions` empty, and
 keep `stage_approved = false`. Set an `inspection_review_ref` that applies

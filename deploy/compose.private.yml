@@ -5,7 +5,7 @@ x-private-service: &private-service
   security_opt: [no-new-privileges:true]
   pids_limit: 64
   restart: unless-stopped
-  tmpfs: [/tmp:size=16m,mode=1777,nosuid,nodev,noexec]
+  tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev,noexec"]
   logging:
     driver: local
     options: {max-size: 10m, max-file: "3"}
@@ -63,7 +63,7 @@ services:
     user: "10002:10002"
     restart: "no"
     mem_limit: 2g
-    tmpfs: [/tmp:size=512m,mode=1777,nosuid,nodev,noexec]
+    tmpfs: ["/tmp:size=512m,mode=1777,nosuid,nodev,noexec"]
     command: [--prepare-private-projection]
     depends_on:
       sync-rights-preflight: {condition: service_completed_successfully}
@@ -155,29 +155,32 @@ services:
       - {source: private_sync_notify_key, target: private_notify_key}
     networks: [private_notify]
 
-  oxibelt:
+  oxibelt-private:
     <<: *private-service
     image: ${RFC_OXIBELT_IMAGE:?Set a qualified OxiBelt image digest}
     user: "10001:10001"
     depends_on:
       rfc-mcp-docker-serve-private: {condition: service_healthy}
     ports:
-      - target: 9443
+      - target: 8443
         published: "${RFC_PRIVATE_EDGE_PORT:-443}"
         host_ip: ${RFC_PRIVATE_EDGE_IP:?Set the private host interface address}
         protocol: tcp
     volumes:
       - type: bind
-        source: ${RFC_OXIBELT_CONFIG_HOST_FILE:?Set the OxiBelt routing configuration}
+        source: ${RFC_PRIVATE_OXIBELT_CONFIG_HOST_FILE:?Set the Private OxiBelt routing configuration}
         target: /etc/oxibelt/config/oxibelt.toml
         read_only: true
         bind: {create_host_path: false}
       - type: bind
-        source: ${RFC_OXIBELT_CERT_DIR:?Provision the OxiBelt listener certificate}
+        source: ${RFC_PRIVATE_OXIBELT_CERT_DIR:?Provision the Private edge certificate}
         target: /etc/oxibelt/cert
         read_only: true
         bind: {create_host_path: false}
-    networks: [private_ingress, edge_frontend]
+    networks:
+      private_ingress:
+        ipv4_address: ${RFC_PRIVATE_INGRESS_PROXY_IP:?Set the trusted Private ingress proxy address}
+      edge_frontend: {}
 
   private-oidc-refresh:
     <<: *private-service

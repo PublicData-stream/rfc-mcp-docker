@@ -4021,3 +4021,37 @@ backend mTLS, all three credential mechanisms, revocation, and rejection of
 invalid forwarding metadata and unauthorized backend TLS peers. Full proxy
 and deployment verification remain activation gates.
 [Private ingress contract](private-ingress.md)
+
+### Phase 16 HTTP edge checkpoint
+
+The Public, Private-only, and dual-mode Compose models rendered with separate
+edge listeners and mode-specific networks. OxiBelt strict data-plane 0.10.0
+at `sha256:fcdbb89f35bf64b960ed3b11c3f218535d26577bee4ddc625a082e3138bb2d6d`
+terminated the disposable Private TLS connections. The loopback probe passed
+client-certificate verification and allowlist revocation, bearer forwarding
+with forged context removed, and OIDC discovery, authorization, and revocation.
+Phase 0 Compose passed on the isolated rootless Docker engine with the native
+AMD64 candidate images. Full Private deployment and recovery qualification
+remain activation gates.
+
+The first Private-only deployment probe found that unquoted Compose tmpfs
+options were parsed as separate mounts. The corrected overlay started all
+services. Sync then failed to enqueue Private work because the Schema 23
+privilege list omitted column-level INSERT on `rfc.sync_jobs.serving_mode`.
+The repair applies at fresh and repeated migration and on existing Schema 23
+maintenance startup. The Schema 23 storage probe passed the exact Sync
+insert, rejected mode updates and reader inserts, and reconciled the missing
+grant on repeat migration.
+
+The pinned OxiBelt proxy reconstructs a single `X-Forwarded-For` field.
+A loopback capture showed that `X-Real-IP` is passed through. The dual
+Public overlay and Private Serve now use the reconstructed forwarding field.
+The Rust workspace and all-feature gates, the 258-case Public HTTP smoke,
+and the Private address-accounting regression passed after the change.
+The Private-only Compose replay passed on rootful and rootless Docker,
+including publication, notifications, byte-exact reads, direct backend
+access denial, and revocation for all three application credentials.
+The dual-mode replay also passed on both engines. It exercised separate
+Public and Private edges, rejected cross-mode authorities and cursors,
+and checked missing, malformed, and conflicting context at the Private
+backend. The candidate image identities matched across the two engines.

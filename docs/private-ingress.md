@@ -20,7 +20,7 @@ when present.
 | `X-Forwarded-Proto` | Exactly one field with the literal `https`, derived from the downstream TLS connection. |
 | `X-RFC-MCP-Client-Cert-Verified` | Exactly one field with `verified` after successful downstream client-certificate validation or `none` on a listener with client authentication disabled. |
 | `Client-Cert` | Required with `verified` and absent with `none`. One RFC 9440 byte sequence with standard Base64 DER of the verified leaf, delimited by colons. The decoded leaf is limited to 16 KiB. |
-| `X-Real-IP` | Optional single IP address reconstructed from the downstream connection. Serve uses it for admission accounting and falls back to the proxy peer IP if absent. |
+| `X-Forwarded-For` | Optional single IP address reconstructed from the downstream connection. Serve uses it for admission accounting and falls back to the proxy peer IP if absent. |
 
 The edge discards client-supplied `Client-Cert-Chain`. The backend rejects
 duplicate or malformed contract fields, invalid certificate encoding, conflicting

@@ -1,9 +1,26 @@
 # Load after compose.yml and compose.private.yml.
 services:
+  rfc-mcp-docker-serve:
+    environment:
+      RFC_MCP_CLIENT_IP_HEADER: X-Forwarded-For
+      RFC_MCP_CLIENT_IP_HEADER_MODE: single
+
   oxibelt:
+    image: ${RFC_OXIBELT_IMAGE:?Set a qualified OxiBelt image digest}
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    restart: unless-stopped
+    tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev,noexec"]
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
     depends_on:
       rfc-mcp-docker-serve: {condition: service_healthy}
     networks:
+      public_edge_frontend: {}
       public_ingress:
         ipv4_address: ${RFC_INGRESS_PROXY_IP:?Set RFC_INGRESS_PROXY_IP}
     ports:
@@ -11,3 +28,17 @@ services:
         published: "${RFC_PUBLIC_EDGE_PORT:-443}"
         host_ip: ${RFC_PUBLIC_EDGE_IP:?Set the Public host interface address}
         protocol: tcp
+    volumes:
+      - type: bind
+        source: ${RFC_OXIBELT_CONFIG_HOST_FILE:?Set the Public OxiBelt routing configuration}
+        target: /etc/oxibelt/config/oxibelt.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RFC_OXIBELT_CERT_DIR:?Provision the Public edge certificate}
+        target: /etc/oxibelt/cert
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  public_edge_frontend: {}
