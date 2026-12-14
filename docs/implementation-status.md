@@ -4070,3 +4070,21 @@ isolation, and credential revocation across Serve pod replacement. The
 mixed-mode run also exercised the Public edge and the independent corpus
 projections. The runs used approved synthetic sources and the local
 guard-removal candidate. Paired restore and capacity remain activation gates.
+
+### Phase 16 paired recovery
+
+Both maintained deployments restored a verified Schema 23 Maintenance pair
+to fresh PostgreSQL and mirror storage. The recovery runner verifies the
+archive receipt, installs read-only canonical originals and generation
+fences, and rebuilds the mode-scoped projections. The original deployment
+was removed before the destination opened ingress.
+
+Compose passed with both a finalized restriction journal and a pending
+transition. Minikube passed with a pending transition through backend mTLS.
+Each run rejected missing and mismatched journal evidence and a modified
+replay payload while preserving the backup's epoch and publication pointers.
+The exact independent journal replay advanced the epoch once and remained
+idempotent. The restored Private edge still denied the taken-down Draft and
+served the unaffected RFC byte for byte. The separate Public edge remained
+available. These runs used the same synthetic activation candidate as the
+deployment gates.
