@@ -89,6 +89,11 @@ backend certificate when it differs from the origin hostname. Keep CA and
 hostname verification enabled and verify that an uncredentialed peer cannot
 connect to the backend.
 
+The dual-mode Public OxiBelt example buffers each MCP request up to Serve's
+256 KiB request limit and opens a fresh upstream connection for each
+request. This keeps the edge from racing early Serve admission responses
+against a pooled HTTP connection. MCP responses continue to stream.
+
 ## Start and verify
 
 Run the following from the repository root with Bash. Choose **one**
