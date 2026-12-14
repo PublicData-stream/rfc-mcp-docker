@@ -19,7 +19,7 @@ import time
 import urllib.request
 import uuid
 
-from private_ingress import certificate, encode, fixture_environment, openssl, private_file
+from private_ingress import certificate, encode, fixture_environment, openssl, private_file, proxy_headers
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = "rfc-mcp-docker"
@@ -129,7 +129,7 @@ def run(args):
                 check_mounts(command, name, mirror, args.serve_image)
             if args.private_draft:
                 def candidate():
-                    return private_serve(args.serve_candidate, args.static_ripgrep, root, ca, ca_key, {
+                    return private_serve(args.serve_candidate, args.static_ripgrep, root, ca, {
                         **env, "RFC_DB_PASSWORD_FILE": str(reader_passwords["rfc_serve_private"]),
                     })
 
@@ -289,18 +289,17 @@ def check_private_archive(binaries, root, sql, invoke, ca, ca_key, candidate):
 
 
 @contextmanager
-def private_serve(candidate, ripgrep, root, ca, ca_key, settings):
+def private_serve(candidate, ripgrep, root, ca, settings):
     if candidate is None:
         yield None
         return
-    cert, key = certificate(root, "mcp", ca, ca_key, server=True)
     secret = os.urandom(32)
     token = encode(secret)
     now = int(time.time())
     credentials = private_file(root / "credentials.json", json.dumps([{
         "verifier": hashlib.sha256(secret).hexdigest(), "not_before": now - 1, "expires_at": now + 120,
     }]))
-    environment = fixture_environment(root, cert, key, "bearer", credentials_file=credentials)
+    environment = fixture_environment(root, "bearer", credentials_file=credentials)
     config = Path(environment["RFC_SERVE_CONFIG_FILE"])
     with config.open("a") as file:
         file.write("\n[draft]\nexpose = true\n")
@@ -326,23 +325,22 @@ def private_serve(candidate, ripgrep, root, ca, ca_key, settings):
         "--ro-bind", worker_dir, "/usr/local/bin",
         "--ro-bind", candidate.resolve(), "/serve-candidate", "--ro-bind", root / "mirror/serve/private", "/mirror",
     ]
-    for path in (cert, key, credentials, config, cursor, ca, Path(settings["RFC_DB_PASSWORD_FILE"])):
+    for path in (credentials, config, cursor, ca, Path(settings["RFC_DB_PASSWORD_FILE"])):
         command.extend(("--ro-bind", path, path))
-    context = ssl.create_default_context(cafile=ca)
-
     def rpc(method, **params):
         meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}}
         headers = {
             "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Authorization": f"Bearer {token}",
+            **proxy_headers(),
         }
         if "name" in params:
             headers["Mcp-Name"] = params["name"]
-        request = urllib.request.Request(f"https://{authority}/mcp", json.dumps({
+        request = urllib.request.Request(f"http://{authority}/mcp", json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": method, "params": {"_meta": meta, **params},
         }).encode(), headers)
-        with urllib.request.urlopen(request, context=context, timeout=5) as response:
+        with urllib.request.urlopen(request, timeout=5) as response:
             result = json.load(response)
             assert "result" in result, result
             return result["result"]

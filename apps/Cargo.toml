@@ -28,6 +28,7 @@ subtle = "2.6.1"
 tokio = { workspace = true, features = ["io-util", "signal", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml.workspace = true
+x509-cert = { version = "0.2.5", default-features = false }
 
 rfc-core = { path = "../crates/core" }
 rfc-storage = { path = "../crates/storage" }

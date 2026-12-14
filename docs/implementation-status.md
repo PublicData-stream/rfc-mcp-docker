@@ -4011,3 +4011,13 @@ The shared Minikube engine stopped on a missing base-image executable. An
 isolated rootless engine progressed to kubeadm, which rejected an empty API
 server certificate SAN. Both attempts used disposable profiles under `/tmp`.
 The Compose examples require an activation-qualified build.
+
+### Private Serve proxy authentication
+
+Private Serve now separates backend proxy trust from MCP credentials. The
+offline workspace gate, all-feature Clippy and tests, and 258 Public HTTP
+mutation cases passed. The local Private fixture passed trusted HTTP and
+backend mTLS, all three credential mechanisms, revocation, and rejection of
+invalid forwarding metadata and unauthorized backend TLS peers. Full proxy
+and deployment verification remain activation gates.
+[Private ingress contract](private-ingress.md)

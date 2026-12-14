@@ -1,9 +1,10 @@
-//! TLS and application authentication for Private MCP.
+//! Application authentication and authorization for Private MCP.
 
 use std::{
     collections::BTreeSet,
     fs,
     io::{self, Read, Write},
+    net::IpAddr,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,15 +18,17 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rustls::{
-    RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject},
-    server::{WebPkiClientVerifier, danger::ClientCertVerifier},
-};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio_rustls::TlsAcceptor;
+#[path = "private_auth/proxy.rs"]
+mod proxy;
+
+pub(super) use proxy::Transport as ProxyTransport;
+use proxy::{ClientCertificate, ProxyCertificate, client_certificate, single};
+
+use super::Peer;
 
 const FILE_LIMIT: u64 = 128 * 1024;
 const TOKEN_LIMIT: usize = 8192;
@@ -35,8 +38,7 @@ const JWKS_LIFETIME: u64 = 86_400;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
-    certificate_file: PathBuf,
-    private_key_file: PathBuf,
+    proxy: proxy::Settings,
     mechanism: Mechanism,
 }
 
@@ -44,7 +46,6 @@ pub(super) struct Settings {
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 enum Mechanism {
     Mtls {
-        client_ca_file: PathBuf,
         clients_file: PathBuf,
     },
     Bearer {
@@ -62,24 +63,28 @@ enum Mechanism {
 
 #[derive(Clone)]
 pub(super) struct Authentication {
-    pub(super) tls: TlsAcceptor,
+    pub(super) proxy: ProxyTransport,
     mechanism: Arc<Mechanism>,
-    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
-#[derive(Clone)]
-pub(super) struct PeerCertificate {
-    fingerprint: [u8; 32],
-    chain: Arc<[CertificateDer<'static>]>,
+pub(super) struct RequestContext {
+    proxy_peer: IpAddr,
+    proxy_certificate: Option<ProxyCertificate>,
+    certificate: Option<ClientCertificate>,
+    authorization: Option<HeaderValue>,
 }
 
-impl PeerCertificate {
-    pub(super) fn verified_chain(chain: &[CertificateDer<'static>]) -> Option<Self> {
-        let fingerprint = Sha256::digest(chain.first()?.as_ref()).into();
-        Some(Self {
-            fingerprint,
-            chain: Arc::from(chain),
-        })
+impl RequestContext {
+    pub(super) fn source(&self, headers: &HeaderMap) -> Result<IpAddr, StatusCode> {
+        match single(headers, "x-real-ip").map_err(|()| StatusCode::BAD_REQUEST)? {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical())
+                .ok_or(StatusCode::BAD_REQUEST),
+            None => Ok(self.proxy_peer),
+        }
     }
 }
 
@@ -221,33 +226,12 @@ fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
 
 impl Authentication {
     pub(super) fn load(settings: Settings) -> io::Result<Self> {
-        let now = unix_time()?;
-        #[allow(deprecated, reason = "Use the same Ring TLS provider as PostgreSQL")]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let builder = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|_| invalid())?;
-        let mut client_verifier = None;
-        let builder = match &settings.mechanism {
-            Mechanism::Mtls {
-                client_ca_file,
-                clients_file,
-            } => {
+        match &settings.mechanism {
+            Mechanism::Mtls { clients_file } => {
                 read_clients(clients_file)?;
-                let mut roots = RootCertStore::empty();
-                for certificate in certificates(client_ca_file)? {
-                    roots.add(certificate).map_err(|_| invalid())?;
-                }
-                let verifier =
-                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                        .build()
-                        .map_err(|_| invalid())?;
-                client_verifier = Some(verifier.clone());
-                builder.with_client_cert_verifier(verifier)
             }
             Mechanism::Bearer { credentials_file } => {
                 read_credentials(credentials_file)?;
-                builder.with_no_client_auth()
             }
             Mechanism::Oidc {
                 issuer,
@@ -262,76 +246,70 @@ impl Authentication {
                 if https_url(resource)?.path() != "/mcp" {
                     return Err(invalid());
                 }
-                read_jwks(jwks_file, issuer, now)?;
+                read_jwks(jwks_file, issuer, unix_time()?)?;
                 let _: Access = load(subjects_file, true)?;
-                builder.with_no_client_auth()
             }
-        };
-        let key =
-            PrivateKeyDer::from_pem_slice(&credential_file(&settings.private_key_file, true)?)
-                .map_err(|_| invalid())?;
-        let mut config = builder
-            .with_single_cert(certificates(&settings.certificate_file)?, key)
-            .map_err(|_| invalid())?;
-        config.send_tls13_tickets = 0;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
         Ok(Self {
-            tls: TlsAcceptor::from(Arc::new(config)),
+            proxy: ProxyTransport::load(settings.proxy)?,
             mechanism: Arc::new(settings.mechanism),
-            client_verifier,
         })
     }
 
-    pub(super) fn authorized(&self, request: &Request) -> bool {
-        self.authorized_parts(
-            request.headers(),
-            request.extensions().get::<PeerCertificate>(),
-            request.uri().query().is_some(),
-        )
+    pub(super) fn context(&self, request: &Request) -> Result<RequestContext, ()> {
+        let proxy_peer = request.extensions().get::<Peer>().ok_or(())?.0;
+        let proxy_certificate = request.extensions().get::<ProxyCertificate>().copied();
+        if !self.proxy.trusts(proxy_peer, proxy_certificate) || request.uri().query().is_some() {
+            return Err(());
+        }
+        let certificate = client_certificate(request.headers())?;
+        let authorization =
+            single(request.headers(), header::AUTHORIZATION.as_str())?.map(|value| {
+                let mut value = value.clone();
+                value.set_sensitive(true);
+                value
+            });
+        match self.mechanism.as_ref() {
+            Mechanism::Mtls { .. } if certificate.is_some() && authorization.is_none() => (),
+            Mechanism::Bearer { .. } | Mechanism::Oidc { .. } if certificate.is_none() => (),
+            _ => return Err(()),
+        }
+        Ok(RequestContext {
+            proxy_peer,
+            proxy_certificate,
+            certificate,
+            authorization,
+        })
     }
 
-    pub(super) fn authorized_parts(
-        &self,
-        headers: &HeaderMap,
-        peer: Option<&PeerCertificate>,
-        has_query: bool,
-    ) -> bool {
+    pub(super) fn authorized(&self, context: &RequestContext) -> bool {
         let Ok(now) = unix_time() else {
             return false;
         };
-        if has_query {
+        if !self
+            .proxy
+            .trusts(context.proxy_peer, context.proxy_certificate)
+        {
             return false;
         }
         match self.mechanism.as_ref() {
-            Mechanism::Mtls { clients_file, .. } => {
-                let fingerprint = peer.and_then(|peer| {
-                    let (leaf, chain) = peer.chain.split_first()?;
-                    self.client_verifier
-                        .as_ref()?
-                        .verify_client_cert(
-                            leaf,
-                            chain,
-                            UnixTime::since_unix_epoch(Duration::from_secs(now)),
-                        )
-                        .ok()?;
-                    Some(&peer.fingerprint)
-                });
-                !headers.contains_key(header::AUTHORIZATION)
-                    && fingerprint.is_some_and(|fingerprint| {
-                        read_clients(clients_file).is_ok_and(|keys| keys.contains(fingerprint))
-                    })
-            }
-            Mechanism::Bearer { credentials_file } => bearer(headers).is_some_and(|token| {
-                read_credentials(credentials_file)
-                    .is_ok_and(|credentials| matches_static(&credentials, token, now))
+            Mechanism::Mtls { clients_file } => context.certificate.is_some_and(|certificate| {
+                certificate.current(now)
+                    && read_clients(clients_file)
+                        .is_ok_and(|keys| keys.contains(&certificate.fingerprint))
             }),
+            Mechanism::Bearer { credentials_file } => bearer(context.authorization.as_ref())
+                .is_some_and(|token| {
+                    read_credentials(credentials_file)
+                        .is_ok_and(|credentials| matches_static(&credentials, token, now))
+                }),
             Mechanism::Oidc {
                 issuer,
                 resource,
                 jwks_file,
                 subjects_file,
                 ..
-            } => bearer(headers).is_some_and(|token| {
+            } => bearer(context.authorization.as_ref()).is_some_and(|token| {
                 let Ok(keys) = read_jwks(jwks_file, issuer, now) else {
                     return false;
                 };
@@ -499,11 +477,9 @@ fn store_snapshot(path: &Path, snapshot: &KeySnapshot) -> io::Result<()> {
     outcome.map_err(|_| invalid())
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
-    if values.next().is_some()
-        || !scheme.eq_ignore_ascii_case("Bearer")
+fn bearer(value: Option<&HeaderValue>) -> Option<&str> {
+    let (scheme, token) = value?.to_str().ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer")
         || token.is_empty()
         || token.len() > TOKEN_LIMIT
         || !token
@@ -675,17 +651,20 @@ mod tests {
     #[test]
     fn bearer_rejects_ambiguous_or_noncanonical_headers() {
         let mut headers = HeaderMap::new();
-        assert!(bearer(&headers).is_none());
+        assert!(bearer(single(&headers, "authorization").ok().flatten()).is_none());
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("bEaReR abc.XYZ-01_"),
         );
-        assert_eq!(bearer(&headers), Some("abc.XYZ-01_"));
+        assert_eq!(
+            bearer(single(&headers, "authorization").ok().flatten()),
+            Some("abc.XYZ-01_")
+        );
         headers.append(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer xyz"),
         );
-        assert!(bearer(&headers).is_none());
+        assert!(bearer(single(&headers, "authorization").ok().flatten()).is_none());
         for value in [
             "Bearer  xyz",
             "Bearer a,b",
@@ -694,7 +673,7 @@ mod tests {
             "Basic xyz",
         ] {
             headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
-            assert!(bearer(&headers).is_none());
+            assert!(bearer(single(&headers, "authorization").ok().flatten()).is_none());
         }
     }
 

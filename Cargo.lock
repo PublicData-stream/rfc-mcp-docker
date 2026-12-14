@@ -1179,6 +1179,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "uuid",
+ "x509-cert",
 ]
 
 [[package]]
